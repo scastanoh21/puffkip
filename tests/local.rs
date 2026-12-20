@@ -767,6 +767,37 @@ sys.exit(result.returncode)
 }
 
 #[test]
+fn finish_waits_for_detached_server_teardown_without_replaying() {
+    let h = Host::new();
+    let result = h.cli(&[
+        "run",
+        "--mib",
+        "5",
+        "--",
+        "/usr/bin/python3",
+        "-c",
+        r#"
+import os, subprocess, sys, time
+subprocess.Popen([sys.argv[1], 'run', '--mib', '5', '--', '/bin/sh', '-c',
+    'echo once >> started; sleep 0.6; echo gone >> stopped'],
+    start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(500):
+    if os.path.exists('started'): sys.exit(0)
+    time.sleep(0.01)
+sys.exit(87)
+"#,
+        env!("CARGO_BIN_EXE_puffkip"),
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    for (file, expected) in [("started", "once\n"), ("stopped", "gone\n")] {
+        assert_eq!(
+            std::fs::read_to_string(h.dir.path().join(file)).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn restart_and_recovery_require_detached_groups_to_stop() {
     use std::{os::unix::process::CommandExt, process::Stdio};
     let mut h = Host::new();

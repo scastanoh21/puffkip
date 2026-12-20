@@ -42,6 +42,7 @@ struct Queue {
     margin: u64,
     start: Instant,
     issued: BTreeMap<usize, Instant>,
+    finishing: BTreeMap<usize, (Instant, Request)>,
 }
 
 fn respond(socket: &mut UnixStream, host: &str, result: Reply) -> bool {
@@ -521,7 +522,8 @@ impl Queue {
                 };
                 let error = io::Error::last_os_error();
                 socket.set_nonblocking(false)?;
-                if n < 0
+                if !self.finishing.contains_key(&i)
+                    && n < 0
                     && matches!(
                         error.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
@@ -529,7 +531,11 @@ impl Queue {
                 {
                     continue;
                 }
-                let finish = if n > 0 {
+                let pending = self.finishing.remove(&i);
+                let since = pending.as_ref().map_or_else(Instant::now, |(t, _)| *t);
+                let finish = if let Some((_, request)) = pending {
+                    Some(request)
+                } else if n > 0 {
                     ipc::receive::<Request>(&mut socket.try_clone()?).ok()
                 } else {
                     None
@@ -615,8 +621,38 @@ impl Queue {
                         .state
                         .launches
                         .get(&ticket)
-                        .is_none_or(|launch| launch.main_exit == Some(code) && launch.stopped())
+                        .is_none_or(|launch| launch.main_exit == Some(code))
                 {
+                    // Finish follows the original process group. A detached
+                    // web server may still be exiting. Keep the reservation,
+                    // recheck on subsequent ticks and never replay the work.
+                    if self
+                        .state
+                        .launches
+                        .get(&ticket)
+                        .is_some_and(|l| !l.stopped())
+                    {
+                        if since.elapsed() < Duration::from_secs(3)
+                            && ipc::connected(socket).unwrap_or(false)
+                        {
+                            self.finishing
+                                .insert(i, (since, Request::Finish { id, ticket, code }));
+                            continue;
+                        }
+                        self.state.transition(i, Phase::Uncertain)?;
+                        respond(
+                            &mut socket.try_clone()?,
+                            &self.state.host,
+                            Reply::Error(
+                                "process group still alive or unverified, reservation retained"
+                                    .into(),
+                            ),
+                        );
+                        self.streams.remove(&i);
+                        self.issued.remove(&i);
+                        self.observations.remove(&i);
+                        continue;
+                    }
                     let phase = if self.state.launches.get(&ticket).is_some_and(|l| l.external)
                         && code != 0
                     {
@@ -856,6 +892,7 @@ fn serve_inner(
         state,
         streams: BTreeMap::new(),
         issued: BTreeMap::new(),
+        finishing: Default::default(),
         reading,
         start,
         margin,
@@ -949,6 +986,7 @@ mod tests {
             state,
             streams: BTreeMap::from([(index, server)]),
             issued: BTreeMap::from([(index, Instant::now() - Duration::from_secs(11))]),
+            finishing: Default::default(),
             reading: Reading {
                 sample: None,
                 degraded: true,

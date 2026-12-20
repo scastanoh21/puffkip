@@ -258,6 +258,7 @@ mod tests {
             state: State::open(dir).unwrap(),
             streams: Default::default(),
             issued: Default::default(),
+            finishing: Default::default(),
             margin: 100,
             start: Instant::now(),
             reading: Reading {
