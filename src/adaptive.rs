@@ -15,6 +15,7 @@ const DEFAULT_MAX_ACTIVE: usize = 2;
 const DEFAULT_CPU_HIGH: u64 = 85;
 const DEFAULT_CPU_LOW: u64 = 65;
 const DEFAULT_BACKFILL_MIB: u64 = 256;
+pub const MAX_BACKFILL_MIB: u64 = 4096;
 const DEFAULT_MAX_BYPASSES: u32 = 2;
 const DEFAULT_MAX_PASSES: u32 = 2;
 const DEFAULT_AGING_SECONDS: u64 = 30;
@@ -90,9 +91,9 @@ impl Config {
                 self.cpu_low, self.cpu_high
             )));
         }
-        if self.backfill_mib > 1024 {
+        if self.backfill_mib > MAX_BACKFILL_MIB {
             return Err(invalid_input(format!(
-                "backfill_mib must be between 0 and 1024 (got {})",
+                "backfill_mib must be between 0 and {MAX_BACKFILL_MIB} (got {})",
                 self.backfill_mib
             )));
         }
@@ -156,13 +157,15 @@ fn parse_cpu(value: &str) -> Result<u64, String> {
 }
 
 fn parse_backfill(value: &str) -> Result<u64, String> {
-    let parsed = value
-        .parse::<u64>()
-        .map_err(|_| format!("backfill-miB must be an integer from 0 to 1024: {value}"))?;
-    if parsed <= 1024 {
+    let parsed = value.parse::<u64>().map_err(|_| {
+        format!("backfill-miB must be an integer from 0 to {MAX_BACKFILL_MIB}: {value}")
+    })?;
+    if parsed <= MAX_BACKFILL_MIB {
         Ok(parsed)
     } else {
-        Err(format!("backfill-miB must be between 0 and 1024: {value}"))
+        Err(format!(
+            "backfill-miB must be between 0 and {MAX_BACKFILL_MIB}: {value}"
+        ))
     }
 }
 
@@ -794,10 +797,14 @@ mod tests {
         bounds.max_bypasses = 8;
         bounds.backfill_mib = 1024;
         bounds.validate().unwrap();
+        bounds.backfill_mib = 2048;
+        bounds.validate().unwrap();
+        bounds.backfill_mib = MAX_BACKFILL_MIB;
+        bounds.validate().unwrap();
         bounds.max_bypasses = 9;
         assert!(bounds.validate().is_err());
         bounds.max_bypasses = 2;
-        bounds.backfill_mib = 1025;
+        bounds.backfill_mib = MAX_BACKFILL_MIB + 1;
         assert!(bounds.validate().is_err());
 
         let mut fair = Config {
@@ -956,7 +963,7 @@ mod tests {
             vec!["puffkip", "set", "--max-active", "9"],
             vec!["puffkip", "set", "--max-active", "many"],
             vec!["puffkip", "set", "--cpu-high", "101"],
-            vec!["puffkip", "set", "--backfill-mib", "1025"],
+            vec!["puffkip", "set", "--backfill-mib", "4097"],
             vec!["puffkip", "set", "--max-bypasses", "9"],
             vec!["puffkip", "set", "--adaptive", "--max-passes", "2"],
             vec!["puffkip", "set", "--adaptive", "--aging-seconds", "30"],
@@ -1078,7 +1085,7 @@ mod tests {
                 max_active: Some(8),
                 cpu_high: Some(100),
                 cpu_low: Some(0),
-                backfill_mib: Some(1024),
+                backfill_mib: Some(4096),
                 max_bypasses: Some(8),
                 ..Options::default()
             },
@@ -1088,7 +1095,7 @@ mod tests {
         assert_eq!(custom.max_active, 8);
         assert_eq!(custom.cpu_high, 100);
         assert_eq!(custom.cpu_low, 0);
-        assert_eq!(custom.backfill_mib, 1024);
+        assert_eq!(custom.backfill_mib, 4096);
         assert_eq!(custom.max_bypasses, 8);
 
         let serial = resolve(
@@ -1122,7 +1129,7 @@ mod tests {
             },
             Options {
                 adaptive: true,
-                backfill_mib: Some(1025),
+                backfill_mib: Some(4097),
                 ..Options::default()
             },
             Options {

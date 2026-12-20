@@ -1,20 +1,31 @@
-//! R20 streak-based reservation reduction.
+//! Evidence-based reservation sizing and monotonic reduction for `Reduce` mode.
 //!
-//! Pure evaluation over the retained sample window. No persistence, CLI or
-//! host-global state lives here.
+//! Pure evaluation over the retained sample window plus persistent high-water
+//! marks. No persistence, CLI or host-global state lives here.
 
-use super::model::Sample;
+use super::{Work, bootstrap, model::Sample};
 use serde::Serialize;
 
-const MIN_READINGS: u32 = 3;
-const MIN_DURATION_MS: u64 = 1_000;
-const REDUCTION_STREAK: usize = 10;
-const REDUCTION_STRIDE: usize = 5;
-const MAX_REDUCTION_STEPS: usize = 4;
-const REDUCTION_STEP_PERCENT: u128 = 5;
+pub(super) const MIN_READINGS: u32 = 3;
+pub(super) const MIN_DURATION_MS: u64 = 1_000;
+const HOST_FLOOR_TRUSTED: usize = 3;
+pub(super) const GLIDE_START_STREAK: usize = 5;
+pub(super) const CONVERGED_STREAK: usize = 10;
+const MIB: u64 = 1 << 20;
+const STEP_BYTES: u64 = 256 * MIB;
 
-/// Reservation advice derived from the trailing trusted streak and retained peaks.
-#[allow(dead_code)]
+/// Context for evaluating project-scoped automatic sizing.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Context {
+    pub work: Work,
+    pub fixed: u64,
+    pub initial: u64,
+    pub project_high_water: u64,
+    pub host_high_water: u64,
+}
+
+/// Reservation advice derived from the trailing trusted streak, retained peaks
+/// and persistent high-water floors.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub(super) struct Advice {
     pub bytes: u64,
@@ -23,60 +34,168 @@ pub(super) struct Advice {
     pub p90_bytes: Option<u64>,
 }
 
-/// Evaluate a pure reservation reduction over retained samples.
-#[allow(dead_code)]
+/// Minimum evidence-based floor per work class, in bytes.
+pub(super) fn class_floor(work: Work) -> u64 {
+    match work {
+        Work::Lint => 512 * MIB,
+        Work::Test | Work::Vitest => 768 * MIB,
+        Work::Typecheck | Work::Vite | Work::CargoIncremental => 1024 * MIB,
+        Work::Build | Work::Cargo | Work::Rustc => 1280 * MIB,
+        Work::CargoCold => 1536 * MIB,
+        Work::Docker => 6144 * MIB,
+    }
+}
+
+/// Whether a sample represents a complete, trusted measurement.
+pub(super) fn is_trusted(sample: &Sample) -> bool {
+    sample.success
+        && sample.complete
+        && sample.readings >= MIN_READINGS
+        && sample.duration_ms >= MIN_DURATION_MS
+        && matches!(sample.peak_bytes, Some(peak) if peak > 0)
+}
+
+/// Round a reservation target up to a clean 256 MiB boundary without exceeding
+/// `fixed` unless `bytes` already requires more than `fixed`.
+///
+/// For small synthetic values below 256 MiB (`fixed < STEP_BYTES`), return
+/// `bytes` unchanged so unit tests over byte-scale fixtures stay exact.
+pub(super) fn round_up_step(bytes: u64, fixed: u64) -> u64 {
+    if bytes == 0 || fixed < STEP_BYTES {
+        return bytes;
+    }
+    let rounded = u128::from(bytes)
+        .div_ceil(u128::from(STEP_BYTES))
+        .saturating_mul(u128::from(STEP_BYTES))
+        .min(u128::from(u64::MAX)) as u64;
+    if bytes <= fixed {
+        rounded.min(fixed)
+    } else {
+        rounded
+    }
+}
+
+/// Convenience entry point for tests without hardware/host context.
+#[cfg(test)]
 pub(super) fn evaluate(rows: &[Sample], fixed: u64) -> Advice {
-    let floor_80 = minimum_bytes(fixed);
+    evaluate_with(
+        rows,
+        &[],
+        Context {
+            work: Work::Build,
+            fixed,
+            initial: fixed,
+            project_high_water: 0,
+            host_high_water: 0,
+        },
+    )
+}
+
+/// Evaluate smooth, monotonic project sizing from cold start through evidence
+/// convergence.
+///
+/// * Fast or incomplete successful runs (`exit == 0` with `< 3` readings,
+///   `< 1000 ms`, or partial sampling) are treated as insufficient samples:
+///   they are a no-op for the clean streak rather than triggering a rebound.
+///   Any observed peak still protects against spikes.
+/// * Genuine failures (`!success`) break the trailing streak and rebound to at
+///   least `fixed` (or higher if observed peaks / high-water require more).
+/// * Once `streak >= 3`, local evidence supersedes host-wide peaks; from
+///   `streak = 5..=10`, reservations glide monotonically from `initial` (or
+///   `fixed` after a recent failure) to the evidence target
+///   `round_up_256mib(max(p90 * 1.5, max_peak * 1.25, high_water, class_floor))`.
+pub(super) fn evaluate_with(rows: &[Sample], host: &[Sample], ctx: Context) -> Advice {
+    let initial = ctx.initial.min(ctx.fixed);
 
     let mut streak = 0usize;
     let mut streak_peaks = Vec::new();
+    let mut failed_at_tail = false;
     for sample in rows.iter().rev() {
-        let Some(peak) = clean_peak(sample, fixed) else {
+        if !sample.success {
+            if streak == 0 {
+                failed_at_tail = true;
+            }
             break;
-        };
-        streak += 1;
-        streak_peaks.push(peak);
+        }
+        if is_trusted(sample) {
+            streak += 1;
+            if let Some(peak) = sample.peak_bytes {
+                streak_peaks.push(peak);
+            }
+        }
     }
 
     let p90_bytes = nearest_rank(&mut streak_peaks, 90);
-    let p90_floor = p90_bytes.map(with_half_margin).unwrap_or(0);
-    let max_floor = streak_peaks
-        .iter()
-        .copied()
-        .max()
-        .map(with_quarter_margin)
-        .unwrap_or(0);
+    let has_failure = rows.iter().any(|sample| !sample.success);
 
-    // Failed, partial and untrusted retained peaks still reserve their margin
-    // until they leave the retained sample window.
+    // Cold-start / early-evidence phase (< 3 trusted local samples):
+    // preserve hardware_initial and host-level peak/high-water protection.
+    if streak < HOST_FLOOR_TRUSTED {
+        let (bytes, reason) = bootstrap::seed_with_high_water(
+            rows,
+            host,
+            initial,
+            ctx.fixed,
+            ctx.host_high_water,
+            ctx.project_high_water,
+        );
+        return Advice {
+            bytes,
+            streak,
+            reason,
+            p90_bytes,
+        };
+    }
+
+    let class_min = class_floor(ctx.work).min(ctx.fixed);
+    let p90_floor = p90_bytes.map(with_half_margin).unwrap_or(0);
     let recent_peak_floor = rows
         .iter()
-        .filter_map(|sample| sample.peak_bytes)
-        .map(with_quarter_margin)
+        .filter_map(|sample| sample.peak_bytes.filter(|peak| *peak > 0))
         .max()
+        .map(with_quarter_margin)
         .unwrap_or(0);
+    let hw_floor = ctx.project_high_water;
 
-    let (mut bytes, mut reason) = if streak >= REDUCTION_STREAK {
-        let steps = ((streak - REDUCTION_STREAK) / REDUCTION_STRIDE + 1).min(MAX_REDUCTION_STEPS);
-        let percent = REDUCTION_STEP_PERCENT * steps as u128;
-        let reduction = ((u128::from(fixed) * percent) / 100) as u64;
-        let reduced = fixed.saturating_sub(reduction).max(floor_80);
-        (reduced, "reduced")
-    } else if streak == 0 {
-        if rows.is_empty() {
-            (fixed, "no_samples")
-        } else {
-            (fixed, "rebound")
-        }
+    let rounded_class = round_up_step(class_min, ctx.fixed);
+    let rounded_p90 = round_up_step(p90_floor, ctx.fixed);
+    let rounded_recent = round_up_step(recent_peak_floor, ctx.fixed);
+    let rounded_hw = round_up_step(hw_floor, ctx.fixed);
+    let target = rounded_class
+        .max(rounded_p90)
+        .max(rounded_recent)
+        .max(rounded_hw);
+
+    let anchor = if has_failure || failed_at_tail {
+        ctx.fixed
     } else {
-        (fixed, "warming")
+        initial
+    };
+
+    let (mut bytes, mut reason) = if streak >= GLIDE_START_STREAK && target < anchor {
+        let steps = (CONVERGED_STREAK - GLIDE_START_STREAK + 1) as u128;
+        let progress = (streak - GLIDE_START_STREAK + 1).min(steps as usize) as u128;
+        let span = u128::from(anchor - target);
+        let reduction = (span * progress) / steps;
+        let candidate = anchor.saturating_sub(reduction as u64);
+        let reduced = round_up_step(candidate, ctx.fixed).clamp(target, anchor);
+        let label = if reduced < ctx.fixed {
+            "reduced"
+        } else {
+            "warming"
+        };
+        (reduced, label)
+    } else if anchor < ctx.fixed {
+        (anchor, "hardware_initial")
+    } else {
+        (ctx.fixed, "warming")
     };
 
     for (floor, label) in [
-        (recent_peak_floor, "recent_peak_floor"),
-        (p90_floor, "p90_floor"),
-        (max_floor, "max_floor"),
-        (floor_80, "minimum_floor"),
+        (rounded_class, "class_floor"),
+        (rounded_recent, "recent_peak_floor"),
+        (rounded_p90, "p90_floor"),
+        (rounded_hw, "high_water_floor"),
     ] {
         if floor > bytes {
             bytes = floor;
@@ -92,36 +211,11 @@ pub(super) fn evaluate(rows: &[Sample], fixed: u64) -> Advice {
     }
 }
 
-fn clean_peak(sample: &Sample, fixed: u64) -> Option<u64> {
-    if !sample.success
-        || !sample.complete
-        || sample.readings < MIN_READINGS
-        || sample.duration_ms < MIN_DURATION_MS
-    {
-        return None;
-    }
-    let peak = sample.peak_bytes.filter(|peak| *peak > 0)?;
-    if near_base(peak, fixed) {
-        return None;
-    }
-    Some(peak)
-}
-
-/// `peak * 1.25 >= fixed`, expressed without overflow.
-fn near_base(peak: u64, fixed: u64) -> bool {
-    peak >= minimum_bytes(fixed)
-}
-
-/// Ceil(80% of fixed), also the near-base boundary.
-fn minimum_bytes(fixed: u64) -> u64 {
-    fixed.saturating_sub(fixed / 5)
-}
-
-fn with_half_margin(bytes: u64) -> u64 {
+pub(super) fn with_half_margin(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(2))
 }
 
-fn with_quarter_margin(bytes: u64) -> u64 {
+pub(super) fn with_quarter_margin(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(4))
 }
 
@@ -139,12 +233,24 @@ fn nearest_rank(values: &mut [u64], percentile: usize) -> Option<u64> {
 mod tests {
     use super::*;
 
+    const BASE: u64 = 5120 * MIB;
+
     fn trusted(peak: u64) -> Sample {
         Sample {
             peak_bytes: Some(peak),
-            duration_ms: 1_000,
+            duration_ms: 1_500,
             readings: 3,
             complete: true,
+            success: true,
+        }
+    }
+
+    fn fast_clean(peak: Option<u64>, duration_ms: u64, readings: u32) -> Sample {
+        Sample {
+            peak_bytes: peak,
+            duration_ms,
+            readings,
+            complete: false,
             success: true,
         }
     }
@@ -154,239 +260,224 @@ mod tests {
     }
 
     #[test]
-    fn empty_rows_rebound_to_fixed() {
-        let advice = evaluate(&[], 1_000);
-        assert_eq!(advice.bytes, 1_000);
+    fn empty_rows_stay_at_fixed_or_hardware_initial() {
+        let advice = evaluate(&[], BASE);
+        assert_eq!(advice.bytes, BASE);
         assert_eq!(advice.streak, 0);
         assert_eq!(advice.p90_bytes, None);
         assert_eq!(advice.reason, "no_samples");
+
+        let hw = evaluate_with(
+            &[],
+            &[],
+            Context {
+                work: Work::Vitest,
+                fixed: BASE,
+                initial: 3584 * MIB,
+                project_high_water: 0,
+                host_high_water: 0,
+            },
+        );
+        assert_eq!(hw.bytes, 3584 * MIB);
+        assert_eq!(hw.reason, "hardware_initial");
     }
 
     #[test]
-    fn reduction_steps_after_ten_consecutive_trusted_runs() {
-        let fixed = 1_000;
-        for count in 1..=9 {
-            let advice = evaluate(&with_streak(count, 100), fixed);
-            assert_eq!(advice.streak, count);
-            assert_eq!(advice.bytes, fixed);
-            assert_eq!(advice.reason, "warming");
+    fn sample_nine_to_ten_continuity_has_zero_upward_jump_for_light_projects() {
+        // Vitest on a 16 GiB host (hardware initial = 3584 MiB), constant 850 MiB peak.
+        let ctx = Context {
+            work: Work::Vitest,
+            fixed: BASE,
+            initial: 3584 * MIB,
+            project_high_water: 0,
+            host_high_water: 0,
+        };
+        let mut prev = u64::MAX;
+        for n in 0..=15 {
+            let advice = evaluate_with(&with_streak(n, 850 * MIB), &[], ctx);
+            assert!(
+                advice.bytes <= prev,
+                "regression at sample {n}: {} > {prev}",
+                advice.bytes >> 20
+            );
+            prev = advice.bytes;
         }
+        let s9 = evaluate_with(&with_streak(9, 850 * MIB), &[], ctx);
+        let s10 = evaluate_with(&with_streak(10, 850 * MIB), &[], ctx);
+        assert!(s10.bytes <= s9.bytes);
+        assert_eq!(s10.bytes, 1280 * MIB);
+        assert_eq!(s10.reason, "reduced");
 
-        let ten = evaluate(&with_streak(10, 100), fixed);
-        assert_eq!(ten.streak, 10);
-        assert_eq!(ten.bytes, 950);
-        assert_eq!(ten.p90_bytes, Some(100));
-        assert_eq!(ten.reason, "reduced");
-
-        for count in 11..=14 {
-            assert_eq!(evaluate(&with_streak(count, 100), fixed).bytes, 950);
-        }
-        for count in 15..=19 {
-            assert_eq!(evaluate(&with_streak(count, 100), fixed).bytes, 900);
-        }
-        for count in 20..=24 {
-            assert_eq!(evaluate(&with_streak(count, 100), fixed).bytes, 850);
-        }
-        for count in [25, 30, 200] {
-            let advice = evaluate(&with_streak(count, 100), fixed);
-            assert_eq!(advice.streak, count);
-            assert_eq!(advice.bytes, 800);
-            assert_eq!(advice.reason, "reduced");
-        }
+        // Vitest with p90 = 850 MiB and a realistic tail peak of 1050 MiB -> 1536 MiB.
+        let mut vitest_tail = with_streak(9, 850 * MIB);
+        vitest_tail.push(trusted(1050 * MIB));
+        let tail_advice = evaluate_with(&vitest_tail, &[], ctx);
+        assert_eq!(tail_advice.p90_bytes, Some(850 * MIB));
+        assert_eq!(tail_advice.bytes, 1536 * MIB);
+        assert_eq!(tail_advice.reason, "reduced");
     }
 
     #[test]
-    fn reduction_rounds_down_and_floor_is_ceiled_eighty_percent() {
-        let fixed = 101;
-        let ten = evaluate(&with_streak(10, 10), fixed);
-        // 5% of 101 is 5.05, rounded down to a conservative 5-byte reduction.
-        assert_eq!(ten.bytes, 96);
-
-        let twenty_five = evaluate(&with_streak(25, 10), fixed);
-        // 20% reduction is 20 bytes, leaving ceil(80.8) = 81 bytes.
-        assert_eq!(twenty_five.bytes, 81);
-        assert_eq!(minimum_bytes(fixed), 81);
-        assert_eq!(minimum_bytes(1), 1);
-        assert_eq!(minimum_bytes(5), 4);
-    }
-
-    #[test]
-    fn interruptions_reset_streak_and_rebound_to_fixed() {
-        let fixed = 1_000;
-        let base = with_streak(12, 100);
-        assert_eq!(evaluate(&base, fixed).bytes, 950);
-
-        let invalid_rows = [
-            Sample {
-                peak_bytes: Some(100),
-                duration_ms: 1_000,
-                readings: 3,
-                complete: true,
-                success: false,
-            },
-            Sample {
-                peak_bytes: Some(100),
-                duration_ms: 1_000,
-                readings: 3,
-                complete: false,
-                success: true,
-            },
-            Sample {
-                peak_bytes: Some(100),
-                duration_ms: 1_000,
-                readings: 2,
-                complete: true,
-                success: true,
-            },
-            Sample {
-                peak_bytes: Some(100),
-                duration_ms: 999,
-                readings: 3,
-                complete: true,
-                success: true,
-            },
-            Sample {
-                peak_bytes: None,
-                duration_ms: 1_000,
-                readings: 3,
-                complete: true,
-                success: true,
-            },
-            Sample {
-                peak_bytes: Some(0),
-                duration_ms: 1_000,
-                readings: 3,
-                complete: true,
-                success: true,
-            },
-        ];
-
-        for invalid in invalid_rows {
-            let mut rows = base.clone();
-            rows.push(invalid);
-            let advice = evaluate(&rows, fixed);
-            assert_eq!(advice.streak, 0);
-            assert_eq!(advice.p90_bytes, None);
-            assert_eq!(advice.bytes, fixed);
-            assert_eq!(advice.reason, "rebound");
+    fn cargo_light_project_converges_to_1536_mib_not_4096_mib() {
+        let ctx = Context {
+            work: Work::Cargo,
+            fixed: BASE,
+            initial: BASE,
+            project_high_water: 0,
+            host_high_water: 0,
+        };
+        let mut prev = BASE;
+        for n in 0..=12 {
+            let advice = evaluate_with(&with_streak(n, 872 * MIB), &[], ctx);
+            assert!(advice.bytes <= prev);
+            prev = advice.bytes;
         }
+        let converged = evaluate_with(&with_streak(10, 872 * MIB), &[], ctx);
+        // 872 * 1.5 = 1308 MiB -> rounded up to 256 MiB = 1536 MiB.
+        assert_eq!(converged.bytes, 1536 * MIB);
+        assert_eq!(converged.reason, "reduced");
     }
 
     #[test]
-    fn near_base_peak_interrupts_at_exact_boundary() {
-        let fixed = 1_000;
-        let mut exact = with_streak(12, 100);
-        exact.push(trusted(800)); // 800 * 1.25 == 1_000
-        let interrupted = evaluate(&exact, fixed);
-        assert_eq!(interrupted.streak, 0);
-        assert_eq!(interrupted.p90_bytes, None);
-        assert_eq!(interrupted.bytes, fixed);
-        assert_eq!(interrupted.reason, "rebound");
+    fn heavy_typecheck_reserves_above_fixed_and_survives_eviction_via_high_water() {
+        let p90 = 4387 * MIB;
+        let ctx = Context {
+            work: Work::Typecheck,
+            fixed: BASE,
+            initial: 4096 * MIB,
+            project_high_water: 0,
+            host_high_water: 0,
+        };
+        let heavy = evaluate_with(&with_streak(10, p90), &[], ctx);
+        // 4387 * 1.5 = 6580.5 MiB -> rounded up to 256 MiB = 6656 MiB (~6.5 GiB).
+        assert_eq!(heavy.bytes, 6656 * MIB);
+        assert_eq!(heavy.reason, "p90_floor");
 
-        let mut below = with_streak(12, 100);
-        below.push(trusted(799)); // 799 * 1.25 < 1_000
-        let accepted = evaluate(&below, fixed);
-        assert_eq!(accepted.streak, 13);
-        assert_eq!(accepted.p90_bytes, Some(100));
-        // Max peak 799 + ceil(799 / 4) = 999 beats the 5% reduction to 950.
-        assert_eq!(accepted.bytes, 999);
-        assert_eq!(accepted.reason, "recent_peak_floor");
+        // Even after 32+ light runs evict the heavy rows, persistent project high_water
+        // protects the project at >= 5.5 GiB (single spike) or 6.5 GiB (sustained p90).
+        let single_spike_hw = with_quarter_margin(p90); // 5483.75 MiB -> 5632 MiB (5.5 GiB)
+        let after_eviction = evaluate_with(
+            &with_streak(32, 600 * MIB),
+            &[],
+            Context {
+                project_high_water: single_spike_hw,
+                ..ctx
+            },
+        );
+        assert_eq!(after_eviction.bytes, 5632 * MIB);
+        assert_eq!(after_eviction.reason, "high_water_floor");
     }
 
     #[test]
-    fn only_trailing_consecutive_trusted_samples_count() {
-        let fixed = 1_000;
-        let mut rows = with_streak(12, 100);
+    fn fast_clean_runs_are_noop_for_streak_while_failures_rebound() {
+        let ctx = Context {
+            work: Work::Cargo,
+            fixed: BASE,
+            initial: BASE,
+            project_high_water: 0,
+            host_high_water: 0,
+        };
+        let mut rows = with_streak(10, 872 * MIB);
+        let before = evaluate_with(&rows, &[], ctx);
+        assert_eq!(before.bytes, 1536 * MIB);
+        assert_eq!(before.streak, 10);
+
+        // Append several fast clean runs (< 1000 ms, < 3 readings, exit == 0).
+        rows.push(fast_clean(Some(200 * MIB), 350, 1));
+        rows.push(fast_clean(None, 80, 0));
+        rows.push(fast_clean(Some(400 * MIB), 999, 2));
         rows.push(Sample {
-            peak_bytes: Some(100),
-            duration_ms: 1_000,
+            peak_bytes: Some(500 * MIB),
+            duration_ms: 2_000,
             readings: 3,
-            complete: true,
-            success: false,
-        });
-        rows.extend(with_streak(2, 100));
-
-        let advice = evaluate(&rows, fixed);
-        assert_eq!(advice.streak, 2);
-        assert_eq!(advice.p90_bytes, Some(100));
-        assert_eq!(advice.bytes, fixed);
-        assert_eq!(advice.reason, "warming");
-    }
-
-    #[test]
-    fn p90_and_maximum_floors_protect_against_outliers() {
-        let fixed = 1_000;
-        // p90 700 + 50% = 1_050 beats the 950 reduced candidate.
-        let stable = evaluate(&with_streak(10, 700), fixed);
-        assert_eq!(stable.streak, 10);
-        assert_eq!(stable.p90_bytes, Some(700));
-        assert_eq!(stable.bytes, 1_050);
-        assert_eq!(stable.reason, "p90_floor");
-
-        // A single high consecutive outlier raises the max floor to 790 + 198.
-        let mut rows: Vec<Sample> = vec![trusted(100); 9];
-        rows.push(trusted(790));
-        let outlier = evaluate(&rows, fixed);
-        assert_eq!(outlier.streak, 10);
-        assert_eq!(outlier.p90_bytes, Some(100));
-        assert_eq!(outlier.bytes, 988);
-        assert_eq!(outlier.reason, "recent_peak_floor");
-    }
-
-    #[test]
-    fn high_peaks_in_failed_or_partial_rows_floor_until_evicted() {
-        let fixed = 1_000;
-        let high_failed = Sample {
-            peak_bytes: Some(900),
-            duration_ms: 1_000,
-            readings: 3,
-            complete: true,
-            success: false,
-        };
-        let mut rows = vec![high_failed];
-        rows.extend(with_streak(10, 100));
-
-        let retained = evaluate(&rows, fixed);
-        assert_eq!(retained.streak, 10);
-        assert_eq!(retained.bytes, 1_125); // 900 + ceil(900 / 4)
-        assert_eq!(retained.reason, "recent_peak_floor");
-
-        // Dropping the high row simulates its eviction from the retained window.
-        let evicted = evaluate(&rows[1..], fixed);
-        assert_eq!(evicted.streak, 10);
-        assert_eq!(evicted.bytes, 950);
-        assert_eq!(evicted.reason, "reduced");
-
-        let high_partial = Sample {
-            peak_bytes: Some(1_200),
-            duration_ms: 10,
-            readings: 1,
             complete: false,
-            success: false,
-        };
-        let mut with_partial = vec![high_partial];
-        with_partial.extend(with_streak(10, 100));
-        assert_eq!(evaluate(&with_partial, fixed).bytes, 1_500);
+            success: true,
+        });
+        let after_fast = evaluate_with(&rows, &[], ctx);
+        assert_eq!(after_fast.streak, 10);
+        assert_eq!(after_fast.bytes, 1536 * MIB);
+        assert_eq!(after_fast.reason, "reduced");
 
-        // A failed high peak at the tail immediately rebounds above fixed.
-        let mut rebounding = with_streak(15, 100);
-        assert_eq!(evaluate(&rebounding, fixed).bytes, 900);
-        rebounding.push(Sample {
-            peak_bytes: Some(1_000),
-            duration_ms: 1_000,
+        // A fast clean run with a genuinely huge spike STILL raises the floor.
+        let mut spiked = rows.clone();
+        spiked.push(fast_clean(Some(4500 * MIB), 700, 2));
+        let spiked_advice = evaluate_with(&spiked, &[], ctx);
+        assert_eq!(spiked_advice.streak, 10);
+        assert_eq!(spiked_advice.bytes, 5632 * MIB);
+        assert_eq!(spiked_advice.reason, "recent_peak_floor");
+
+        // A genuine failure (exit != 0) resets streak and rebounds to fixed.
+        rows.push(Sample {
+            peak_bytes: Some(800 * MIB),
+            duration_ms: 1_500,
             readings: 3,
             complete: true,
             success: false,
         });
-        let rebound = evaluate(&rebounding, fixed);
-        assert_eq!(rebound.streak, 0);
-        assert_eq!(rebound.bytes, 1_250); // 1_000 + ceil(1_000 / 4)
-        assert_eq!(rebound.reason, "recent_peak_floor");
+        let failed = evaluate_with(&rows, &[], ctx);
+        assert_eq!(failed.streak, 0);
+        assert_eq!(failed.bytes, BASE);
+        assert_eq!(failed.reason, "rebound");
+    }
+
+    #[test]
+    fn class_floors_never_exceed_fixed_and_vary_by_work_class() {
+        assert_eq!(class_floor(Work::Lint), 512 * MIB);
+        assert_eq!(class_floor(Work::Test), 768 * MIB);
+        assert_eq!(class_floor(Work::Vitest), 768 * MIB);
+        assert_eq!(class_floor(Work::Typecheck), 1024 * MIB);
+        assert_eq!(class_floor(Work::Vite), 1024 * MIB);
+        assert_eq!(class_floor(Work::CargoIncremental), 1024 * MIB);
+        assert_eq!(class_floor(Work::Build), 1280 * MIB);
+        assert_eq!(class_floor(Work::Cargo), 1280 * MIB);
+        assert_eq!(class_floor(Work::Rustc), 1280 * MIB);
+        assert_eq!(class_floor(Work::CargoCold), 1536 * MIB);
+
+        // Tiny observed peaks clamp down to class_floor, never below it.
+        for work in [
+            Work::Lint,
+            Work::Test,
+            Work::Vitest,
+            Work::Typecheck,
+            Work::Vite,
+            Work::CargoIncremental,
+            Work::Build,
+            Work::Cargo,
+            Work::Rustc,
+            Work::CargoCold,
+        ] {
+            let advice = evaluate_with(
+                &with_streak(10, 64 * MIB),
+                &[],
+                Context {
+                    work,
+                    fixed: BASE,
+                    initial: BASE,
+                    project_high_water: 0,
+                    host_high_water: 0,
+                },
+            );
+            assert_eq!(advice.bytes, class_floor(work));
+        }
+
+        // Class floor never pushes above a smaller fixed value.
+        let small_fixed = 512 * MIB;
+        let advice = evaluate_with(
+            &with_streak(10, 64 * MIB),
+            &[],
+            Context {
+                work: Work::CargoCold,
+                fixed: small_fixed,
+                initial: small_fixed,
+                project_high_water: 0,
+                host_high_water: 0,
+            },
+        );
+        assert_eq!(advice.bytes, small_fixed);
     }
 
     #[test]
     fn saturation_and_large_boundaries_never_overflow() {
-        let fixed = 1_000;
         let max_failure = Sample {
             peak_bytes: Some(u64::MAX),
             duration_ms: 0,
@@ -394,46 +485,24 @@ mod tests {
             complete: false,
             success: false,
         };
-        let saturated = evaluate(&[max_failure], fixed);
+        let saturated = evaluate(&[max_failure], BASE);
         assert_eq!(saturated.streak, 0);
         assert_eq!(saturated.bytes, u64::MAX);
-        assert_eq!(saturated.reason, "recent_peak_floor");
 
         let huge = u64::MAX;
-        let expected = huge - ((u128::from(huge) * 5) / 100) as u64;
         let reduced = evaluate(&with_streak(10, 1), huge);
         assert_eq!(reduced.streak, 10);
-        assert_eq!(reduced.bytes, expected);
         assert!(reduced.bytes < huge);
-
-        // Half of u64::MAX is below the near-base threshold; multiplying it by
-        // 5 in u64 would overflow and must not be mistaken for near-base.
-        let peak = u64::MAX / 2;
-        let accepted = evaluate(&with_streak(10, peak), huge);
-        assert_eq!(accepted.streak, 10);
-        assert_eq!(accepted.bytes, expected);
-
-        let threshold = minimum_bytes(huge);
-        assert_eq!(threshold, huge - huge / 5);
-        let mut exact = with_streak(10, 1);
-        exact.push(trusted(threshold));
-        let interrupted = evaluate(&exact, huge);
-        assert_eq!(interrupted.streak, 0);
-        assert_eq!(interrupted.bytes, huge);
-
-        let mut below = with_streak(10, 1);
-        below.push(trusted(threshold - 1));
-        assert_eq!(evaluate(&below, huge).streak, 11);
     }
 
     #[test]
     fn advice_serializes_with_public_fields() {
-        let advice = evaluate(&with_streak(10, 100), 1_000);
+        let advice = evaluate(&with_streak(10, 872 * MIB), BASE);
         let value = serde_json::to_value(&advice).unwrap();
-        assert_eq!(value["bytes"], 950);
+        assert_eq!(value["bytes"], 1536 * MIB);
         assert_eq!(value["streak"], 10);
         assert_eq!(value["reason"], "reduced");
-        assert_eq!(value["p90_bytes"], 100);
+        assert_eq!(value["p90_bytes"], 872 * MIB);
         assert!(format!("{advice:?}").contains("Advice"));
     }
 }

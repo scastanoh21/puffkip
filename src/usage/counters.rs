@@ -7,16 +7,39 @@ pub(super) fn single(value: (u64, u64)) -> Reading {
     Reading::from([((0, 0), value)])
 }
 
+pub(super) struct Diff {
+    pub read: u64,
+    pub written: u64,
+    pub partial: bool,
+}
+
+#[cfg(test)]
 pub(super) fn difference(old: &Reading, new: &Reading) -> Option<(u64, u64)> {
-    if old.len() != new.len() || new.is_empty() {
+    difference_detail(old, new).map(|diff| (diff.read, diff.written))
+}
+
+pub(super) fn difference_detail(old: &Reading, new: &Reading) -> Option<Diff> {
+    if old.is_empty() || new.is_empty() {
         return None;
     }
-    new.iter().try_fold((0u64, 0u64), |(r, w), (key, (a, b))| {
-        let (x, y) = old.get(key)?;
-        Some((
-            r.checked_add(a.checked_sub(*x)?)?,
-            w.checked_add(b.checked_sub(*y)?)?,
-        ))
+    let mut read = 0u64;
+    let mut written = 0u64;
+    let mut matched = 0usize;
+    for (key, (a, b)) in new {
+        let Some((x, y)) = old.get(key) else {
+            continue;
+        };
+        read = read.checked_add(a.checked_sub(*x)?)?;
+        written = written.checked_add(b.checked_sub(*y)?)?;
+        matched += 1;
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(Diff {
+        read,
+        written,
+        partial: matched != old.len() || matched != new.len(),
     })
 }
 
@@ -74,14 +97,35 @@ mod linux {
     }
     // Process-wide /proc/PID/io includes reaped children. Task files
     // isolate individual threads and avoid counting a child again at exit.
+    // Skip individual threads that disappear mid-scan rather than discarding
+    // the entire process reading.
     pub(super) fn read(dir: &Path) -> Option<super::Reading> {
         let mut result = super::Reading::new();
         for entry in std::fs::read_dir(dir).ok()?.take(257) {
-            let path = entry.ok()?.path();
-            let tid = path.file_name()?.to_str()?.parse().ok()?;
-            let at = start(&path)?;
-            let io = parse_io(&bounded(&path.join("io"))?)?;
-            if at != start(&path)? || result.insert((tid, at), io).is_some() || result.len() > 256 {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let path = entry.path();
+            let Some(tid) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse().ok())
+            else {
+                continue;
+            };
+            let Some(at) = start(&path) else {
+                continue;
+            };
+            let Some(raw) = bounded(&path.join("io")) else {
+                continue;
+            };
+            let Some(io) = parse_io(&raw) else {
+                continue;
+            };
+            if start(&path) != Some(at) {
+                continue;
+            }
+            if result.insert((tid, at), io).is_some() || result.len() > 256 {
                 return None;
             }
         }
@@ -136,7 +180,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_sum_requires_same_threads_and_monotonic_counters() {
+    fn task_sum_uses_stable_thread_intersection_and_monotonic_counters() {
         let d = tempfile::tempdir().unwrap();
         let write = |tid: u32, at: u64, n: u64| {
             let p = d.path().join(tid.to_string());
@@ -152,12 +196,28 @@ mod tests {
         write(2, 2, 9);
         let old = linux::read(d.path()).unwrap();
         let delta = || difference(&old, &linux::read(d.path()).unwrap());
+        let detail = || difference_detail(&old, &linux::read(d.path()).unwrap());
         write(1, 1, 11);
         write(2, 2, 13);
         assert_eq!(delta(), Some((8, 0)));
+        assert!(!detail().unwrap().partial);
+        // Non-monotonic counter on a stable thread still invalidates the delta.
         write(2, 2, 8);
         assert_eq!(delta(), None);
+        // Reused tid with a new start_time is excluded; stable thread (1, 1) still contributes.
         write(2, 3, 14);
+        assert_eq!(delta(), Some((4, 0)));
+        assert!(detail().unwrap().partial);
+        // A newly spawned thread does not discard the existing stable thread delta.
+        write(3, 5, 50);
+        assert_eq!(delta(), Some((4, 0)));
+        assert!(detail().unwrap().partial);
+        // Removing thread 2 leaves stable thread (1, 1) intact.
+        std::fs::remove_dir_all(d.path().join("2")).unwrap();
+        assert_eq!(delta(), Some((4, 0)));
+        assert!(detail().unwrap().partial);
+        // When no stable (tid, start_time) pairs overlap at all, return None.
+        write(1, 9, 20);
         assert_eq!(delta(), None);
     }
     #[test]

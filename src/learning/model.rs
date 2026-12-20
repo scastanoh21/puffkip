@@ -113,6 +113,16 @@ impl History {
         self.rows.get(&work).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Persistent all-time maximum observed peak for a work class.
+    pub(super) fn max_peak(&self, work: Work) -> Option<u64> {
+        self.known_max(work)
+    }
+
+    /// Persistent high-water reservation floor for a work class.
+    pub(super) fn high_water(&self, work: Work) -> u64 {
+        self.high_water.get(&work).copied().unwrap_or(0)
+    }
+
     /// Recommend a reservation from trusted percentiles and all known peaks.
     pub fn recommend(&self, work: Work, fixed: u64) -> Report {
         let rows = self.rows(work);

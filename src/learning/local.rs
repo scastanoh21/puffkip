@@ -1,12 +1,44 @@
 //! Small per-project series. Only digests and closed workload names reach SQL.
-use super::{Sample, Work};
+use super::{Sample, Work, reduction::is_trusted};
 use crate::database::{err, hex};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use std::io;
+
+const MIN_TRUSTED_P90: usize = 5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ProjectProfile {
+    #[serde(default)]
+    pub samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_peak: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_water: Option<u64>,
+}
 
 fn label(work: Work) -> io::Result<String> {
     serde_json::from_value(serde_json::to_value(work)?).map_err(Into::into)
 }
+
+fn with_half_margin(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes.div_ceil(2))
+}
+
+fn with_quarter_margin(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes.div_ceil(4))
+}
+
+fn nearest_rank(values: &mut [u64], percentile: usize) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let rank = (values.len() * percentile).div_ceil(100).max(1);
+    let index = rank.min(values.len()).saturating_sub(1);
+    Some(values[index])
+}
+
 pub(super) fn rows(c: &Connection, id: [u8; 32], work: Work) -> io::Result<Vec<Sample>> {
     let mut q = c
         .prepare("SELECT data FROM samples WHERE project=? AND work=? ORDER BY slot DESC LIMIT 33")
@@ -24,20 +56,135 @@ pub(super) fn rows(c: &Connection, id: [u8; 32], work: Work) -> io::Result<Vec<S
     series.reverse();
     Ok(series)
 }
+
+pub(super) fn profile(c: &Connection, id: [u8; 32], work: Work) -> io::Result<ProjectProfile> {
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT data FROM profiles WHERE project=? AND work=?",
+            params![hex(id), label(work)?],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    match raw {
+        Some(text) => Ok(serde_json::from_str(&text)?),
+        None => Ok(ProjectProfile::default()),
+    }
+}
+
 pub(super) fn record(c: &Connection, id: [u8; 32], work: Work, sample: Sample) -> io::Result<()> {
     let project = hex(id);
-    let work = label(work)?;
-    c.execute("INSERT OR REPLACE INTO projects VALUES(?,(SELECT coalesce(max(updated),0)+1 FROM projects))",[&project]).map_err(err)?;
-    c.execute("INSERT INTO samples SELECT ?1,?2,coalesce(max(slot),0)+1,?3 FROM samples WHERE project=?1 AND work=?2",params![project,work,serde_json::to_string(&sample)?]).map_err(err)?;
-    c.execute("DELETE FROM samples WHERE project=?1 AND work=?2 AND slot<=(SELECT max(slot)-32 FROM samples WHERE project=?1 AND work=?2)",params![project,work]).map_err(err)?;
-    c.execute("INSERT OR REPLACE INTO profiles SELECT ?1,?2,json_object('samples',count(*)) FROM samples WHERE project=?1 AND work=?2",params![project,work]).map_err(err)?;
-    if c.execute("DELETE FROM projects WHERE project IN (SELECT project FROM projects ORDER BY updated DESC LIMIT -1 OFFSET 64)",[]).map_err(err)?!=0{
-        c.execute_batch("DELETE FROM samples WHERE project<>'' AND project NOT IN (SELECT project FROM projects);
-                         DELETE FROM profiles WHERE project<>'' AND project NOT IN (SELECT project FROM projects);").map_err(err)?;
+    let work_name = label(work)?;
+    let mut prof = profile(c, id, work)?;
+    let before = rows(c, id, work)?;
+    // Preserve any existing retained peaks before insertion/eviction.
+    for existing in &before {
+        if let Some(peak) = existing.peak_bytes.filter(|p| *p > 0) {
+            prof.max_peak = Some(prof.max_peak.map_or(peak, |known| known.max(peak)));
+        }
+    }
+
+    c.execute(
+        "INSERT OR REPLACE INTO projects VALUES(?,(SELECT coalesce(max(updated),0)+1 FROM projects))",
+        [&project],
+    )
+    .map_err(err)?;
+    c.execute(
+        "INSERT INTO samples SELECT ?1,?2,coalesce(max(slot),0)+1,?3 FROM samples WHERE project=?1 AND work=?2",
+        params![project, work_name, serde_json::to_string(&sample)?],
+    )
+    .map_err(err)?;
+
+    // Keep at most 32 rows per (project, work). When evicting, drop insufficient
+    // successful (fast/partial no-op) rows first so repeated fast runs cannot
+    // flush trusted build history out of the 32-row window.
+    let count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM samples WHERE project=?1 AND work=?2",
+            params![project, work_name],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if count > 32 {
+        let mut q = c
+            .prepare(
+                "SELECT slot, data FROM samples WHERE project=?1 AND work=?2 ORDER BY slot ASC",
+            )
+            .map_err(err)?;
+        let entries: Vec<(i64, Sample)> = q
+            .query_map(params![project, work_name], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?
+            .map(|res| {
+                let (slot, raw) = res.map_err(err)?;
+                Ok((slot, serde_json::from_str::<Sample>(&raw)?))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let excess = entries.len().saturating_sub(32);
+        let mut candidates: Vec<(u8, i64)> = entries
+            .iter()
+            .map(|(slot, s)| {
+                let tier = if s.success && !is_trusted(s) { 0 } else { 1 };
+                (tier, *slot)
+            })
+            .collect();
+        candidates.sort_unstable();
+        for (_, slot) in candidates.into_iter().take(excess) {
+            c.execute(
+                "DELETE FROM samples WHERE project=?1 AND work=?2 AND slot=?3",
+                params![project, work_name, slot],
+            )
+            .map_err(err)?;
+        }
+    }
+
+    let retained = rows(c, id, work)?;
+    if let Some(peak) = sample.peak_bytes.filter(|p| *p > 0) {
+        prof.max_peak = Some(prof.max_peak.map_or(peak, |known| known.max(peak)));
+    }
+    let mut trusted_peaks: Vec<u64> = retained
+        .iter()
+        .filter(|s| is_trusted(s))
+        .filter_map(|s| s.peak_bytes.filter(|p| *p > 0))
+        .collect();
+    let max_floor = prof.max_peak.map(with_quarter_margin).unwrap_or(0);
+    let p90_floor = if trusted_peaks.len() >= MIN_TRUSTED_P90 {
+        nearest_rank(&mut trusted_peaks, 90)
+            .map(with_half_margin)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let next_hw = prof.high_water.unwrap_or(0).max(max_floor).max(p90_floor);
+    prof.high_water = (next_hw > 0).then_some(next_hw);
+    prof.samples = retained.len();
+
+    c.execute(
+        "INSERT OR REPLACE INTO profiles(project, work, data) VALUES (?1, ?2, ?3)",
+        params![project, work_name, serde_json::to_string(&prof)?],
+    )
+    .map_err(err)?;
+    if c.execute(
+        "DELETE FROM projects WHERE project IN (SELECT project FROM projects ORDER BY updated DESC LIMIT -1 OFFSET 64)",
+        [],
+    )
+    .map_err(err)?
+        != 0
+    {
+        c.execute_batch(
+            "DELETE FROM samples WHERE project<>'' AND project NOT IN (SELECT project FROM projects);
+             DELETE FROM profiles WHERE project<>'' AND project NOT IN (SELECT project FROM projects);",
+        )
+        .map_err(err)?;
     }
     Ok(())
 }
+
 pub(super) fn clear(c: &Connection) -> io::Result<()> {
-    c.execute_batch("DELETE FROM projects; DELETE FROM samples WHERE project<>''; DELETE FROM profiles WHERE project<>'';
-    UPDATE jobs SET project=NULL,work=NULL WHERE project IS NOT NULL OR work IS NOT NULL;").map_err(err)
+    c.execute_batch(
+        "DELETE FROM projects; DELETE FROM samples WHERE project<>''; DELETE FROM profiles WHERE project<>'';
+    UPDATE jobs SET project=NULL,work=NULL WHERE project IS NOT NULL OR work IS NOT NULL;",
+    )
+    .map_err(err)
 }

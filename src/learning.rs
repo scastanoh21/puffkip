@@ -176,17 +176,45 @@ impl Book {
         self.capacity = total.map(|total| (total, margin, slots));
     }
 
-    fn project_size(&self, work: Work, fixed: u64, rows: &[Sample]) -> (u64, &'static str, u64) {
+    fn host_high_water(&self, work: Work) -> u64 {
+        let stored = self.data.history.high_water(work);
+        let max_peak = self
+            .data
+            .history
+            .max_peak(work)
+            .map(reduction::with_quarter_margin)
+            .unwrap_or(0);
+        stored.max(max_peak)
+    }
+
+    fn project_advice(
+        &self,
+        work: Work,
+        fixed: u64,
+        rows: &[Sample],
+        profile: local::ProjectProfile,
+    ) -> (reduction::Advice, u64) {
         let initial = self.capacity.map_or(fixed, |(total, margin, slots)| {
             hardware::initial(work, fixed, total, margin, slots)
         });
-        if initial < fixed && rows.len() < 10 {
-            let (bytes, reason) =
-                bootstrap::seed(rows, self.data.history.rows(work), initial, fixed);
-            return (bytes, reason, initial);
-        }
-        let advice = reduction::evaluate(rows, fixed);
-        (advice.bytes, advice.reason, initial)
+        let project_high_water = profile.high_water.unwrap_or(0).max(
+            profile
+                .max_peak
+                .map(reduction::with_quarter_margin)
+                .unwrap_or(0),
+        );
+        let advice = reduction::evaluate_with(
+            rows,
+            self.data.history.rows(work),
+            reduction::Context {
+                work,
+                fixed,
+                initial,
+                project_high_water,
+                host_high_water: self.host_high_water(work),
+            },
+        );
+        (advice, initial)
     }
 
     pub fn bytes(&self, bytes: u64, hint: Option<Hint>) -> u64 {
@@ -207,7 +235,8 @@ impl Book {
             && let Some(c) = &self.db
         {
             return local::rows(c, id, work)
-                .map(|rows| self.project_size(work, bytes, &rows).0)
+                .and_then(|rows| Ok((rows, local::profile(c, id, work)?)))
+                .map(|(rows, profile)| self.project_advice(work, bytes, &rows, profile).0.bytes)
                 .unwrap_or(bytes);
         }
         if !matches!(self.data.mode, Setting::Apply | Setting::Reduce) {
@@ -254,17 +283,19 @@ impl Book {
                     project,
                     unclassified: false,
                 };
-                let rows = match (project, self.db.as_ref()) {
-                    (Some(id), Some(c)) => local::rows(c, id, profile)?,
-                    _ => vec![],
+                let (rows, proj_profile) = match (project, self.db.as_ref()) {
+                    (Some(id), Some(c)) => (
+                        local::rows(c, id, profile)?,
+                        local::profile(c, id, profile)?,
+                    ),
+                    _ => (vec![], local::ProjectProfile::default()),
                 };
-                let advice = reduction::evaluate(&rows, fixed);
-                let (_, stage, initial) = self.project_size(profile, fixed, &rows);
+                let (advice, initial) = self.project_advice(profile, fixed, &rows, proj_profile);
                 let bootstrapping = project.is_some()
                     && self.data.mode == Setting::Reduce
                     && !self.failed
                     && initial < fixed
-                    && rows.len() < 10;
+                    && advice.streak < reduction::GLIDE_START_STREAK;
                 let mut history = History::default();
                 for row in &rows {
                     history.observe(profile, *row);
@@ -277,13 +308,14 @@ impl Book {
                     Setting::Observe => "observe_only",
                     Setting::Apply => "increases_only",
                     Setting::Reduce if project.is_none() => "no_project",
-                    Setting::Reduce => stage,
+                    Setting::Reduce => advice.reason,
                 };
+                let minimum_bytes = reduction::class_floor(profile).min(fixed);
                 return Ok(
                     json!({"mode":self.data.mode,"profile":profile,"scope":if project.is_some(){"project"}else{"host"},"report":report,"rows":rows,
                     "fixed_bytes":fixed,"automatic_bytes":self.bytes(fixed,Some(hint)),"reason":reason,
                     "hardware_bytes":initial,"bootstrap":bootstrapping,
-                    "minimum_bytes":if bootstrapping { initial }else{fixed-fixed/5},"minimum_streak":10,"step_percent":5,"step_samples":5,
+                    "minimum_bytes":minimum_bytes,"minimum_streak":reduction::CONVERGED_STREAK,"step_percent":5,"step_samples":5,
                     "empirical_bytes":report.p90_bytes.map(|n|n.saturating_add(n.div_ceil(4))),"advice":advice}),
                 );
             }
@@ -542,7 +574,8 @@ mod project_tests {
         .unwrap();
         drop(b);
         let mut b = Book::open(dir.path()).unwrap();
-        assert_eq!(b.bytes(BASE, Some(hint(1))), BASE * 95 / 100);
+        // 10 clean Typecheck runs at 128 MiB converge to Typecheck class_floor (1024 MiB).
+        assert_eq!(b.bytes(BASE, Some(hint(1))), 1024 << 20);
         assert_eq!(b.bytes(BASE, Some(hint(2))), BASE);
         for h in [
             Hint {
@@ -612,5 +645,98 @@ mod project_tests {
             serde_json::from_slice(&std::fs::read(dir.path().join("learning.json")).unwrap())
                 .unwrap();
         assert_eq!(old.mode, Setting::Observe);
+    }
+
+    #[test]
+    fn persistent_project_high_water_and_fast_clean_runs_survive_restart_and_eviction() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        drop(crate::store::State::open(dir.path()).unwrap());
+        let mut b = Book::open(dir.path()).unwrap();
+        b.capacity(Some(16 << 30), 2 << 30, 4);
+        b.control(Command::Set {
+            mode: Setting::Reduce,
+            yes: true,
+        })
+        .unwrap();
+
+        let observe_work = |book: &mut Book, project: u8, work: Work, mib: u64, ok: bool| {
+            let mut c = Capture::new(work);
+            c.project = Some([project; 32]);
+            c.start = Instant::now() - Duration::from_secs(2);
+            for n in 1..=3 {
+                c.observe(Some((
+                    c.start + Duration::from_millis(n * 500),
+                    Some(mib << 20),
+                )));
+            }
+            book.record(c, ok);
+            assert!(!book.failed);
+        };
+        let hint_work = |project: u8, work: Work| Hint {
+            work,
+            explicit: false,
+            unclassified: false,
+            project: Some([project; 32]),
+        };
+
+        // 1. Light Cargo (~872 MiB) converges smoothly to 1536 MiB and ignores fast clean runs.
+        let mut prev = BASE;
+        for _ in 0..10 {
+            observe_work(&mut b, 10, Work::Cargo, 872, true);
+            let cur = b.bytes(BASE, Some(hint_work(10, Work::Cargo)));
+            assert!(cur <= prev);
+            prev = cur;
+        }
+        assert_eq!(b.bytes(BASE, Some(hint_work(10, Work::Cargo))), 1536 << 20);
+        // 40 fast clean (< 1s, 1 reading) runs must neither rebound nor evict trusted history.
+        for _ in 0..40 {
+            let mut c = Capture::new(Work::Cargo);
+            c.project = Some([10; 32]);
+            c.start = Instant::now() - Duration::from_millis(300);
+            c.observe(Some((
+                c.start + Duration::from_millis(200),
+                Some(200 << 20),
+            )));
+            b.record(c, true);
+        }
+        assert_eq!(b.bytes(BASE, Some(hint_work(10, Work::Cargo))), 1536 << 20);
+
+        // 2. Light Vitest (~850 MiB) glides monotonically from 3584 MiB (sample 0..4) through
+        //    sample 9 -> sample 10 with zero upward jump.
+        let mut prev_v = b.bytes(BASE, Some(hint_work(11, Work::Vitest)));
+        assert_eq!(prev_v, 3584 << 20);
+        for _ in 0..10 {
+            observe_work(&mut b, 11, Work::Vitest, 850, true);
+            let cur = b.bytes(BASE, Some(hint_work(11, Work::Vitest)));
+            assert!(cur <= prev_v);
+            prev_v = cur;
+        }
+        assert_eq!(b.bytes(BASE, Some(hint_work(11, Work::Vitest))), 1280 << 20);
+
+        // 3. Heavy Typecheck (~4387 MiB) reserves ~6.5 GiB (6656 MiB) and survives >32 light runs
+        //    plus a daemon restart via persistent project high_water.
+        for _ in 0..5 {
+            observe_work(&mut b, 12, Work::Typecheck, 4387, true);
+        }
+        assert_eq!(
+            b.bytes(BASE, Some(hint_work(12, Work::Typecheck))),
+            6656 << 20
+        );
+        for _ in 0..35 {
+            observe_work(&mut b, 12, Work::Typecheck, 600, true);
+        }
+        drop(b);
+        let mut b = Book::open(dir.path()).unwrap();
+        b.capacity(Some(16 << 30), 2 << 30, 4);
+        assert_eq!(
+            b.bytes(BASE, Some(hint_work(12, Work::Typecheck))),
+            6656 << 20
+        );
+        b.control(Command::Clear { yes: true }).unwrap();
+        assert_eq!(
+            b.bytes(BASE, Some(hint_work(12, Work::Typecheck))),
+            4096 << 20
+        );
     }
 }

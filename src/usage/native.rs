@@ -31,6 +31,7 @@ pub(super) fn scan(roots: &[(u64, Identity)]) -> io::Result<Vec<Row>> {
                     io: None,
                     cpu_ns: None,
                     private: None,
+                    vanished: false,
                 },
             );
         }
@@ -42,13 +43,28 @@ pub(super) fn scan(roots: &[(u64, Identity)]) -> io::Result<Vec<Row>> {
         .collect();
     for pid in members {
         if start.elapsed() > Duration::from_millis(400) {
-            return Err(io::Error::other("usage scan timeout"));
+            if let Some(row) = rows.get_mut(&pid) {
+                row.rss = None;
+                row.private = None;
+                row.cpu_ns = None;
+                row.io = None;
+                row.vanished = true;
+            }
+            continue;
         }
         let row = rows.get_mut(&pid).expect("identified member");
         read(row);
         row.io = super::counters::read(pid);
-        if !crate::identity::inspect(pid)?.is_some_and(|id| same_process(&id, &row.id)) {
-            return Err(io::Error::other("process changed during scan"));
+        let stable = matches!(
+            crate::identity::inspect(pid),
+            Ok(Some(id)) if same_process(&id, &row.id)
+        );
+        if !stable {
+            row.rss = None;
+            row.private = None;
+            row.cpu_ns = None;
+            row.io = None;
+            row.vanished = true;
         }
     }
     Ok(rows.into_values().collect())

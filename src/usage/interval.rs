@@ -57,6 +57,9 @@ fn ambiguous_tickets(roots: &[(u64, Identity)]) -> BTreeSet<u64> {
 fn members(rows: &Rows, roots: &[(u64, Identity)]) -> BTreeMap<u64, BTreeSet<u32>> {
     let mut members: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
     for (&pid, row) in rows {
+        if row.vanished {
+            continue;
+        }
         let Some(ticket) = owner(row, rows, roots) else {
             continue;
         };
@@ -67,6 +70,22 @@ fn members(rows: &Rows, roots: &[(u64, Identity)]) -> BTreeMap<u64, BTreeSet<u32
     members
 }
 
+fn vanished_members(rows: &Rows, roots: &[(u64, Identity)]) -> BTreeMap<u64, BTreeSet<u32>> {
+    let mut vanished: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
+    for (&pid, row) in rows {
+        if !row.vanished {
+            continue;
+        }
+        let Some(ticket) = owner(row, rows, roots) else {
+            continue;
+        };
+        if unique_root(ticket, roots) {
+            vanished.entry(ticket).or_default().insert(pid);
+        }
+    }
+    vanished
+}
+
 pub(super) fn compute(
     prev: &Rows,
     rows: &Rows,
@@ -75,6 +94,7 @@ pub(super) fn compute(
 ) -> BTreeMap<u64, Delta> {
     let old_members = members(prev, old_roots);
     let new_members = members(rows, roots);
+    let vanished = vanished_members(rows, roots);
     let old_root_by_ticket = roots_by_ticket(old_roots);
     let new_root_by_ticket = roots_by_ticket(roots);
     let old_ambiguous = ambiguous_tickets(old_roots);
@@ -84,6 +104,7 @@ pub(super) fn compute(
     tickets.extend(new_root_by_ticket.keys().copied());
     tickets.extend(old_members.keys().copied());
     tickets.extend(new_members.keys().copied());
+    tickets.extend(vanished.keys().copied());
 
     let mut deltas = BTreeMap::new();
     for ticket in tickets {
@@ -99,6 +120,14 @@ pub(super) fn compute(
         }
         if let Some(new_set) = new_set {
             for pid in new_set {
+                if !old_set.is_some_and(|set| set.contains(pid)) {
+                    miss(&mut delta);
+                }
+            }
+        }
+        if let Some(vanished_set) = vanished.get(&ticket) {
+            for pid in vanished_set {
+                // Only count vanished members that were not already counted via old_set \ new_set.
                 if !old_set.is_some_and(|set| set.contains(pid)) {
                     miss(&mut delta);
                 }
@@ -125,18 +154,18 @@ pub(super) fn compute(
                     miss(&mut delta);
                     continue;
                 }
-                let Some((read, written)) = old_row
+                let Some(diff) = old_row
                     .io
                     .as_ref()
                     .zip(new_row.io.as_ref())
-                    .and_then(|(old, new)| super::counters::difference(old, new))
+                    .and_then(|(old, new)| super::counters::difference_detail(old, new))
                 else {
                     miss(&mut delta);
                     continue;
                 };
                 let (Some(next_read), Some(next_written), Some(next_measured)) = (
-                    delta.read.checked_add(read),
-                    delta.written.checked_add(written),
+                    delta.read.checked_add(diff.read),
+                    delta.written.checked_add(diff.written),
                     delta.measured.checked_add(1),
                 ) else {
                     miss(&mut delta);
@@ -145,18 +174,21 @@ pub(super) fn compute(
                 delta.read = next_read;
                 delta.written = next_written;
                 delta.measured = next_measured;
+                if diff.partial {
+                    miss(&mut delta);
+                }
             }
         }
 
         let old_leader_missing = old_root_by_ticket.get(&ticket).is_some_and(|root| {
             !prev
                 .get(&root.pid)
-                .is_some_and(|row| same_process(&row.id, root))
+                .is_some_and(|row| !row.vanished && same_process(&row.id, root))
         });
         let new_leader_missing = new_root_by_ticket.get(&ticket).is_some_and(|root| {
             !rows
                 .get(&root.pid)
-                .is_some_and(|row| same_process(&row.id, root))
+                .is_some_and(|row| !row.vanished && same_process(&row.id, root))
         });
         let unstable_root = matches!(
             (
@@ -200,6 +232,7 @@ mod tests {
             private: None,
             cpu_ns: None,
             io: io.map(super::super::counters::single),
+            vanished: false,
         }
     }
 

@@ -1,95 +1,77 @@
 //! Pure early-evidence reservation seeding for automatic project reduction.
 //!
-//! Gating to automatic project `Reduce` mode, including the `initial < fixed`
-//! precondition, remains with the caller. This module only computes the seeded
-//! bytes and a stable reason from retained local and host samples.
-//!
-//! Reasons:
-//! * `hardware_initial`: the hardware initial reservation dominates.
-//! * `host_peak_floor`: the largest retained host peak plus 25% dominates.
-//! * `local_peak_floor`: the largest retained local peak plus 50% dominates.
-//! * `untrusted_fixed_floor`: an unusable local sample restores at least `fixed`.
-//! * With ten or more local samples, the reasons from
-//!   [`super::reduction::evaluate`] are returned unchanged.
+//! Covers cold start and early local evidence (`< 3` trailing trusted local
+//! samples). Fast or incomplete successful runs (`exit == 0`) are treated as
+//! insufficient samples (no-op) rather than rebounding to `fixed`, while
+//! genuine failures (`!success`) rebound immediately to at least `fixed`.
+//! Persistent project and host high-water floors protect against spikes even
+//! after older rows roll out of the 32-sample window.
 
 use super::model::Sample;
-use super::reduction::evaluate;
+use super::reduction::{is_trusted, round_up_step, with_half_margin, with_quarter_margin};
 
-const REDUCTION_SAMPLES: usize = 10;
 const HOST_FLOOR_TRUSTED: usize = 3;
-const MIN_READINGS: u32 = 3;
-const MIN_DURATION_MS: u64 = 1_000;
 
-/// Seed a project reservation from hardware initial, host history and local evidence.
-pub(super) fn seed(
+/// Seed a project reservation during early local evidence (`< 3` trusted runs).
+pub(super) fn seed_with_high_water(
     local: &[Sample],
     host: &[Sample],
     initial: u64,
     fixed: u64,
+    host_high_water: u64,
+    project_high_water: u64,
 ) -> (u64, &'static str) {
-    if local.len() >= REDUCTION_SAMPLES {
-        let advice = evaluate(local, fixed);
-        return (advice.bytes, advice.reason);
-    }
-
-    if local.is_empty() {
-        let host_floor = max_peak(host).map(with_quarter_margin).unwrap_or(0);
-        return if host_floor > initial {
-            (host_floor, "host_peak_floor")
-        } else {
-            (initial, "hardware_initial")
-        };
-    }
-
+    let initial = initial.min(fixed);
     let trusted = local.iter().filter(|sample| is_trusted(sample)).count();
-    let has_untrusted = trusted < local.len();
-    let local_floor = max_peak(local).map(with_half_margin).unwrap_or(0);
+    let has_failure = local.iter().any(|sample| !sample.success);
+
+    let local_peak = max_peak(local);
+    let local_floor = local_peak
+        .map(with_half_margin)
+        .map(|b| round_up_step(b, fixed))
+        .unwrap_or(0);
+    let project_hw_floor = round_up_step(project_high_water, fixed);
     let host_floor = if trusted < HOST_FLOOR_TRUSTED {
-        max_peak(host).map(with_quarter_margin).unwrap_or(0)
+        let host_retained = max_peak(host).map(with_quarter_margin).unwrap_or(0);
+        round_up_step(host_retained.max(host_high_water), fixed)
     } else {
         0
     };
 
-    let mut bytes = initial;
-    let mut reason = "hardware_initial";
-    if local_floor > bytes {
-        bytes = local_floor;
-        reason = "local_peak_floor";
-    }
-    if host_floor > bytes {
-        bytes = host_floor;
-        reason = "host_peak_floor";
-    }
-    if has_untrusted && fixed >= bytes {
-        bytes = fixed;
-        reason = "untrusted_fixed_floor";
+    let (mut bytes, mut reason) = if has_failure {
+        (fixed, "rebound")
+    } else if initial < fixed {
+        (initial, "hardware_initial")
+    } else if local.is_empty() {
+        (fixed, "no_samples")
+    } else {
+        (fixed, "warming")
+    };
+
+    for (floor, label) in [
+        (project_hw_floor, "high_water_floor"),
+        (local_floor, "local_peak_floor"),
+        (host_floor, "host_peak_floor"),
+    ] {
+        if floor > bytes {
+            bytes = floor;
+            reason = label;
+        }
     }
     (bytes, reason)
 }
 
-fn is_trusted(sample: &Sample) -> bool {
-    sample.success
-        && sample.complete
-        && sample.duration_ms >= MIN_DURATION_MS
-        && sample.readings >= MIN_READINGS
-        && matches!(sample.peak_bytes, Some(peak) if peak > 0)
-}
-
 fn max_peak(samples: &[Sample]) -> Option<u64> {
-    samples.iter().filter_map(|sample| sample.peak_bytes).max()
-}
-
-fn with_half_margin(bytes: u64) -> u64 {
-    bytes.saturating_add(bytes.div_ceil(2))
-}
-
-fn with_quarter_margin(bytes: u64) -> u64 {
-    bytes.saturating_add(bytes.div_ceil(4))
+    samples
+        .iter()
+        .filter_map(|sample| sample.peak_bytes.filter(|peak| *peak > 0))
+        .max()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::learning::reduction::{MIN_DURATION_MS, MIN_READINGS};
 
     fn clean(peak: u64) -> Sample {
         Sample {
@@ -99,6 +81,10 @@ mod tests {
             complete: true,
             success: true,
         }
+    }
+
+    fn seed(local: &[Sample], host: &[Sample], initial: u64, fixed: u64) -> (u64, &'static str) {
+        seed_with_high_water(local, host, initial, fixed, 0, 0)
     }
 
     #[test]
@@ -126,15 +112,16 @@ mod tests {
             seed(&[], &[failed], 1_000, fixed),
             (5_000, "host_peak_floor")
         );
-        let missing = Sample {
-            peak_bytes: None,
-            ..failed
-        };
+        // Persistent host high_water protects even after host rows roll out.
         assert_eq!(
-            seed(&[], &[missing], 1_000, fixed),
-            (1_000, "hardware_initial")
+            seed_with_high_water(&[], &[], 1_000, fixed, 3_500, 0),
+            (3_500, "host_peak_floor")
         );
-        assert!(seed(&[], &[], 1_000, fixed).0 < fixed);
+        // Persistent project high_water protects even when local rows are empty.
+        assert_eq!(
+            seed_with_high_water(&[], &[], 1_000, fixed, 0, 2_500),
+            (2_500, "high_water_floor")
+        );
     }
 
     #[test]
@@ -153,35 +140,66 @@ mod tests {
             seed(&[max], &[], 0, u64::MAX),
             (u64::MAX, "local_peak_floor")
         );
-        let near = clean(u64::MAX - 1);
-        assert_eq!(
-            seed(&[near], &[], u64::MAX - 2, u64::MAX),
-            (u64::MAX, "local_peak_floor")
-        );
     }
 
     #[test]
-    fn early_local_evidence_keeps_initial_and_local_peak_margin() {
-        let fixed = 10_000;
+    fn fast_clean_samples_are_noop_while_failures_rebound() {
+        let fixed = 50_000;
+        let fast_cases = [
+            Sample {
+                complete: false,
+                ..clean(100)
+            },
+            Sample {
+                duration_ms: 999,
+                ..clean(100)
+            },
+            Sample {
+                readings: 2,
+                ..clean(100)
+            },
+            Sample {
+                peak_bytes: None,
+                ..clean(100)
+            },
+            Sample {
+                peak_bytes: Some(0),
+                ..clean(100)
+            },
+        ];
+        for fast in fast_cases {
+            assert_eq!(
+                seed(&[fast], &[], 1_000, fixed),
+                (1_000, "hardware_initial")
+            );
+            assert_eq!(
+                seed(&[clean(100), fast], &[], 1_000, fixed),
+                (1_000, "hardware_initial")
+            );
+        }
+
+        // Genuine failure rebounds to fixed.
+        let failed = Sample {
+            success: false,
+            ..clean(100)
+        };
+        assert_eq!(seed(&[failed], &[], 1_000, fixed), (fixed, "rebound"));
         assert_eq!(
-            seed(&[clean(100)], &[], 1_000, fixed),
-            (1_000, "hardware_initial")
+            seed(&[clean(100), failed], &[], 1_000, fixed),
+            (fixed, "rebound")
         );
-        // 1_000 + ceil(1_000 / 2) = 1_500.
+
+        // A high peak on a fast or failed sample still reserves its own margin.
+        let high_fast = Sample {
+            complete: false,
+            duration_ms: 400,
+            readings: 1,
+            ..clean(40_000)
+        };
         assert_eq!(
-            seed(&[clean(1_000)], &[], 1_000, fixed),
-            (1_500, "local_peak_floor")
+            seed(&[high_fast], &[], 1_000, fixed),
+            (60_000, "local_peak_floor")
         );
-        // 800 + ceil(800 / 2) = 1_200.
-        assert_eq!(
-            seed(&[clean(600), clean(800)], &[], 1_000, fixed),
-            (1_200, "local_peak_floor")
-        );
-        // Clean early evidence may stay below fixed without inventing samples.
-        let three = vec![clean(100); 3];
-        let early = seed(&three, &[], 1_000, fixed);
-        assert_eq!(early, (1_000, "hardware_initial"));
-        assert!(early.0 < fixed);
     }
 
     #[test]
@@ -195,132 +213,10 @@ mod tests {
                 (5_000, "host_peak_floor")
             );
         }
-        for count in 3..=9 {
-            let local = vec![clean(100); count];
-            assert_eq!(
-                seed(&local, &host, 1_000, fixed),
-                (1_000, "hardware_initial")
-            );
-        }
-        let strong_local = vec![clean(4_000); 3];
+        let three = vec![clean(100); 3];
         assert_eq!(
-            seed(&strong_local, &host, 1_000, fixed),
-            (6_000, "local_peak_floor")
+            seed(&three, &host, 1_000, fixed),
+            (1_000, "hardware_initial")
         );
-        let local = vec![clean(100)];
-        assert_eq!(
-            seed(&local, &host, 6_000, fixed),
-            (6_000, "hardware_initial")
-        );
-    }
-
-    #[test]
-    fn any_untrusted_local_sample_restores_at_least_fixed() {
-        let fixed = 50_000;
-        let valid = clean(100);
-        let invalid = [
-            Sample {
-                success: false,
-                ..valid
-            },
-            Sample {
-                complete: false,
-                ..valid
-            },
-            Sample {
-                duration_ms: 999,
-                ..valid
-            },
-            Sample {
-                readings: 2,
-                ..valid
-            },
-            Sample {
-                peak_bytes: None,
-                ..valid
-            },
-            Sample {
-                peak_bytes: Some(0),
-                ..valid
-            },
-        ];
-        for bad in invalid {
-            assert_eq!(
-                seed(&[bad], &[], 1_000, fixed),
-                (fixed, "untrusted_fixed_floor")
-            );
-            assert_eq!(
-                seed(&[clean(100), bad], &[], 1_000, fixed),
-                (fixed, "untrusted_fixed_floor")
-            );
-            let mut four_trusted = vec![clean(100); 4];
-            four_trusted.push(bad);
-            assert_eq!(
-                seed(&four_trusted, &[], 1_000, fixed),
-                (fixed, "untrusted_fixed_floor")
-            );
-        }
-
-        // Boundary values remain trusted and do not force fixed.
-        let boundary = Sample {
-            peak_bytes: Some(100),
-            duration_ms: MIN_DURATION_MS,
-            readings: MIN_READINGS,
-            complete: true,
-            success: true,
-        };
-        let result = seed(&[boundary], &[], 1_000, fixed);
-        assert_eq!(result, (1_000, "hardware_initial"));
-        assert!(result.0 < fixed);
-
-        // A higher untrusted local peak still reserves its own margin.
-        let bad_high = Sample {
-            complete: false,
-            ..clean(40_000)
-        };
-        assert_eq!(
-            seed(&[bad_high], &[], 1_000, fixed),
-            (60_000, "local_peak_floor")
-        );
-
-        // A higher host floor still protects an untrusted local sample.
-        assert_eq!(
-            seed(&[bad_high], &[clean(100_000)], 1_000, fixed),
-            (125_000, "host_peak_floor")
-        );
-    }
-
-    #[test]
-    fn ten_or_more_local_samples_delegate_to_reduction() {
-        let fixed = 1_000;
-        let ten = vec![clean(100); 10];
-        let advice = evaluate(&ten, fixed);
-        assert_eq!(advice.bytes, 950);
-        assert_eq!(advice.reason, "reduced");
-        assert_eq!(
-            seed(&ten, &[clean(9_000)], 100, fixed),
-            (advice.bytes, advice.reason)
-        );
-
-        let mut eleven = ten.clone();
-        eleven.push(clean(100));
-        let advice = evaluate(&eleven, fixed);
-        assert_eq!(
-            seed(&eleven, &[], 100, fixed),
-            (advice.bytes, advice.reason)
-        );
-
-        let mut rebound = ten;
-        rebound.push(Sample {
-            success: false,
-            ..clean(100)
-        });
-        let advice = evaluate(&rebound, fixed);
-        assert_eq!(advice.reason, "rebound");
-        assert_eq!(
-            seed(&rebound, &[], 100, fixed),
-            (advice.bytes, advice.reason)
-        );
-        assert_eq!(seed(&rebound, &[], 100, fixed), (1_000, "rebound"));
     }
 }
