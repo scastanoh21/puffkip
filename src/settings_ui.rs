@@ -6,28 +6,19 @@
 //! external operations are blocked; dirty drafts also block external screens.
 
 use crate::{
+    dashboard::theme::{Theme, is_action_key},
     learning::Setting,
     prevention::Mode as PreventionMode,
     settings::{Snapshot, Values},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph, Wrap},
 };
-
-const MINT: Color = Color::Rgb(105, 223, 179);
-const CYAN: Color = Color::Rgb(100, 206, 231);
-const AMBER: Color = Color::Rgb(244, 188, 107);
-const SLATE: Color = Color::Rgb(92, 118, 148);
-const PETROL: Color = Color::Rgb(16, 54, 72);
-const INK: Color = Color::Rgb(228, 238, 246);
-const MUTED_INK: Color = Color::Rgb(128, 150, 172);
-const BACKDROP: Color = Color::Rgb(9, 20, 29);
-const PANEL: Color = Color::Rgb(13, 30, 43);
 
 const ROWS: [Row; 10] = [
     Row::Mode,
@@ -203,7 +194,7 @@ impl Editor {
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Action {
-        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        if !is_action_key(&key) {
             return Action::None;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -994,103 +985,6 @@ impl Editor {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Theme {
-    color: bool,
-}
-
-impl Theme {
-    fn new(color: bool) -> Self {
-        Self { color }
-    }
-
-    fn fg(self, color: Color) -> Style {
-        if self.color {
-            Style::default().fg(color)
-        } else {
-            Style::default()
-        }
-    }
-
-    fn backdrop(self) -> Style {
-        if self.color {
-            Style::default().bg(BACKDROP)
-        } else {
-            Style::default()
-        }
-    }
-
-    fn panel(self) -> Style {
-        if self.color {
-            Style::default().bg(PANEL)
-        } else {
-            Style::default()
-        }
-    }
-
-    fn text(self) -> Style {
-        self.fg(INK)
-    }
-
-    fn text_bold(self) -> Style {
-        self.text().add_modifier(Modifier::BOLD)
-    }
-
-    fn muted(self) -> Style {
-        self.fg(MUTED_INK)
-    }
-
-    fn cyan(self) -> Style {
-        self.fg(CYAN)
-    }
-
-    fn cyan_bold(self) -> Style {
-        self.cyan().add_modifier(Modifier::BOLD)
-    }
-
-    fn mint(self) -> Style {
-        self.fg(MINT)
-    }
-
-    fn mint_bold(self) -> Style {
-        self.mint().add_modifier(Modifier::BOLD)
-    }
-
-    fn amber(self) -> Style {
-        self.fg(AMBER)
-    }
-
-    fn amber_bold(self) -> Style {
-        self.amber().add_modifier(Modifier::BOLD)
-    }
-
-    fn border(self) -> Style {
-        self.fg(SLATE)
-    }
-
-    fn selected(self) -> Style {
-        if self.color {
-            Style::default()
-                .fg(INK)
-                .bg(PETROL)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        }
-    }
-
-    fn badge(self) -> Style {
-        if self.color {
-            Style::default()
-                .fg(BACKDROP)
-                .bg(AMBER)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        }
-    }
-}
-
 fn panel_block<'a>(
     title: &'a str,
     title_style: Style,
@@ -1253,7 +1147,7 @@ mod tests {
     use super::*;
     use crate::settings::{Snapshot, Values};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
 
     fn snapshot() -> Snapshot {
         Snapshot {

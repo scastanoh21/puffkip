@@ -1,24 +1,19 @@
 //! Terminal dashboard for one pinned Puffkip host.
 mod labels;
+pub(crate) mod theme;
 
 use std::{
     collections::VecDeque,
-    ffi::OsStr,
     io::{self, IsTerminal},
     time::{Duration, Instant},
 };
 
-use crossterm::{
-    cursor,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Terminal,
     backend::{CrosstermBackend, TestBackend},
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph, Wrap},
 };
@@ -28,26 +23,20 @@ use crate::{
     policy::{Decision, Outcome, Reason},
     protocol::{Job, Phase, Reply, Request, Response},
 };
+use theme::{SIGNATURE, TerminalGuard, Theme, is_action_key, terminal_attached};
 
+/// Queue status, the selected ticket and animation refresh every second.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// `Doctor` carries host vitals and, through the CLI, a full client-side
+/// process scan for agent coverage and external builds. Outside the agents
+/// and diagnostics panels ask for it at this slower cadence so watching the
+/// queue does not keep scanning every process on the host.
+const DOCTOR_INTERVAL: Duration = Duration::from_secs(10);
 const MIB: u64 = 1024 * 1024;
 const DETAIL_STEP: i32 = 3;
 const HISTORY_LIMIT: usize = 32;
 
-/// Soft RGB palette: mint health, cyan signal, amber attention, slate borders
-/// and a petrol-blue selection wash. NO_COLOR collapses all of these to plain
-/// styles while keeping bold/reverse emphasis readable.
-const MINT: Color = Color::Rgb(105, 223, 179);
-const CYAN: Color = Color::Rgb(100, 206, 231);
-const AMBER: Color = Color::Rgb(244, 188, 107);
-const SLATE: Color = Color::Rgb(92, 118, 148);
-const SLATE_DIM: Color = Color::Rgb(58, 78, 104);
-const PETROL: Color = Color::Rgb(16, 54, 72);
-const INK: Color = Color::Rgb(228, 238, 246);
-const MUTED_INK: Color = Color::Rgb(128, 150, 172);
-
 const SPARK_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-const SIGNATURE: [char; 4] = ['▂', '▄', '▆', '█'];
 const GIB: u64 = 1024 * MIB;
 
 const DEMO_HOST: &str = "a17c9e42d1b84f06a17c9e42d1b84f06";
@@ -134,28 +123,6 @@ pub fn snapshot(width: u16, height: u16) -> io::Result<String> {
     Ok(out)
 }
 
-fn terminal_attached(stdin: bool, stdout: bool) -> bool {
-    stdin && stdout
-}
-
-struct TerminalGuard;
-
-impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        let guard = Self;
-        execute!(io::stdout(), EnterAlternateScreen, cursor::Hide)?;
-        Ok(guard)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
-    }
-}
-
 mod controls;
 trait Source {
     fn settings(
@@ -185,7 +152,7 @@ impl<F: FnMut(Request) -> io::Result<Response>> Source for QuerySource<'_, F> {
         crate::settings::Snapshot::decode((self.query)(Request::Settings(cmd))?, Some(host))
     }
     fn refresh(&mut self, app: &mut App) -> io::Result<()> {
-        refresh(app, &mut *self.query)?;
+        refresh_cycle(app, &mut *self.query, Instant::now())?;
         if let (Some(host), Some(status)) = (&app.pinned_host, &app.status) {
             app.labels.refresh(host, &status.jobs);
         }
@@ -215,153 +182,57 @@ fn interactive_loop(app: &mut App, source: &mut impl Source) -> io::Result<()> {
             break;
         }
         let timeout = next_refresh.saturating_duration_since(Instant::now());
-        if event::poll(timeout.min(Duration::from_millis(500)))? {
-            match event::read()? {
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press
-                        && key.code == KeyCode::Char('g')
-                        && !app.help =>
-                {
-                    let mut browser = crate::groups_ui::Browser::new(app.theme.color);
-                    let load = |by: &str| {
-                        crate::views::interactive(app.pinned_host.as_deref(), by, app.demo)
-                    };
-                    let mut view = load(&browser.group_by);
-                    let mut refresh = Instant::now() + Duration::from_secs(2);
-                    loop {
-                        terminal.draw(|f| browser.render(f, &view))?;
-                        let before = browser.group_by.clone();
-                        if event::poll(refresh.saturating_duration_since(Instant::now()))?
-                            && let Event::Key(k) = event::read()?
-                            && browser.key(k, &view)
-                        {
-                            break;
-                        }
-                        if Instant::now() >= refresh || before != browser.group_by {
-                            view = load(&browser.group_by);
-                            refresh = Instant::now() + Duration::from_secs(2);
-                        }
-                    }
+        if event::poll(timeout.min(Duration::from_millis(500)))?
+            && let Event::Key(key) = event::read()?
+            && is_action_key(&key)
+        {
+            // Groups and Settings take over the screen, so a held key must
+            // not reopen them: they open on the initial press only.
+            let repeat = key.kind == KeyEventKind::Repeat;
+            match handle_key(app, key) {
+                KeyOutcome::Quit => break,
+                KeyOutcome::SelectionChanged => source.refresh_why(app)?,
+                KeyOutcome::Refresh => next_refresh = Instant::now(),
+                KeyOutcome::Unchanged => {}
+                KeyOutcome::OpenGroups if !repeat => {
+                    browse_groups(&mut terminal, app)?;
                     terminal.clear()?;
                     next_refresh = Instant::now();
                 }
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press
-                        && key.code == KeyCode::Char('s')
-                        && !app.help =>
-                {
+                KeyOutcome::OpenSettings if !repeat => {
                     controls::edit(&mut terminal, app, source)?;
                     terminal.clear()?;
                     next_refresh = Instant::now();
                 }
-                Event::Key(key) if is_action_key(&key) => match handle_key(app, key) {
-                    KeyOutcome::Quit => break,
-                    KeyOutcome::SelectionChanged => source.refresh_why(app)?,
-                    KeyOutcome::Unchanged => {}
-                },
-                _ => {}
+                KeyOutcome::OpenGroups | KeyOutcome::OpenSettings => {}
             }
         }
     }
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Theme {
-    color: bool,
-}
-
-impl Default for Theme {
-    fn default() -> Self {
-        Self { color: true }
-    }
-}
-
-impl Theme {
-    fn from_env() -> Self {
-        Self {
-            color: color_enabled(std::env::var_os("NO_COLOR").as_deref()),
+fn browse_groups(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &App,
+) -> io::Result<()> {
+    let mut browser = crate::groups_ui::Browser::new(app.theme.color);
+    let load = |by: &str| crate::views::interactive(app.pinned_host.as_deref(), by, app.demo);
+    let mut view = load(&browser.group_by);
+    let mut refresh = Instant::now() + Duration::from_secs(2);
+    loop {
+        terminal.draw(|f| browser.render(f, &view))?;
+        let before = browser.group_by.clone();
+        if event::poll(refresh.saturating_duration_since(Instant::now()))?
+            && let Event::Key(k) = event::read()?
+            && browser.key(k, &view)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= refresh || before != browser.group_by {
+            view = load(&browser.group_by);
+            refresh = Instant::now() + Duration::from_secs(2);
         }
     }
-
-    fn plain() -> Self {
-        Self { color: false }
-    }
-
-    fn fg(&self, color: Color) -> Style {
-        if self.color {
-            Style::default().fg(color)
-        } else {
-            Style::default()
-        }
-    }
-
-    fn muted(&self) -> Style {
-        self.fg(MUTED_INK)
-    }
-
-    fn muted_bold(&self) -> Style {
-        self.muted().add_modifier(Modifier::BOLD)
-    }
-
-    fn text(&self) -> Style {
-        self.fg(INK)
-    }
-
-    fn text_bold(&self) -> Style {
-        self.text().add_modifier(Modifier::BOLD)
-    }
-
-    fn cyan(&self) -> Style {
-        self.fg(CYAN)
-    }
-
-    fn cyan_bold(&self) -> Style {
-        self.cyan().add_modifier(Modifier::BOLD)
-    }
-
-    fn mint(&self) -> Style {
-        self.fg(MINT)
-    }
-
-    fn mint_bold(&self) -> Style {
-        self.mint().add_modifier(Modifier::BOLD)
-    }
-
-    fn amber(&self) -> Style {
-        self.fg(AMBER)
-    }
-
-    fn amber_bold(&self) -> Style {
-        self.amber().add_modifier(Modifier::BOLD)
-    }
-
-    fn slate(&self) -> Style {
-        self.fg(SLATE)
-    }
-
-    fn slate_dim(&self) -> Style {
-        self.fg(SLATE_DIM)
-    }
-
-    fn border(&self) -> Style {
-        self.fg(SLATE)
-    }
-
-    fn selected(&self) -> Style {
-        if self.color {
-            Style::default()
-                .fg(INK)
-                .bg(PETROL)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        }
-    }
-}
-
-fn color_enabled(no_color: Option<&OsStr>) -> bool {
-    no_color.is_none_or(|value| value.is_empty())
 }
 
 #[derive(Clone, Debug)]
@@ -750,6 +621,27 @@ struct WhyView {
     decision: Option<Decision>,
 }
 
+/// The single panel drawn over the job view. Opening one closes any other, so
+/// at most one overlay is ever active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Overlay {
+    #[default]
+    None,
+    Help,
+    Performance,
+    Diagnostics,
+    Integrations,
+    Agents,
+}
+
+impl Overlay {
+    /// Panels that show the client-side process scan (agent coverage and
+    /// external builds) and therefore want a fresh `Doctor` every refresh.
+    fn needs_live_scan(self) -> bool {
+        matches!(self, Self::Diagnostics | Self::Agents)
+    }
+}
+
 struct App {
     labels: labels::Labels,
     tick: u64,
@@ -758,6 +650,9 @@ struct App {
     pinned_host: Option<String>,
     status: Option<StatusView>,
     doctor: Option<DoctorView>,
+    /// When the last `Doctor` reading was applied. `None` forces a reading on
+    /// the next refresh.
+    doctor_at: Option<Instant>,
     diagnostic_view: DiagnosticView,
     metrics: Metrics,
     history: VecDeque<SamplePoint>,
@@ -770,19 +665,18 @@ struct App {
     history_scroll: usize,
     detail_scroll: u16,
     detail_max_scroll: u16,
-    performance: Option<Vec<String>>,
-    help: bool,
+    overlay: Overlay,
+    /// Report lines loaded when the performance panel opens.
+    performance: Vec<String>,
+    /// Help and performance share one scroll position.
     help_scroll: u16,
     help_max_scroll: u16,
-    diagnostics: bool,
     diagnostics_scroll: u16,
     diagnostics_max_scroll: u16,
-    integrations: bool,
     integrations_lines: Vec<String>,
     integrations_error: bool,
     integrations_scroll: u16,
     integrations_max_scroll: u16,
-    agents: bool,
     agents_scroll: u16,
     agents_max_scroll: u16,
     quit: bool,
@@ -798,6 +692,7 @@ impl App {
             pinned_host: None,
             status: None,
             doctor: None,
+            doctor_at: None,
             diagnostic_view: DiagnosticView::default(),
             metrics: Metrics::default(),
             history: VecDeque::new(),
@@ -810,19 +705,16 @@ impl App {
             history_scroll: 0,
             detail_scroll: 0,
             detail_max_scroll: 0,
-            performance: None,
-            help: false,
+            overlay: Overlay::None,
+            performance: Vec::new(),
             help_scroll: 0,
             help_max_scroll: 0,
-            diagnostics: false,
             diagnostics_scroll: 0,
             diagnostics_max_scroll: 0,
-            integrations: false,
             integrations_lines: Vec::new(),
             integrations_error: false,
             integrations_scroll: 0,
             integrations_max_scroll: 0,
-            agents: false,
             agents_scroll: 0,
             agents_max_scroll: 0,
             quit: false,
@@ -840,17 +732,28 @@ impl Default for App {
 enum KeyOutcome {
     Unchanged,
     SelectionChanged,
+    /// A panel that needs a fresh `Doctor` reading opened.
+    Refresh,
+    /// `g` opens Groups from the job view and from every overlay.
+    OpenGroups,
+    /// `s` opens Settings from the job view and from every overlay.
+    OpenSettings,
     Quit,
-}
-
-fn is_action_key(key: &KeyEvent) -> bool {
-    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
     handle_key_with_coverage(app, key, crate::integrations::coverage)
 }
 
+/// Key map, identical in every overlay:
+///
+/// * `q`, `Ctrl-C` quit. `Esc` closes the open overlay, or quits from the job
+///   view.
+/// * `g` Groups, `s` Settings.
+/// * `p` performance, `?`/`h` help, `d` diagnostics, `e` agents,
+///   `i` integrations. Each toggles its own overlay and closes any other.
+/// * `↑`/`↓` or `k`/`j` move, `Home`/`End` jump to the first or last job,
+///   `PgUp`/`PgDn` scroll the visible panel.
 fn handle_key_with_coverage(
     app: &mut App,
     key: KeyEvent,
@@ -858,59 +761,38 @@ fn handle_key_with_coverage(
 ) -> KeyOutcome {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
-            app.quit = true;
-            KeyOutcome::Quit
-        }
-        KeyCode::Char('c') if ctrl => {
-            app.quit = true;
-            KeyOutcome::Quit
-        }
-        KeyCode::Char('p') if !ctrl => {
-            app.help = !app.help || app.performance.is_none();
-            app.performance = app.help.then(|| {
-                if app.demo {
-                    vec!["Demo · synthetic · peak 2 jobs · average 0.6".into()]
-                } else {
-                    crate::performance::report(24)
-                        .map(|v| crate::performance::lines(&v))
-                        .unwrap_or_else(|_| {
-                            vec!["History unavailable · check the local daemon and database".into()]
-                        })
-                }
-            });
-            app.help_scroll = 0;
+        KeyCode::Char('c') if ctrl => quit(app),
+        _ if ctrl => KeyOutcome::Unchanged,
+        KeyCode::Char('q') | KeyCode::Char('Q') => quit(app),
+        KeyCode::Esc if app.overlay != Overlay::None => {
+            app.overlay = Overlay::None;
             KeyOutcome::Unchanged
         }
-        KeyCode::Char('?') | KeyCode::Char('h') if !ctrl => {
-            app.help = !app.help || app.performance.is_some();
-            app.performance = None;
-            if app.help {
-                app.help_scroll = 0;
-                app.agents = false;
+        KeyCode::Esc => quit(app),
+        KeyCode::Char('g') => KeyOutcome::OpenGroups,
+        KeyCode::Char('s') => KeyOutcome::OpenSettings,
+        KeyCode::Char('p') => {
+            if toggle_overlay(app, Overlay::Performance) {
+                app.performance = performance_lines(app.demo);
             }
             KeyOutcome::Unchanged
         }
-        KeyCode::Char('d') | KeyCode::Char('D') if !ctrl => {
-            app.diagnostics = !app.diagnostics;
-            if app.diagnostics {
-                app.diagnostics_scroll = 0;
-                app.agents = false;
+        KeyCode::Char('?') | KeyCode::Char('h') => {
+            toggle_overlay(app, Overlay::Help);
+            KeyOutcome::Unchanged
+        }
+        KeyCode::Char('d') | KeyCode::Char('D') => open_scan_overlay(app, Overlay::Diagnostics),
+        KeyCode::Char('e') | KeyCode::Char('E') => open_scan_overlay(app, Overlay::Agents),
+        KeyCode::Char('i') | KeyCode::Char('I') => {
+            if toggle_overlay(app, Overlay::Integrations) {
+                load_integrations(app, coverage);
             }
             KeyOutcome::Unchanged
         }
-        KeyCode::Char('e') | KeyCode::Char('E') if !ctrl => {
-            toggle_agents(app);
-            KeyOutcome::Unchanged
-        }
-        KeyCode::Char('i') | KeyCode::Char('I') if !ctrl => {
-            toggle_integrations(app, coverage);
-            KeyOutcome::Unchanged
-        }
-        KeyCode::Up | KeyCode::Char('k') if !ctrl => move_selection(app, -1),
-        KeyCode::Down | KeyCode::Char('j') if !ctrl => move_selection(app, 1),
-        KeyCode::Home | KeyCode::Char('g') if !ctrl => move_selection_to(app, 0),
-        KeyCode::End | KeyCode::Char('G') if !ctrl => move_selection_to_last(app),
+        KeyCode::Up | KeyCode::Char('k') => move_selection(app, -1),
+        KeyCode::Down | KeyCode::Char('j') => move_selection(app, 1),
+        KeyCode::Home => move_selection_to(app, 0),
+        KeyCode::End => move_selection_to_last(app),
         KeyCode::PageUp => {
             scroll_details(app, -DETAIL_STEP);
             KeyOutcome::Unchanged
@@ -923,47 +805,78 @@ fn handle_key_with_coverage(
     }
 }
 
-fn toggle_agents(app: &mut App) {
-    if app.agents {
-        app.agents = false;
-        return;
-    }
-    app.help = false;
-    app.performance = None;
-    app.diagnostics = false;
-    app.integrations = false;
-    app.agents_scroll = 0;
-    app.agents_max_scroll = 0;
-    app.agents = true;
+fn quit(app: &mut App) -> KeyOutcome {
+    app.quit = true;
+    KeyOutcome::Quit
 }
 
-fn toggle_integrations(app: &mut App, coverage: impl FnOnce() -> io::Result<Vec<String>>) {
-    if app.integrations {
-        app.integrations = false;
-        return;
+/// Close `target` when it is open, otherwise open it in place of any other
+/// overlay with its scroll position reset. Returns whether it opened.
+fn toggle_overlay(app: &mut App, target: Overlay) -> bool {
+    if app.overlay == target {
+        app.overlay = Overlay::None;
+        return false;
     }
-    app.help = false;
-    app.performance = None;
-    app.diagnostics = false;
-    app.agents = false;
-    app.integrations_scroll = 0;
-    app.integrations_max_scroll = 0;
+    app.overlay = target;
+    match target {
+        Overlay::None => {}
+        Overlay::Help | Overlay::Performance => {
+            app.help_scroll = 0;
+            app.help_max_scroll = 0;
+        }
+        Overlay::Diagnostics => {
+            app.diagnostics_scroll = 0;
+            app.diagnostics_max_scroll = 0;
+        }
+        Overlay::Integrations => {
+            app.integrations_scroll = 0;
+            app.integrations_max_scroll = 0;
+        }
+        Overlay::Agents => {
+            app.agents_scroll = 0;
+            app.agents_max_scroll = 0;
+        }
+    }
+    true
+}
+
+/// Toggle a panel that shows the process scan. Opening it asks for a fresh
+/// `Doctor` reading immediately instead of waiting for the slow cadence.
+fn open_scan_overlay(app: &mut App, target: Overlay) -> KeyOutcome {
+    if toggle_overlay(app, target) && !app.demo {
+        app.doctor_at = None;
+        return KeyOutcome::Refresh;
+    }
+    KeyOutcome::Unchanged
+}
+
+fn performance_lines(demo: bool) -> Vec<String> {
+    if demo {
+        return vec!["Demo · synthetic · peak 2 jobs · average 0.6".into()];
+    }
+    crate::performance::report(24)
+        .map(|value| crate::performance::lines(&value))
+        .unwrap_or_else(|_| {
+            vec!["History unavailable · check the local daemon and database".into()]
+        })
+}
+
+fn load_integrations(app: &mut App, coverage: impl FnOnce() -> io::Result<Vec<String>>) {
     app.integrations_error = false;
     if app.demo {
         app.integrations_lines = DEMO_INTEGRATIONS
             .iter()
             .map(|&line| line.to_owned())
             .collect();
-    } else {
-        match coverage() {
-            Ok(lines) => app.integrations_lines = lines,
-            Err(_) => {
-                app.integrations_lines.clear();
-                app.integrations_error = true;
-            }
+        return;
+    }
+    match coverage() {
+        Ok(lines) => app.integrations_lines = lines,
+        Err(_) => {
+            app.integrations_lines.clear();
+            app.integrations_error = true;
         }
     }
-    app.integrations = true;
 }
 
 fn move_selection(app: &mut App, delta: i32) -> KeyOutcome {
@@ -1010,28 +923,15 @@ fn select_index(app: &mut App, next: usize) -> KeyOutcome {
 }
 
 fn scroll_details(app: &mut App, delta: i32) {
-    if app.help {
-        let requested = (i32::from(app.help_scroll) + delta).max(0);
-        app.help_scroll = requested.min(i32::from(app.help_max_scroll)) as u16;
-        return;
-    }
-    if app.diagnostics {
-        let requested = (i32::from(app.diagnostics_scroll) + delta).max(0);
-        app.diagnostics_scroll = requested.min(i32::from(app.diagnostics_max_scroll)) as u16;
-        return;
-    }
-    if app.integrations {
-        let requested = (i32::from(app.integrations_scroll) + delta).max(0);
-        app.integrations_scroll = requested.min(i32::from(app.integrations_max_scroll)) as u16;
-        return;
-    }
-    if app.agents {
-        let requested = (i32::from(app.agents_scroll) + delta).max(0);
-        app.agents_scroll = requested.min(i32::from(app.agents_max_scroll)) as u16;
-        return;
-    }
-    let requested = (i32::from(app.detail_scroll) + delta).max(0);
-    app.detail_scroll = requested.min(i32::from(app.detail_max_scroll)) as u16;
+    let (scroll, max) = match app.overlay {
+        Overlay::Help | Overlay::Performance => (&mut app.help_scroll, app.help_max_scroll),
+        Overlay::Diagnostics => (&mut app.diagnostics_scroll, app.diagnostics_max_scroll),
+        Overlay::Integrations => (&mut app.integrations_scroll, app.integrations_max_scroll),
+        Overlay::Agents => (&mut app.agents_scroll, app.agents_max_scroll),
+        Overlay::None => (&mut app.detail_scroll, app.detail_max_scroll),
+    };
+    let requested = (i32::from(*scroll) + delta).max(0);
+    *scroll = requested.min(i32::from(max)) as u16;
 }
 
 fn selected_job_id(app: &App) -> Option<String> {
@@ -1040,9 +940,34 @@ fn selected_job_id(app: &App) -> Option<String> {
         .map(|job| job.id.clone())
 }
 
+/// Whether the next refresh should include `Doctor`: always for the first
+/// reading and while a scan panel is open, otherwise every `DOCTOR_INTERVAL`.
+fn doctor_due(app: &App, now: Instant) -> bool {
+    app.overlay.needs_live_scan()
+        || app
+            .doctor_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= DOCTOR_INTERVAL)
+}
+
+/// One live refresh: queue status and the selected ticket every time, host
+/// vitals and the process scan only when `doctor_due`.
+fn refresh_cycle(
+    app: &mut App,
+    query: &mut impl FnMut(Request) -> io::Result<Response>,
+    now: Instant,
+) -> io::Result<()> {
+    let doctor = doctor_due(app, now);
+    refresh(app, query, doctor)?;
+    if doctor {
+        app.doctor_at = Some(now);
+    }
+    Ok(())
+}
+
 fn refresh(
     app: &mut App,
     query: &mut impl FnMut(Request) -> io::Result<Response>,
+    doctor: bool,
 ) -> io::Result<()> {
     let Response {
         host,
@@ -1062,19 +987,27 @@ fn refresh(
         _ => return Err(invalid_reply("unexpected status reply")),
     };
 
-    let Response {
-        host: doctor_host,
-        result: doctor_result,
-    } = query(Request::Doctor)?;
-    check_same_host(&expected_host, &doctor_host)?;
-    let (degraded, diagnostics, available) = match doctor_result {
-        Reply::Doctor {
-            degraded,
-            diagnostics,
-            available,
-        } => (degraded, diagnostics, available),
-        Reply::Error(message) => return Err(io::Error::other(format!("doctor: {message}"))),
-        _ => return Err(invalid_reply("unexpected doctor reply")),
+    let doctor = if doctor {
+        let Response {
+            host: doctor_host,
+            result: doctor_result,
+        } = query(Request::Doctor)?;
+        check_same_host(&expected_host, &doctor_host)?;
+        match doctor_result {
+            Reply::Doctor {
+                degraded,
+                diagnostics,
+                available,
+            } => Some(DoctorView {
+                degraded,
+                diagnostics,
+                available,
+            }),
+            Reply::Error(message) => return Err(io::Error::other(format!("doctor: {message}"))),
+            _ => return Err(invalid_reply("unexpected doctor reply")),
+        }
+    } else {
+        None
     };
 
     let previous_id = selected_job_id(app);
@@ -1085,8 +1018,6 @@ fn refresh(
         Some(job) => fetch_why(&job.id, &expected_host, query)?,
         None => (None, None),
     };
-    let metrics = Metrics::from_diagnostics(available, &diagnostics);
-    let diagnostic_view = DiagnosticView::parse(&diagnostics);
 
     if app.pinned_host.is_none() {
         app.pinned_host = Some(expected_host);
@@ -1099,14 +1030,15 @@ fn refresh(
         total,
         jobs,
     });
-    app.doctor = Some(DoctorView {
-        degraded,
-        diagnostics,
-        available,
-    });
-    app.diagnostic_view = diagnostic_view;
-    app.metrics = metrics;
-    record_sample(app, metrics);
+    // Without a new reading the previous vitals, diagnostics and history
+    // stay as they were; samples are never repeated or invented.
+    if let Some(doctor) = doctor {
+        let metrics = Metrics::from_diagnostics(doctor.available, &doctor.diagnostics);
+        app.diagnostic_view = DiagnosticView::parse(&doctor.diagnostics);
+        app.doctor = Some(doctor);
+        app.metrics = metrics;
+        record_sample(app, metrics);
+    }
     app.selected = selected;
     app.why = why;
     app.why_error = why_error;
@@ -1651,21 +1583,12 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
 }
 
 fn render_body(frame: &mut ratatui::Frame<'_>, app: &mut App, body_area: Rect) {
-    if app.help {
-        render_help(frame, app, body_area);
-        return;
-    }
-    if app.diagnostics {
-        render_diagnostics(frame, app, body_area);
-        return;
-    }
-    if app.integrations {
-        render_integrations(frame, app, body_area);
-        return;
-    }
-    if app.agents {
-        render_agents(frame, app, body_area);
-        return;
+    match app.overlay {
+        Overlay::Help | Overlay::Performance => return render_help(frame, app, body_area),
+        Overlay::Diagnostics => return render_diagnostics(frame, app, body_area),
+        Overlay::Integrations => return render_integrations(frame, app, body_area),
+        Overlay::Agents => return render_agents(frame, app, body_area),
+        Overlay::None => {}
     }
     if body_area.width >= 76 && body_area.height >= 8 {
         let fraction = if app.labels.visible() { 54 } else { 42 };
@@ -2589,7 +2512,7 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         let daemon = daemon_version_text(app);
         let (mut title, _) = brand_spans(theme, false, &daemon);
         title.push(Span::styled(
-            if app.performance.is_some() {
+            if app.overlay == Overlay::Performance {
                 "  Performance · 24h ".to_owned()
             } else {
                 "  help & shortcuts ".to_owned()
@@ -2612,7 +2535,8 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     }
     let content = inset_h(inner, 1);
     let mut lines = Vec::new();
-    if let Some(report) = &app.performance {
+    if app.overlay == Overlay::Performance {
+        let report = &app.performance;
         lines.push(Line::from(Span::styled(
             "LOCAL SNAPSHOT    p return · PgUp/PgDn scroll",
             theme.mint_bold(),
@@ -2638,7 +2562,7 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             theme.mint_bold(),
         )));
         lines.push(Line::from(Span::styled(
-            "↑/↓ or j/k  select   Home/End or g/G  jump   PgUp/PgDn  scroll".to_owned(),
+            "↑/↓ or j/k  select   Home/End  first/last job   PgUp/PgDn  scroll".to_owned(),
             theme.text(),
         )));
         lines.push(Line::from(vec![
@@ -2650,9 +2574,13 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             Span::styled("?".to_owned(), theme.cyan_bold()),
             Span::styled(" or ".to_owned(), theme.text()),
             Span::styled("h".to_owned(), theme.cyan_bold()),
-            Span::styled("  toggle help   ".to_owned(), theme.text()),
-            Span::styled("q / Esc / Ctrl-C".to_owned(), theme.cyan_bold()),
-            Span::styled("  quit".to_owned(), theme.text()),
+            Span::styled("  toggle help".to_owned(), theme.text()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Esc".to_owned(), theme.cyan_bold()),
+            Span::styled("  close panel, then quit   ".to_owned(), theme.text()),
+            Span::styled("q / Ctrl-C".to_owned(), theme.cyan_bold()),
+            Span::styled("  quit from any view".to_owned(), theme.text()),
         ]));
         lines.push(Line::from(vec![
             Span::styled("s".to_owned(), theme.cyan_bold()),
@@ -2751,7 +2679,7 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         "Monitoring is read-only. Settings pins the host and requires confirmation for changes.",
     ));
         lines.push(Line::from(
-            "The agents detail shows the latest doctor diagnostics only and sends no extra query.",
+            "Host vitals and the local process scan refresh every 10 s; opening e or d reads them at once and keeps them live while open.",
         ));
         lines.push(Line::from(
         "The integrations overview reads local coverage only when i is pressed; the demo uses synthetic status.",
@@ -4497,9 +4425,12 @@ fn format_mib(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::theme::{AMBER, CYAN, INK, MINT, PETROL, SLATE, color_enabled};
     use super::*;
     use crate::policy::Outcome;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+    use std::ffi::OsStr;
 
     const HOST: &str = "0123456789abcdef0123456789abcdef";
     const OTHER_HOST: &str = "fedcba9876543210fedcba9876543210";
@@ -4621,7 +4552,11 @@ mod tests {
     }
 
     fn run_refresh(app: &mut App, fixture: &mut Fixture) -> io::Result<()> {
-        refresh(app, &mut |request| fixture.query(request))
+        refresh(app, &mut |request| fixture.query(request), true)
+    }
+
+    fn run_cycle(app: &mut App, fixture: &mut Fixture, now: Instant) -> io::Result<()> {
+        refresh_cycle(app, &mut |request| fixture.query(request), now)
     }
 
     fn run_refresh_why(app: &mut App, fixture: &mut Fixture) -> io::Result<()> {
@@ -4752,8 +4687,8 @@ mod tests {
             &mut app,
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
         );
-        assert_eq!(outcome, KeyOutcome::Unchanged);
-        assert!(app.diagnostics);
+        assert_eq!(outcome, KeyOutcome::Refresh);
+        assert_eq!(app.overlay, Overlay::Diagnostics);
         let diagnostics = render_text(&mut app, 110, 30);
         assert!(diagnostics.contains("Diagnostics"));
         assert!(diagnostics.contains(&format!("Host: {HOST}")));
@@ -4771,7 +4706,7 @@ mod tests {
             &mut app,
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
         );
-        assert!(!app.diagnostics);
+        assert_eq!(app.overlay, Overlay::None);
     }
 
     #[test]
@@ -4971,7 +4906,7 @@ mod tests {
             &mut app,
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
         );
-        assert!(app.diagnostics);
+        assert_eq!(app.overlay, Overlay::Diagnostics);
         let before = render_text(&mut app, 48, 16);
         assert!(!before.contains("synthetic_diag_15"));
         for _ in 0..20 {
@@ -4995,7 +4930,7 @@ mod tests {
             &mut app,
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
         );
-        assert!(!app.diagnostics);
+        assert_eq!(app.overlay, Overlay::None);
         assert_eq!(app.detail_scroll, 0);
 
         for _ in 0..20 {
@@ -5365,7 +5300,7 @@ mod tests {
             &mut app,
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
         );
-        assert!(!app.diagnostics);
+        assert_eq!(app.overlay, Overlay::None);
     }
 
     #[test]
@@ -5449,7 +5384,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
         );
         assert_eq!(outcome, KeyOutcome::Unchanged);
-        assert!(app.help);
+        assert_eq!(app.overlay, Overlay::Help);
         let help = render_text(&mut app, 80, 24);
         assert!(help.contains("NAVIGATION"));
         assert!(help.contains("STATUS LEGEND"));
@@ -5471,7 +5406,7 @@ mod tests {
             &mut app,
             KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE),
         );
-        assert!(!app.help);
+        assert_eq!(app.overlay, Overlay::None);
 
         assert_eq!(
             handle_key(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
@@ -5494,16 +5429,23 @@ mod tests {
             KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
         );
         assert_eq!(app.selected, Some(0));
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+        // `g` opens Groups and never moves the selection; `G` is unbound.
+        assert_eq!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            ),
+            KeyOutcome::OpenGroups
         );
         assert_eq!(app.selected, Some(0));
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+        assert_eq!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+            ),
+            KeyOutcome::Unchanged
         );
-        assert_eq!(app.selected, Some(3));
+        assert_eq!(app.selected, Some(0));
 
         let plain_app_text = render_text(&mut app, 120, 36);
         assert!(plain_app_text.contains("Puffkip"));
@@ -5546,7 +5488,7 @@ mod tests {
         );
         assert_eq!(outcome, KeyOutcome::Unchanged);
         assert_eq!(loads, 1);
-        assert!(app.integrations);
+        assert_eq!(app.overlay, Overlay::Integrations);
         assert_eq!(fixture.requests, requests_before);
         assert_eq!(fixture.mutations, 0);
 
@@ -5599,7 +5541,7 @@ mod tests {
             no_load,
         );
         assert_eq!(outcome, KeyOutcome::Unchanged);
-        assert!(!app.integrations);
+        assert_eq!(app.overlay, Overlay::None);
         let main = render_text(&mut app, 100, 28);
         assert!(!main.contains("COVERAGE"));
         assert!(main.contains("Selected job"));
@@ -5622,7 +5564,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
             live_forbidden,
         );
-        assert!(demo_app.integrations);
+        assert_eq!(demo_app.overlay, Overlay::Integrations);
         let demo_text = render_text(&mut demo_app, 100, 28);
         assert!(demo_text.contains("DEMO · synthetic integration status"));
         assert!(demo_text.contains("no live configuration was read"));
@@ -5647,7 +5589,7 @@ mod tests {
                 ))
             },
         );
-        assert!(app.integrations);
+        assert_eq!(app.overlay, Overlay::Integrations);
         assert!(app.integrations_error);
         let error_text = render_text(&mut app, 100, 28);
         assert!(error_text.contains("Integration status is unavailable right now."));
@@ -5660,7 +5602,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
             || -> io::Result<Vec<String>> { panic!("closing must not reload") },
         );
-        assert!(!app.integrations);
+        assert_eq!(app.overlay, Overlay::None);
         handle_key_with_coverage(
             &mut app,
             KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
@@ -5907,10 +5849,11 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                 || -> io::Result<Vec<String>> { panic!("e must not load coverage") },
             ),
-            KeyOutcome::Unchanged
+            KeyOutcome::Refresh
         );
-        assert!(app.agents);
-        assert!(!app.help && !app.diagnostics && !app.integrations);
+        assert_eq!(app.overlay, Overlay::Agents);
+        // The key only asks the loop for a fresh reading; it sends nothing.
+        assert_eq!(app.doctor_at, None);
         assert_eq!(fixture.requests, requests_before);
         assert_eq!(fixture.mutations, 0);
 
@@ -5964,7 +5907,7 @@ mod tests {
             ),
             KeyOutcome::Unchanged
         );
-        assert!(!app.agents);
+        assert_eq!(app.overlay, Overlay::None);
         let main = render_text(&mut app, 80, 24);
         assert!(!main.contains("AGENT PATH COVERAGE"));
         assert!(main.contains("Selected job"));
@@ -5973,13 +5916,12 @@ mod tests {
             &mut app,
             KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
         );
-        assert!(app.agents);
+        assert_eq!(app.overlay, Overlay::Agents);
         handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
         );
-        assert!(app.help);
-        assert!(!app.agents);
+        assert_eq!(app.overlay, Overlay::Help);
         assert_eq!(fixture.mutations, 0);
     }
 
@@ -6022,7 +5964,7 @@ mod tests {
             &mut app,
             KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
         );
-        assert!(app.agents);
+        assert_eq!(app.overlay, Overlay::Agents);
         let agents = render_text(&mut app, 100, 28);
         assert!(agents.contains("DEMO · synthetic agents and external builds"));
         assert!(agents.contains("not live process data"));
@@ -6472,5 +6414,211 @@ mod tests {
         assert_eq!(app.metrics.cpu_bp, Some(7480));
         assert_eq!(app.metrics.load1, Some(130));
         assert_eq!(app.metrics.psi_memory_bp, Some(285));
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> KeyOutcome {
+        handle_key_with_coverage(app, KeyEvent::new(code, KeyModifiers::NONE), || {
+            Ok(vec!["Shell adapters: installed".to_owned()])
+        })
+    }
+
+    #[test]
+    fn doctor_and_process_scan_follow_a_slow_cadence_outside_scan_panels() {
+        let mut fixture = rich_fixture();
+        let mut app = App::default();
+        let start = Instant::now();
+
+        // The first refresh always reads Doctor so vitals are never blank.
+        run_cycle(&mut app, &mut fixture, start).expect("first cycle");
+        assert_eq!(fixture.requests, ["status", "doctor", "why"]);
+        assert_eq!(app.doctor_at, Some(start));
+        assert_eq!(app.history.len(), 1);
+
+        // Status and the selected ticket stay live every second without a
+        // Doctor request, and the vitals history is not padded with repeats.
+        fixture.requests.clear();
+        fixture.jobs.push(job("E44", 4, 256, Phase::Queued));
+        fixture.available = Some(1024 * MIB);
+        for second in 1..10 {
+            run_cycle(&mut app, &mut fixture, start + Duration::from_secs(second))
+                .expect("status-only cycle");
+        }
+        assert!(
+            !fixture.requests.contains(&"doctor"),
+            "{:?}",
+            fixture.requests
+        );
+        assert_eq!(
+            fixture.requests.iter().filter(|r| **r == "status").count(),
+            9
+        );
+        assert_eq!(app.status.as_ref().map(|s| s.jobs.len()), Some(5));
+        assert_eq!(app.history.len(), 1);
+        assert_eq!(app.metrics.available, Some(8394 * MIB));
+        assert!(app.doctor.is_some());
+
+        // The slow cadence elapses.
+        fixture.requests.clear();
+        let due = start + DOCTOR_INTERVAL;
+        run_cycle(&mut app, &mut fixture, due).expect("doctor cycle");
+        assert_eq!(fixture.requests, ["status", "doctor", "why"]);
+        assert_eq!(app.metrics.available, Some(1024 * MIB));
+        assert_eq!(app.history.len(), 2);
+
+        // Opening agents or diagnostics asks for a reading at once and keeps
+        // Doctor live while the panel stays open.
+        for (key, overlay) in [('e', Overlay::Agents), ('d', Overlay::Diagnostics)] {
+            assert_eq!(press(&mut app, KeyCode::Char(key)), KeyOutcome::Refresh);
+            assert_eq!(app.overlay, overlay);
+            assert!(doctor_due(&app, due));
+            for second in 1..=3 {
+                fixture.requests.clear();
+                run_cycle(&mut app, &mut fixture, due + Duration::from_secs(second))
+                    .expect("live scan cycle");
+                assert!(fixture.requests.contains(&"doctor"));
+            }
+            assert_eq!(press(&mut app, KeyCode::Char(key)), KeyOutcome::Unchanged);
+            assert_eq!(app.overlay, Overlay::None);
+            assert!(!doctor_due(&app, due + Duration::from_secs(4)));
+        }
+
+        // Other panels never trigger the scan early.
+        for key in ['p', '?', 'i'] {
+            assert_eq!(press(&mut app, KeyCode::Char(key)), KeyOutcome::Unchanged);
+            assert!(!app.overlay.needs_live_scan());
+            assert!(!doctor_due(&app, due + Duration::from_secs(4)));
+        }
+        assert_eq!(fixture.mutations, 0);
+    }
+
+    #[test]
+    fn doctor_failures_retry_on_the_next_refresh() {
+        let mut fixture = rich_fixture();
+        let mut app = App::default();
+        let start = Instant::now();
+        run_cycle(&mut app, &mut fixture, start).expect("first cycle");
+        fixture.doctor_host = Some(OTHER_HOST.to_owned());
+        let due = start + DOCTOR_INTERVAL;
+        run_cycle(&mut app, &mut fixture, due).expect_err("doctor host mismatch");
+        // The failed reading is not recorded, so the next cycle retries.
+        assert_eq!(app.doctor_at, Some(start));
+        assert!(doctor_due(&app, due + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn overlays_are_mutually_exclusive_and_share_one_key_map() {
+        let mut fixture = rich_fixture();
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("refresh");
+        let panels = [
+            ('?', Overlay::Help),
+            ('h', Overlay::Help),
+            ('p', Overlay::Performance),
+            ('d', Overlay::Diagnostics),
+            ('D', Overlay::Diagnostics),
+            ('e', Overlay::Agents),
+            ('E', Overlay::Agents),
+            ('i', Overlay::Integrations),
+            ('I', Overlay::Integrations),
+        ];
+        for (from, first) in panels {
+            for (to, second) in panels {
+                app.overlay = Overlay::None;
+                press(&mut app, KeyCode::Char(from));
+                assert_eq!(app.overlay, first, "{from}");
+                press(&mut app, KeyCode::Char(to));
+                // The same panel toggles closed; any other replaces it.
+                let expected = if first == second {
+                    Overlay::None
+                } else {
+                    second
+                };
+                assert_eq!(app.overlay, expected, "{from} then {to}");
+
+                // Groups and Settings open from every state without moving
+                // the selection or closing the visible panel.
+                let selected = app.selected;
+                assert_eq!(press(&mut app, KeyCode::Char('g')), KeyOutcome::OpenGroups);
+                assert_eq!(
+                    press(&mut app, KeyCode::Char('s')),
+                    KeyOutcome::OpenSettings
+                );
+                assert_eq!(app.selected, selected);
+                assert_eq!(app.overlay, expected);
+                assert!(!app.quit);
+            }
+        }
+
+        // Esc closes the open panel first and quits only from the job view.
+        app.overlay = Overlay::None;
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.overlay, Overlay::Performance);
+        assert_eq!(press(&mut app, KeyCode::Esc), KeyOutcome::Unchanged);
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(!app.quit);
+        assert_eq!(press(&mut app, KeyCode::Esc), KeyOutcome::Quit);
+        assert!(app.quit);
+
+        // `q` quits from inside a panel; other Ctrl chords are ignored.
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("refresh");
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)
+            ),
+            KeyOutcome::Unchanged
+        );
+        assert_eq!(press(&mut app, KeyCode::Char('q')), KeyOutcome::Quit);
+        assert_eq!(fixture.mutations, 0);
+    }
+
+    #[test]
+    fn home_end_jump_and_help_text_matches_the_key_map() {
+        let mut fixture = rich_fixture();
+        let mut app = App::new(Theme::plain());
+        run_refresh(&mut app, &mut fixture).expect("refresh");
+        assert_eq!(press(&mut app, KeyCode::End), KeyOutcome::SelectionChanged);
+        assert_eq!(app.selected, Some(3));
+        assert_eq!(press(&mut app, KeyCode::Home), KeyOutcome::SelectionChanged);
+        assert_eq!(app.selected, Some(0));
+        for letter in ['g', 'G'] {
+            assert_ne!(
+                press(&mut app, KeyCode::Char(letter)),
+                KeyOutcome::SelectionChanged
+            );
+            assert_eq!(app.selected, Some(0));
+        }
+
+        press(&mut app, KeyCode::Char('?'));
+        let mut help = String::new();
+        for _ in 0..30 {
+            help.push_str(&render_text(&mut app, 120, 40));
+            scroll_details(&mut app, DETAIL_STEP);
+        }
+        assert!(help.contains("Home/End  first/last job"));
+        assert!(help.contains("g  Groups"));
+        assert!(help.contains("Esc  close panel, then quit"));
+        assert!(!help.contains("g/G"));
+        assert!(help.contains("opening e or d reads them at once"));
+        for width in [200, 120, 100, 80, 60, 40] {
+            for demo in [false, true] {
+                let footer = footer_text(width, demo);
+                assert!(!footer.contains("g/G"), "{footer}");
+                assert!(!footer.contains("jump"), "{footer}");
+            }
+        }
+
+        // Performance shares the help scroll but renders its own report.
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.overlay, Overlay::Performance);
+        assert_eq!(app.help_scroll, 0);
+        assert!(!app.performance.is_empty());
+        let report = render_text(&mut app, 120, 40);
+        assert!(report.contains("LOCAL SNAPSHOT"));
+        assert!(!report.contains("NAVIGATION"));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.overlay, Overlay::None);
     }
 }

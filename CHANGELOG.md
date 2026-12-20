@@ -1,0 +1,179 @@
+# Changelog
+
+User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
+
+## Unreleased
+
+### Performance report (R42)
+
+* `puffkip performance` and the `p` panel add `censored_wait_ms` for tickets that never started (still queued, cancelled, disconnected or rejected), including how many are still waiting. `wait_ms` still covers started jobs only.
+* `active_ms` and `active_concurrency` give the average number of simultaneous jobs while at least one job was running. `actual_concurrency` keeps its whole-window average, idle time included.
+* `blocker_ms` accumulates time per blocker from each ticket's retained blocker history. Every `top_blockers` entry gains an `ms` field. Its `count` still counts the final blocker per ticket. Existing JSON fields are unchanged.
+
+### Dashboard (R42)
+
+* `g` opens Groups from every view and never moves the selection. Jump to the first or last job with `Home` and `End`. The `g`/`G` jump keys are removed, which ends the conflict with Groups.
+* Panels are mutually exclusive. Opening help, performance, diagnostics, agents or integrations closes any other panel. `Esc` closes the open panel and quits only from the job view. `s` and `g` work from inside any panel.
+* Queue status still refreshes every second. Host vitals and the client-side process scan now refresh every ten seconds, and every second only while the agents (`e`) or diagnostics (`d`) panel is open. Opening either panel reads them immediately.
+* The dashboard, Groups, Settings and the setup checklist share one palette, `NO_COLOR` handling and terminal guard.
+
+### Project (R43a)
+
+* CI runs the duplicate advisory and session fairness smoke tests.
+* The README is now a product guide. Version history moved to this file. The threat model describes SQLite storage, adaptive admission, learning modes and the unsigned update path.
+
+## 0.14.0 · 2026-12-19
+
+### R35 · Launcher coverage and terminal readability
+
+* `doctor` and the `e` panel distinguish mixed PATH coverage and keep verified launcher priority. See [launcher coverage](docs/INTEGRATIONS.md#r35--launcher-coverage).
+* The terminal shows [local checkout names](docs/INTEGRATIONS.md#worktree-display) for new Git jobs. Set `PUFFKIP_PRIVATE=1` to suppress automatic names.
+* macOS vitals show native memory pressure and available swap. Linux keeps PSI stall percentages.
+
+## 0.13.0 · 2026-12-19
+
+### R30–R34 · Adaptive sizing and visibility
+
+* R30 sets the initial reservation of a cold project from static hardware and slot limits in adaptive Reduce mode.
+* R31 uses early evidence from the same project and host in Reduce mode. See [project reductions](docs/CALIBRATION.md#project-reductions).
+* R32 identifies external JavaScript builds and per-agent coverage gaps in `doctor`.
+* R33 records queue, grant and completion times, cancellation reasons and a bounded blocker history for each retained ticket. Inspect one ticket with `puffkip timeline 42`.
+* R34 adds wait percentiles, cancellations, blockers and measured concurrency to `puffkip performance --hours N` and the `p` panel in `puffkip top`. Timing history starts with this upgrade. Earlier tickets have no recorded timing.
+
+## 0.12.0 · 2026-12-19
+
+### R28 · Detached build reservations
+
+* A detached web server build, such as Vite started by Playwright in a new session, reuses a verified parent grant or is rejected before queueing with both sizes. It no longer waits behind its own parent. Follow [the Playwright and Vite runbook](docs/OPERATIONS.md#playwright-and-a-detached-vite-build).
+* Reservations are retained while a detached group tears down and rechecked for up to three seconds before release. Afterwards the daemon returns an explicit error and keeps uncertain ownership.
+
+### R29 · Local job labels
+
+* `puffkip top` shows the submitting agent, launcher and worktree in the queue. Select a ticket for branch, project and session details.
+* Preview a private name with `puffkip alias 42 worktree checkout-ui`, then repeat with `--yes` to save it on this host. Names stay out of machine output and admission. See [local names](docs/INTEGRATIONS.md#local-names).
+
+## 0.11.0 · 2026-12-18
+
+### R22 · Enqueue provenance
+
+* Each new ticket records agent, launcher, session, project, worktree and branch at enqueue time as salted digests with a source and confidence per field. Older records keep only what they knew.
+* `puffkip origin` previews this shell's evidence. `puffkip origin 42 --json` reads ticket 42 as submitted, even after a branch change. See [submission origin](docs/INTEGRATIONS.md#submission-origin).
+
+### R23 · Grouped queue views
+
+* `puffkip status --mine` and `puffkip history --mine --since 7d` filter to the calling session. With no reliable session both return an empty result and an explanation.
+* Press `g` in `puffkip top` to [group tickets](docs/INTEGRATIONS.md#grouped-queue-views) by session, agent, project or worktree. Enter shows ticket details and `r` resets. The host-pinned MCP status tool accepts the same filters.
+
+### R24 · Duplicate advisories
+
+* A recognized command that matches an earlier live ticket prints a [possible duplicate warning](docs/INTEGRATIONS.md#duplicate-advisories). Both commands keep their own reservations, output and exit status. Set `PUFFKIP_DUPLICATE_WARNINGS=0` on a client to exclude its tickets.
+
+### R25 · Optional session fairness
+
+* `puffkip policy set --fair --max-passes 2 --aging-seconds 30 --yes` rotates between attributable sessions without adding slots. `puffkip policy set --no-fair --yes` restores the previous ordering. Inspect a waiting ticket with `puffkip why ID`. See [session fairness](docs/OPERATIONS.md#session-fairness).
+
+### R26 · Live session I/O
+
+* `puffkip status --group-by session` and the Groups panel report [live session I/O](docs/INTEGRATIONS.md#live-session-io) per interval with source and coverage. Linux measures logical I/O. macOS reports disk bytes attributed to processes.
+
+### R27 · Installation ownership and handoff
+
+* `puffkip onboard` previews the active binary, competing copies, shims, service target and updater before you change installers. See [installation ownership and handoff](docs/OPERATIONS.md#installation-ownership-and-handoff), including local Homebrew formula evaluation.
+* **Before returning to a version earlier than 0.11**, inspect `puffkip policy show`. Older daemons reject a saved `fairness` field, and `puffkip rollback` refuses to switch while it is present.
+
+## 0.10.0 · 2026-12-17
+
+### R21 · Live Settings
+
+* Press `s` in `puffkip top` for Settings. Move with ↑/↓, adjust with ←/→ or Enter, press `S` to review and Enter to confirm. `Esc` backs out. Try it without writes in `puffkip top --demo`. The Settings editor requires 0.10.0 on both client and daemon.
+* `puffkip policy set --adaptive --max-active 2 --yes` and `puffkip policy set --serial --yes` apply live and persist. Running jobs keep their slots. `policy show --live`, `policy reload`, `policy reset` and `--if-revision` guard concurrent edits. See [live settings](docs/OPERATIONS.md#live-settings-in-010).
+
+## 0.9.0 · 2026-12-17
+
+### R19 · Transactional local storage
+
+* Scheduling state, history and learning move to bundled SQLite (`puffkip.db`). The first daemon start imports the JSON state and leaves a `state.json` marker that older daemons reject.
+* **Back up the stopped private state directory before upgrading.** Older binaries need a [stopped export](docs/OPERATIONS.md#sqlite-storage-and-downgrade) with `puffkip db export-legacy --yes` before rollback.
+* New read-only reports: `puffkip history --since 7d`, `puffkip stats --json` and `puffkip incidents --since 24h`. `puffkip db compact` vacuums a stopped database.
+
+### R20 · Project-specific sizing
+
+* `puffkip stats --project .`, `puffkip learning explain typecheck` and `puffkip plan -- pnpm typecheck` explain sizing for the current project.
+* `puffkip learning set reduce --yes` explicitly enables evidence-based project reductions. Switch back with `puffkip learning set observe --yes`. The default only observes. Review [the sample requirements and limits](docs/CALIBRATION.md#project-reductions) first.
+
+## 0.8.0 · 2026-12-17 · candidate
+
+### R17 · Local reservation learning
+
+* The daemon records bounded private process-tree peaks. Compare them with the automatic reservation with `puffkip learning show typecheck`. The default observes only. `puffkip learning set apply --yes` permits conservative increases. Explicit MiB settings always win. See [sampling limits and controls](docs/CALIBRATION.md#local-tree-history).
+
+### R18 · Local prevention
+
+* `puffkip doctor` and the `e` panel report untracked builds. The read-only MCP status tool gives agents the same next steps.
+* Optional [prevention controls](docs/OPERATIONS.md#local-prevention) (`puffkip prevention set guard --yes`) pause new grants after confirmed external work or sustained pressure and cool down repeated identical failures. They never replay commands.
+
+## 0.7.0 · 2026-12-17 · candidate
+
+### R15 · Resource visibility and Antigravity
+
+* `doctor` and the dashboard show host CPU and load and per-job process-tree usage.
+* [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli) discovers the shared skill. `puffkip agent -- agy` starts it with verified shims, and `puffkip integrations enable agy` manages its optional MCP registration.
+
+### R16 · Opt-in adaptive admission
+
+* A new queue still runs one heavy job at a time. Try two slots in a foreground daemon on an isolated host with `puffkip daemon --adaptive --max-active 2`. For a managed service, preview `puffkip policy set --adaptive --dry-run` and review [the limits](docs/OPERATIONS.md#adaptive-admission). `puffkip policy show --live` shows the running policy and `puffkip policy show` the saved one.
+
+## 0.6.0 · 2026-12-17
+
+### R13 · Updates and maintenance
+
+* `puffkip update --check` queries the latest stable GitHub release and `puffkip update` upgrades after verifying the archive, waiting for an idle queue and preserving drain. `puffkip rollback` restores the previous verified binary.
+* Daily checks (`puffkip updates enable --mode notify`) and unattended upgrades (`--mode apply`) are separate opt-ins. See [upgrade, scheduling and rollback](docs/OPERATIONS.md#upgrade-and-rollback), including the manual transition from 0.5.0.
+
+### R14 · Herdr coverage and pressure diagnostics
+
+* With Standard shims enabled, `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` launches an agent in Herdr Core with verified shims first in PATH. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template).
+* `doctor` and the dashboard distinguish external build trees from managed work and show observed agent coverage and swap recovery.
+
+## 0.5.0 · 2026-12-17
+
+### R11 and R12 · Local client setup
+
+* `puffkip init` and `puffkip setup` manage MCP registrations for Claude Code, Codex, OpenCode and Pi by client and host, with optional agent instructions and one shared skill. Every change previews first and can be reversed. See [client setup and removal](docs/INTEGRATIONS.md#optional-installation).
+* `puffkip shims enable standard|extended` installs reversible build shims. `doctor` previews repairs and the dashboard's `i` panel reads coverage on demand.
+
+## 0.4.0 · 2026-12-17
+
+### R9 · Puffkip
+
+* Esclusa is renamed Puffkip. Follow the [transition guide](docs/OPERATIONS.md#transition-from-esclusa) on each host before installing. Puffkip refuses to start a second queue when it detects legacy state or service definitions.
+* The dashboard pufferfish sleeps when idle, swims while work runs, inflates under pressure, alerts on blocked work, deflates on recovery and signals drain. `puffkip top --demo` plays six synthetic scenes.
+
+### R10 · Public release installation
+
+* `curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh` installs a pinned public release. Releases are manual publications from exact tags with all assets verified first. Release files are unsigned.
+
+## 0.3.0 · 2026-12-16 · Esclusa
+
+### R8 · Private distribution and operator setup
+
+* User-local packages, offline install, opt-in setup, user services and a redesigned read-only dashboard with a synthetic demo.
+
+## 0.2.0 · 2026-12-16 · Esclusa
+
+### R7 · Web builds and launch reliability
+
+* Shell adapters and calibration cover one-shot JavaScript builds (pnpm scripts, tsc, Vite, Vitest) and Docker Compose builds. Watchers, development servers and ordinary Compose startup bypass admission. See the [classification matrix](docs/INTEGRATIONS.md#r7-command-coverage).
+* Hardened macOS launch authentication and pressure recovery. A bounded 100-client CLI flow validates FIFO with no overlapping grants.
+
+## 0.1.0 · 2026-12-16 · Esclusa
+
+### R0–R6 · Foundations
+
+* R0: typed admission policy, deterministic replay and Linux and macOS CI.
+* R1: one daemon per user and host with durable FIFO grants over authenticated Unix-socket IPC, native Linux and macOS samplers, and `run`, `plan`, `status`, `why`, `wait`, `drain`, `resume`, `cancel` and `doctor`.
+* R2: protocol v2 failure containment. A scheduled client prepares a separate process group and waits for the daemon to persist the launch identity before releasing the command. Admission expires if the child is not registered within ten seconds. A nested request must fit the verified parent reservation. Lost clients and restarts leave `Uncertain` reservations, resolved only with `puffkip recover ID --ticket N --verified-stopped`. On Linux, `puffkip run --scope` sets `MemoryHigh`, `MemoryMax` and `MemorySwapMax` in a systemd user scope and verifies them before launch. Docker builds are external reservations.
+* R3: Herdr, Orca and Git attribution hints and a host-pinned read-only MCP server with `status`, `plan`, `why` and `events`.
+* R4: bounded per-host calibration (`puffkip run --mode cold|incremental`, `puffkip estimate`) compared against fixed FIFO. Predictions never authorize execution.
+* R5: the host-pinned terminal dashboard and opt-in Bash and Zsh adapters (`puffkip adapters bash|zsh`).
+* R6: reproducible native release archives, the operations guide and the threat model.

@@ -4,37 +4,21 @@
 //! services or talks to the daemon; the coordinator previews the returned
 //! [`Choices`] and asks for confirmation separately.
 
-use std::{
-    ffi::OsStr,
-    io::{self, IsTerminal},
-};
+use std::io::{self, IsTerminal};
 
-use crossterm::{
-    cursor,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph},
 };
 
-/// Soft palette shared with the dashboard: mint health, cyan signal, amber
-/// attention, slate borders and a petrol selection wash. `NO_COLOR` collapses
-/// colors while keeping bold and reverse emphasis readable.
-const MINT: Color = Color::Rgb(105, 223, 179);
-const CYAN: Color = Color::Rgb(100, 206, 231);
-const AMBER: Color = Color::Rgb(244, 188, 107);
-const SLATE: Color = Color::Rgb(92, 118, 148);
-const PETROL: Color = Color::Rgb(16, 54, 72);
-const INK: Color = Color::Rgb(228, 238, 246);
-const MUTED_INK: Color = Color::Rgb(128, 150, 172);
-const SIGNATURE: [char; 4] = ['▂', '▄', '▆', '█'];
+// The palette, NO_COLOR handling and terminal guard are shared with the
+// dashboard, Groups and Settings.
+use crate::dashboard::theme::{SIGNATURE, TerminalGuard, Theme, is_action_key, terminal_attached};
 
 /// Explicit selections returned by the setup checklist.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,119 +69,6 @@ pub fn choose(
             _ => {}
         }
     }
-}
-
-fn terminal_attached(stdin: bool, stdout: bool) -> bool {
-    stdin && stdout
-}
-
-struct TerminalGuard;
-
-impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        let guard = Self;
-        execute!(io::stdout(), EnterAlternateScreen, cursor::Hide)?;
-        Ok(guard)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
-    }
-}
-
-fn is_action_key(key: &KeyEvent) -> bool {
-    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Theme {
-    color: bool,
-}
-
-impl Default for Theme {
-    fn default() -> Self {
-        Self { color: true }
-    }
-}
-
-impl Theme {
-    fn from_env() -> Self {
-        Self {
-            color: color_enabled(std::env::var_os("NO_COLOR").as_deref()),
-        }
-    }
-
-    #[cfg(test)]
-    fn plain() -> Self {
-        Self { color: false }
-    }
-
-    fn fg(&self, color: Color) -> Style {
-        if self.color {
-            Style::default().fg(color)
-        } else {
-            Style::default()
-        }
-    }
-
-    fn muted(&self) -> Style {
-        self.fg(MUTED_INK)
-    }
-
-    fn text(&self) -> Style {
-        self.fg(INK)
-    }
-
-    fn text_bold(&self) -> Style {
-        self.text().add_modifier(Modifier::BOLD)
-    }
-
-    fn cyan(&self) -> Style {
-        self.fg(CYAN)
-    }
-
-    fn cyan_bold(&self) -> Style {
-        self.cyan().add_modifier(Modifier::BOLD)
-    }
-
-    fn mint(&self) -> Style {
-        self.fg(MINT)
-    }
-
-    fn mint_bold(&self) -> Style {
-        self.mint().add_modifier(Modifier::BOLD)
-    }
-
-    fn amber_bold(&self) -> Style {
-        self.fg(AMBER).add_modifier(Modifier::BOLD)
-    }
-
-    fn slate(&self) -> Style {
-        self.fg(SLATE)
-    }
-
-    fn border(&self) -> Style {
-        self.fg(SLATE)
-    }
-
-    fn selected(&self) -> Style {
-        if self.color {
-            Style::default()
-                .fg(INK)
-                .bg(PETROL)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        }
-    }
-}
-
-fn color_enabled(no_color: Option<&OsStr>) -> bool {
-    no_color.is_none_or(|value| value.is_empty())
 }
 
 #[derive(Clone, Debug)]
@@ -1176,8 +1047,12 @@ fn render_footer(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::backend::TestBackend;
-    use std::{fs, path::Path};
+    use crate::dashboard::theme::{AMBER, CYAN, INK, MINT, PETROL, SLATE, color_enabled};
+    use ratatui::{
+        backend::TestBackend,
+        style::{Color, Modifier},
+    };
+    use std::{ffi::OsStr, fs, path::Path};
 
     fn clients() -> Vec<(String, bool)> {
         vec![

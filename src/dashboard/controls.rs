@@ -71,11 +71,9 @@ fn integrations(screen: &mut Screen, theme: Theme) -> io::Result<()> {
         return Ok(());
     }
     let exe = std::env::current_exe()?.canonicalize()?;
-    terminal::disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen, cursor::Show)?;
+    TerminalGuard::suspend()?;
     let result = std::process::Command::new(exe).arg("init").status();
-    terminal::enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, cursor::Hide)?;
+    TerminalGuard::resume()?;
     screen.clear()?;
     if !result?.success() {
         return Err(io::Error::other("Setup did not complete."));

@@ -5,6 +5,19 @@
 //! cancellation/blocker codes. Tickets, paths, host values and raw database
 //! text never leave this module. Jobs that predate the timeline table (or
 //! have no matching timeline row) are counted separately as legacy rows.
+//!
+//! Three figures guard against misleading averages:
+//!
+//! * `wait_ms` covers started jobs only. Tickets that never started (still
+//!   queued, cancelled, disconnected or rejected) are summarised separately in
+//!   `censored_wait_ms`, so a timeout that abandons the queue is not hidden by
+//!   survivorship bias.
+//! * `actual_concurrency` averages over the whole window, idle time included.
+//!   `active_concurrency` averages only over `active_ms`, the time when at
+//!   least one job was running.
+//! * `blocker_ms` accumulates time per blocker from the bounded `wait_log`
+//!   history. `top_blockers` keeps counting the final blocker per ticket and
+//!   adds the accumulated `ms` for that reason.
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -35,13 +48,17 @@ const BLOCKER_CODES: [&str; 10] = [
     "unknown",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct TimelineRow {
     queued_ms: Option<i64>,
     started_ms: Option<i64>,
     ended_ms: Option<i64>,
     cancel: Option<String>,
     blocker: Option<String>,
+    /// Bounded blocker changes from `wait_log` as `(at_ms, reason)`, oldest
+    /// first. Each reason applies until the next change, the start or end of
+    /// the ticket, or the snapshot time.
+    waits: Vec<(i64, String)>,
 }
 
 /// Build the performance report for the last `hours` hours (1 to 720).
@@ -116,6 +133,32 @@ pub fn lines(value: &Value) -> Vec<String> {
         push_line(&mut out, format!("Wait max: {max} ms"));
     }
 
+    let censored = value.get("censored_wait_ms");
+    let censored_count = censored
+        .and_then(|entry| entry.get("count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if censored_count > 0 {
+        let read = |key: &str| {
+            censored
+                .and_then(|entry| entry.get(key))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let waiting = read("waiting");
+        let items = [
+            format!("p50 {}", read("p50")),
+            format!("p95 {}", read("p95")),
+            format!("max {}", read("max")),
+        ];
+        push_wrapped(
+            &mut out,
+            &format!("Never started ms (n={censored_count}, {waiting} queued): "),
+            &items,
+            ", ",
+        );
+    }
+
     let peak = field_u64(value, "peak_jobs");
     push_line(&mut out, format!("Peak simultaneous jobs: {peak}"));
     let concurrency = value
@@ -128,6 +171,25 @@ pub fn lines(value: &Value) -> Vec<String> {
         &mut out,
         format!("Actual concurrency: {concurrency:.2} avg"),
     );
+    let active_ms = field_u64(value, "active_ms");
+    if active_ms > 0 {
+        let active = value
+            .get("active_concurrency")
+            .and_then(Value::as_f64)
+            .filter(|number| number.is_finite())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let window_ms = field_u64(value, "window_ms");
+        let busy = if window_ms == 0 {
+            0.0
+        } else {
+            (active_ms as f64 / window_ms as f64 * 100.0).min(100.0)
+        };
+        push_line(
+            &mut out,
+            format!("Active concurrency: {active:.2} while busy ({busy:.1}% of window)"),
+        );
+    }
 
     let cancellations = value.get("cancellations");
     let cancel_total = cancellations
@@ -178,7 +240,43 @@ pub fn lines(value: &Value) -> Vec<String> {
             ", ",
         );
     }
+
+    let mut blocked: Vec<(usize, u64)> = Vec::new();
+    if let Some(by_reason) = value
+        .get("blocker_ms")
+        .and_then(|entry| entry.get("by_reason"))
+        .and_then(Value::as_object)
+    {
+        for (index, code) in BLOCKER_CODES.iter().enumerate() {
+            let ms = by_reason.get(*code).and_then(Value::as_u64).unwrap_or(0);
+            if ms > 0 {
+                blocked.push((index, ms));
+            }
+        }
+    }
+    blocked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    let blocked_items: Vec<String> = blocked
+        .into_iter()
+        .take(TOP_BLOCKERS)
+        .map(|(index, ms)| format!("{} {}", BLOCKER_CODES[index], duration(ms)))
+        .collect();
+    if !blocked_items.is_empty() {
+        push_wrapped(&mut out, "Blocked time: ", &blocked_items, ", ");
+    }
     out
+}
+
+/// Compact human duration for bounded report lines.
+fn duration(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{}.{}s", ms / 1_000, ms % 1_000 / 100)
+    } else if ms < 3_600_000 {
+        format!("{}m{:02}s", ms / 60_000, ms % 60_000 / 1_000)
+    } else {
+        format!("{}h{:02}m", ms / 3_600_000, ms % 3_600_000 / 60_000)
+    }
 }
 
 fn load_snapshot(conn: &Connection, hours: u32, now_ms: i64) -> io::Result<Value> {
@@ -212,9 +310,10 @@ fn load_snapshot(conn: &Connection, hours: u32, now_ms: i64) -> io::Result<Value
 
     let mut rows = Vec::new();
     if has_timeline {
+        let mut tickets = std::collections::HashMap::new();
         let mut statement = conn
             .prepare(
-                "SELECT queued_ms, started_ms, ended_ms, cancel, blocker FROM timeline \
+                "SELECT ticket, queued_ms, started_ms, ended_ms, cancel, blocker FROM timeline \
                  WHERE (queued_ms IS NOT NULL AND queued_ms >= ?1 AND queued_ms <= ?2) \
                     OR (started_ms IS NOT NULL AND started_ms <= ?2 \
                         AND (ended_ms IS NULL OR ended_ms > ?1))",
@@ -222,17 +321,52 @@ fn load_snapshot(conn: &Connection, hours: u32, now_ms: i64) -> io::Result<Value
             .map_err(crate::database::err)?;
         let mapped = statement
             .query_map(rusqlite::params![window_start, now_ms], |row| {
-                Ok(TimelineRow {
-                    queued_ms: row.get(0)?,
-                    started_ms: row.get(1)?,
-                    ended_ms: row.get(2)?,
-                    cancel: row.get(3)?,
-                    blocker: row.get(4)?,
-                })
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    TimelineRow {
+                        queued_ms: row.get(1)?,
+                        started_ms: row.get(2)?,
+                        ended_ms: row.get(3)?,
+                        cancel: row.get(4)?,
+                        blocker: row.get(5)?,
+                        waits: Vec::new(),
+                    },
+                ))
             })
             .map_err(crate::database::err)?;
         for row in mapped {
-            rows.push(row.map_err(crate::database::err)?);
+            let (ticket, row) = row.map_err(crate::database::err)?;
+            tickets.insert(ticket, rows.len());
+            rows.push(row);
+        }
+        if !tickets.is_empty() && table_exists(conn, "wait_log")? {
+            // Only observed tickets contribute blocker time, so read the
+            // bounded history for tickets queued inside the window.
+            let mut statement = conn
+                .prepare(
+                    "SELECT wait_log.ticket, wait_log.at_ms, wait_log.reason FROM wait_log \
+                     JOIN timeline ON timeline.ticket = wait_log.ticket \
+                     WHERE timeline.queued_ms IS NOT NULL \
+                       AND timeline.queued_ms >= ?1 AND timeline.queued_ms <= ?2 \
+                     ORDER BY wait_log.ticket, wait_log.rowid",
+                )
+                .map_err(crate::database::err)?;
+            let mapped = statement
+                .query_map(rusqlite::params![window_start, now_ms], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(crate::database::err)?;
+            for entry in mapped {
+                let (ticket, at_ms, reason) = entry.map_err(crate::database::err)?;
+                let (Some(index), Some(at_ms)) = (tickets.get(&ticket), at_ms) else {
+                    continue;
+                };
+                rows[*index].waits.push((at_ms, reason.unwrap_or_default()));
+            }
         }
     }
     Ok(build_report(&rows, legacy_jobs, hours, now_ms))
@@ -255,28 +389,33 @@ fn build_report(rows: &[TimelineRow], legacy_jobs: u64, hours: u32, now_ms: i64)
 
     let mut observed_jobs = 0u64;
     let mut waits = Vec::new();
+    let mut censored = Vec::new();
+    let mut censored_waiting = 0u64;
     let mut cancel_counts = [0u64; CANCEL_CODES.len()];
     let mut cancel_total = 0u64;
     let mut blocker_counts = [0u64; BLOCKER_CODES.len()];
     let mut blocker_total = 0u64;
+    let mut blocker_ms = [0u64; BLOCKER_CODES.len()];
 
     for row in rows {
-        let observed = row
+        let Some(queued) = row
             .queued_ms
-            .is_some_and(|queued| queued >= window_start && queued <= now_ms);
-        if !observed {
+            .filter(|queued| *queued >= window_start && *queued <= now_ms)
+        else {
             continue;
-        }
+        };
         observed_jobs = observed_jobs.saturating_add(1);
-        if let (Some(queued), Some(started)) = (row.queued_ms, row.started_ms) {
-            let wait = if started > queued {
-                let delta = i128::from(started) - i128::from(queued);
-                u64::try_from(delta).unwrap_or(u64::MAX)
-            } else {
-                0
-            };
-            waits.push(wait);
+        match (row.started_ms, row.ended_ms) {
+            (Some(started), _) => waits.push(elapsed(queued, started)),
+            // Never started: the wait is right-censored at the end of the
+            // ticket, or at the snapshot when it is still queued.
+            (None, Some(ended)) => censored.push(elapsed(queued, ended.min(now_ms))),
+            (None, None) => {
+                censored_waiting = censored_waiting.saturating_add(1);
+                censored.push(elapsed(queued, now_ms));
+            }
         }
+        accumulate_blockers(row, window_start, now_ms, &mut blocker_ms);
         if let Some(raw) = nonempty(row.cancel.as_deref()) {
             let index = code_index(raw, &CANCEL_CODES);
             cancel_counts[index] = cancel_counts[index].saturating_add(1);
@@ -317,17 +456,31 @@ fn build_report(rows: &[TimelineRow], legacy_jobs: u64, hours: u32, now_ms: i64)
     events.sort_unstable();
     let mut current = 0i64;
     let mut peak = 0i64;
-    for (_, delta) in events {
+    let mut active_ms: i128 = 0;
+    let mut previous: Option<i64> = None;
+    for (at, delta) in events {
+        // The span since the previous event was busy when any job ran in it.
+        if let Some(previous) = previous.filter(|_| current > 0) {
+            active_ms += i128::from(at) - i128::from(previous);
+        }
         current += delta;
         peak = peak.max(current);
+        previous = Some(at);
     }
     let peak_jobs = u64::try_from(peak).unwrap_or(0);
+    let active_concurrency = if active_ms > 0 {
+        busy_ms as f64 / active_ms as f64
+    } else {
+        0.0
+    };
+    let active_ms = u64::try_from(active_ms).unwrap_or(0);
 
     waits.sort_unstable();
     let p50 = percentile(&waits, 50);
     let p95 = percentile(&waits, 95);
     let p99 = percentile(&waits, 99);
     let max_wait = waits.last().copied().unwrap_or(0);
+    censored.sort_unstable();
 
     let mut by_reason = serde_json::Map::new();
     for (code, count) in CANCEL_CODES.iter().zip(cancel_counts) {
@@ -344,8 +497,17 @@ fn build_report(rows: &[TimelineRow], legacy_jobs: u64, hours: u32, now_ms: i64)
     let top_blockers: Vec<Value> = ranked
         .into_iter()
         .take(TOP_BLOCKERS)
-        .map(|(index, count)| json!({"reason": BLOCKER_CODES[index], "count": count}))
+        .map(|(index, count)| {
+            json!({"reason": BLOCKER_CODES[index], "count": count, "ms": blocker_ms[index]})
+        })
         .collect();
+    let mut blocker_ms_by_reason = serde_json::Map::new();
+    for (code, ms) in BLOCKER_CODES.iter().zip(blocker_ms) {
+        blocker_ms_by_reason.insert((*code).to_owned(), Value::from(ms));
+    }
+    let blocker_ms_total = blocker_ms
+        .iter()
+        .fold(0u64, |total, ms| total.saturating_add(*ms));
 
     json!({
         "hours": hours,
@@ -359,15 +521,68 @@ fn build_report(rows: &[TimelineRow], legacy_jobs: u64, hours: u32, now_ms: i64)
             "p99": p99,
             "max": max_wait,
         },
+        "censored_wait_ms": {
+            "count": censored.len(),
+            "waiting": censored_waiting,
+            "p50": percentile(&censored, 50),
+            "p95": percentile(&censored, 95),
+            "p99": percentile(&censored, 99),
+            "max": censored.last().copied().unwrap_or(0),
+        },
         "peak_jobs": peak_jobs,
         "actual_concurrency": actual_concurrency,
+        "active_ms": active_ms,
+        "active_concurrency": active_concurrency,
         "cancellations": {
             "total": cancel_total,
             "by_reason": by_reason,
         },
         "blocker_total": blocker_total,
         "top_blockers": top_blockers,
+        "blocker_ms": {
+            "total": blocker_ms_total,
+            "by_reason": blocker_ms_by_reason,
+        },
     })
+}
+
+/// Non-negative milliseconds from `from` to `to`.
+fn elapsed(from: i64, to: i64) -> u64 {
+    if to > from {
+        u64::try_from(i128::from(to) - i128::from(from)).unwrap_or(u64::MAX)
+    } else {
+        0
+    }
+}
+
+/// Add each recorded blocker span, clipped to the window, to its allowlisted
+/// code. A span lasts until the next change, then the start or end of the
+/// ticket, then the snapshot time. Spans before the oldest retained change
+/// are unknown and contribute nothing.
+fn accumulate_blockers(
+    row: &TimelineRow,
+    window_start: i64,
+    now_ms: i64,
+    totals: &mut [u64; BLOCKER_CODES.len()],
+) {
+    let stop = row
+        .started_ms
+        .or(row.ended_ms)
+        .unwrap_or(now_ms)
+        .min(now_ms);
+    for (index, (at, reason)) in row.waits.iter().enumerate() {
+        let end = row
+            .waits
+            .get(index + 1)
+            .map_or(stop, |(next, _)| *next)
+            .min(stop);
+        let start = (*at).max(window_start);
+        let ms = elapsed(start, end);
+        if ms > 0 {
+            let code = code_index(reason, &BLOCKER_CODES);
+            totals[code] = totals[code].saturating_add(ms);
+        }
+    }
 }
 
 fn nonempty(raw: Option<&str>) -> Option<&str> {
@@ -465,7 +680,16 @@ mod tests {
             ended_ms,
             cancel: cancel.map(str::to_owned),
             blocker: blocker.map(str::to_owned),
+            waits: Vec::new(),
         }
+    }
+
+    fn waited(mut base: TimelineRow, waits: &[(i64, &str)]) -> TimelineRow {
+        base.waits = waits
+            .iter()
+            .map(|(at, reason)| (*at, (*reason).to_owned()))
+            .collect();
+        base
     }
 
     fn sample() -> Value {
@@ -579,6 +803,145 @@ mod tests {
         assert_eq!(empty["cancellations"]["total"], 0);
         assert_eq!(empty["blocker_total"], 0);
         assert_eq!(empty["top_blockers"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["censored_wait_ms"]["count"], 0);
+        assert_eq!(empty["censored_wait_ms"]["p95"], 0);
+        assert_eq!(empty["active_ms"], 0);
+        assert_eq!(empty["active_concurrency"].as_f64(), Some(0.0));
+        assert_eq!(empty["blocker_ms"]["total"], 0);
+    }
+
+    #[test]
+    fn unstarted_tickets_are_reported_as_censored_waits() {
+        let now_ms = 10_000;
+        let rows = vec![
+            // Started after one second: the only survivor-based wait.
+            row(Some(100), Some(1_100), Some(2_000), None, None),
+            // Cancelled after five seconds without ever starting.
+            row(Some(100), None, Some(5_100), Some("requested"), None),
+            // Client disconnected after two seconds.
+            row(Some(200), None, Some(2_200), Some("disconnected"), None),
+            // Still queued at the snapshot.
+            row(Some(1_000), None, None, None, Some("memory")),
+            // Queued outside the window is ignored.
+            row(Some(20_000), None, None, None, None),
+        ];
+        let value = build_report(&rows, 0, 1, now_ms);
+        assert_eq!(value["observed_jobs"], 4);
+        assert_eq!(value["wait_ms"]["count"], 1);
+        assert_eq!(value["wait_ms"]["max"], 1_000);
+        let censored = &value["censored_wait_ms"];
+        assert_eq!(censored["count"], 3);
+        assert_eq!(censored["waiting"], 1);
+        assert_eq!(censored["p50"], 5_000);
+        assert_eq!(censored["p95"], 9_000);
+        assert_eq!(censored["p99"], 9_000);
+        assert_eq!(censored["max"], 9_000);
+        assert_eq!(value["cancellations"]["total"], 2);
+    }
+
+    #[test]
+    fn active_concurrency_ignores_idle_time() {
+        let now_ms = 3_600_000;
+        let rows = vec![
+            row(Some(0), Some(0), Some(1_000), None, None),
+            row(Some(0), Some(500), Some(1_500), None, None),
+            row(Some(0), Some(10_000), Some(11_000), None, None),
+            // Touching intervals do not count as simultaneous.
+            row(Some(0), Some(11_000), Some(12_000), None, None),
+        ];
+        let value = build_report(&rows, 0, 1, now_ms);
+        assert_eq!(value["peak_jobs"], 2);
+        assert_eq!(value["active_ms"], 3_500);
+        let active = value["active_concurrency"].as_f64().unwrap();
+        assert!((active - 4_000.0 / 3_500.0).abs() < 1e-12, "{active}");
+        let actual = value["actual_concurrency"].as_f64().unwrap();
+        assert!((actual - 4_000.0 / 3_600_000.0).abs() < 1e-12, "{actual}");
+        assert!(active > actual);
+    }
+
+    #[test]
+    fn blocker_time_accumulates_every_recorded_change() {
+        let now_ms = 3_610_000;
+        let rows = vec![
+            waited(
+                row(
+                    Some(11_000),
+                    Some(16_000),
+                    Some(17_000),
+                    None,
+                    Some("memory"),
+                ),
+                &[(11_000, "memory"), (13_000, "capacity"), (13_500, "memory")],
+            ),
+            // Cancelled before starting: the last span ends at the cancel.
+            waited(
+                row(
+                    Some(12_000),
+                    None,
+                    Some(12_600),
+                    Some("requested"),
+                    Some("cpu"),
+                ),
+                &[(12_000, "cpu")],
+            ),
+            // Still queued: the last span runs to the snapshot. Unknown
+            // reasons collapse onto `unknown`.
+            waited(
+                row(Some(3_609_000), None, None, None, Some("secret/path")),
+                &[(3_609_500, "secret/path")],
+            ),
+            // A change recorded before the window start is clipped.
+            waited(
+                row(
+                    Some(10_000),
+                    Some(10_500),
+                    Some(11_000),
+                    None,
+                    Some("queue"),
+                ),
+                &[(9_000, "queue")],
+            ),
+            // A change after the start contributes nothing.
+            waited(
+                row(Some(20_000), Some(20_100), None, None, Some("cooldown")),
+                &[(20_500, "cooldown")],
+            ),
+        ];
+        let value = build_report(&rows, 0, 1, now_ms);
+        let by_reason = &value["blocker_ms"]["by_reason"];
+        assert_eq!(by_reason["memory"], 4_500);
+        assert_eq!(by_reason["capacity"], 500);
+        assert_eq!(by_reason["cpu"], 600);
+        assert_eq!(by_reason["unknown"], 500);
+        assert_eq!(by_reason["queue"], 500);
+        assert_eq!(by_reason["cooldown"], 0);
+        assert_eq!(value["blocker_ms"]["total"], 6_600);
+        // Final-blocker counts are unchanged and carry the accumulated time.
+        assert_eq!(value["blocker_total"], 5);
+        let top = value["top_blockers"].as_array().unwrap();
+        let memory = top
+            .iter()
+            .find(|entry| entry["reason"] == "memory")
+            .unwrap();
+        assert_eq!(memory["count"], 1);
+        assert_eq!(memory["ms"], 4_500);
+        assert!(!value.to_string().contains("secret"));
+
+        let text = lines(&value).join("\n");
+        assert!(
+            text.contains("Blocked time: memory 4.5s, cpu 600ms"),
+            "{text}"
+        );
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn durations_are_compact() {
+        assert_eq!(duration(0), "0ms");
+        assert_eq!(duration(999), "999ms");
+        assert_eq!(duration(4_560), "4.5s");
+        assert_eq!(duration(65_000), "1m05s");
+        assert_eq!(duration(7_380_000), "2h03m");
     }
 
     #[test]
@@ -648,28 +1011,52 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE timeline( \
                  ticket INTEGER PRIMARY KEY, queued_ms INTEGER, started_ms INTEGER, \
-                 ended_ms INTEGER, cancel TEXT, blocker TEXT);",
+                 ended_ms INTEGER, cancel TEXT, blocker TEXT); \
+             CREATE TABLE wait_log(ticket INTEGER, at_ms INTEGER, reason TEXT);",
         )
         .unwrap();
         insert_job(&conn, 1);
         insert_job(&conn, 2);
         insert_job(&conn, 3);
         insert_job(&conn, 4);
+        insert_job(&conn, 5);
         conn.execute(
             "INSERT INTO timeline VALUES \
              (1, 9900000, 9910000, 9920000, NULL, 'memory'), \
              (2, 6000000, 6100000, 6400100, NULL, NULL), \
-             (3, NULL, NULL, NULL, NULL, NULL)",
+             (3, NULL, NULL, NULL, NULL, NULL), \
+             (5, 9990000, NULL, 9995000, 'disconnected', 'capacity')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO wait_log VALUES \
+             (1, 9900000, 'cpu'), (1, 9904000, 'memory'), \
+             (2, 6000000, 'queue'), (5, 9990000, 'capacity'), (5, NULL, 'pressure')",
             [],
         )
         .unwrap();
 
         let value = load_snapshot(&conn, 1, 10_000_000).unwrap();
-        assert_eq!(value["observed_jobs"], 1);
+        assert_eq!(value["observed_jobs"], 2);
         assert_eq!(value["legacy_jobs"], 2);
         assert_eq!(value["peak_jobs"], 1);
-        assert_eq!(value["blocker_total"], 1);
+        assert_eq!(value["wait_ms"]["count"], 1);
+        assert_eq!(value["censored_wait_ms"]["count"], 1);
+        assert_eq!(value["censored_wait_ms"]["max"], 5_000);
+        assert_eq!(value["censored_wait_ms"]["waiting"], 0);
+        assert_eq!(value["blocker_total"], 2);
         assert_eq!(value["top_blockers"][0]["reason"], "memory");
+        assert_eq!(value["top_blockers"][0]["ms"], 6_000);
+        // Ticket 2 was queued before the window and contributes no time.
+        let by_reason = &value["blocker_ms"]["by_reason"];
+        assert_eq!(by_reason["cpu"], 4_000);
+        assert_eq!(by_reason["memory"], 6_000);
+        assert_eq!(by_reason["capacity"], 5_000);
+        assert_eq!(by_reason["queue"], 0);
+        assert_eq!(by_reason["pressure"], 0);
+        assert_eq!(value["blocker_ms"]["total"], 15_000);
+        assert_eq!(value["active_ms"], 10_100);
         let concurrency = value["actual_concurrency"].as_f64().unwrap();
         let expected = 10_100.0 / 3_600_000.0;
         assert!((concurrency - expected).abs() < 1e-9);
@@ -701,6 +1088,8 @@ mod tests {
         assert!(text.contains("p50 10000"));
         assert!(text.contains("Peak simultaneous jobs: 2"));
         assert!(text.contains("Actual concurrency:"));
+        assert!(text.contains("Active concurrency: 1."), "{text}");
+        assert!(text.contains("Never started ms (n=1, 1 queued)"), "{text}");
         assert!(text.contains("Cancellations: 2"));
         assert!(text.contains("disconnected 1"));
         assert!(text.contains("memory 1"));
@@ -728,7 +1117,12 @@ mod tests {
             "top_blockers": [
                 {"reason": "private\tname", "count": 1},
                 {"reason": "memory", "count": 1}
-            ]
+            ],
+            "censored_wait_ms": {"count": u64::MAX, "waiting": u64::MAX, "p50": u64::MAX},
+            "window_ms": 0,
+            "active_ms": u64::MAX,
+            "active_concurrency": f64::MAX,
+            "blocker_ms": {"by_reason": {"private_key": 5, "memory": u64::MAX}},
         });
         let rendered = lines(&weird);
         assert!(rendered.len() <= MAX_LINES);

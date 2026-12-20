@@ -32,6 +32,8 @@ jobs:
           python3 scripts/test_settings.py
           python3 scripts/test_origin.py
           python3 -B scripts/test_groups.py
+          python3 -B scripts/test_duplicates.py target/debug/puffkip
+          python3 -B scripts/test_fairness.py target/debug/puffkip
           python3 -B scripts/test_job_labels.py target/debug/puffkip
           python3 -B scripts/test_performance.py target/debug/puffkip
           python3 scripts/test_integrations.py

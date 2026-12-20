@@ -4,22 +4,15 @@
 //! [`crate::views::View`]. It never displays raw group keys, identifiers or
 //! paths, and it never mixes managed reservations with observed external RSS.
 
+use crate::dashboard::theme::{Theme, is_action_key};
 use crate::views::{Group, Item, Observed, View};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-
-const MINT: Color = Color::Rgb(105, 223, 179);
-const CYAN: Color = Color::Rgb(100, 206, 231);
-const AMBER: Color = Color::Rgb(244, 188, 107);
-const SLATE: Color = Color::Rgb(92, 118, 148);
-const INK: Color = Color::Rgb(228, 238, 246);
-const MUTED_INK: Color = Color::Rgb(128, 150, 172);
 
 const GROUP_ORDER: [&str; 4] = ["agent", "session", "project", "worktree"];
 
@@ -31,57 +24,6 @@ const KIB: u64 = 1024;
 enum Level {
     Groups,
     Jobs,
-}
-
-#[derive(Clone, Copy)]
-struct Theme {
-    color: bool,
-}
-
-impl Theme {
-    fn fg(self, color: Color) -> Style {
-        if self.color {
-            Style::default().fg(color)
-        } else {
-            Style::default()
-        }
-    }
-
-    fn header(self) -> Style {
-        self.fg(MINT).add_modifier(Modifier::BOLD)
-    }
-
-    fn section(self) -> Style {
-        self.fg(CYAN).add_modifier(Modifier::BOLD)
-    }
-
-    fn cyan(self) -> Style {
-        self.fg(CYAN)
-    }
-
-    fn text(self) -> Style {
-        self.fg(INK)
-    }
-
-    fn muted(self) -> Style {
-        self.fg(MUTED_INK)
-    }
-
-    fn slate(self) -> Style {
-        self.fg(SLATE)
-    }
-
-    fn amber(self) -> Style {
-        self.fg(AMBER)
-    }
-
-    fn amber_bold(self) -> Style {
-        self.fg(AMBER).add_modifier(Modifier::BOLD)
-    }
-
-    fn selected(self) -> Style {
-        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-    }
 }
 
 /// Interactive group browser over the R23 read model.
@@ -112,7 +54,7 @@ impl Browser {
 
     /// Handle one key event. Returns `true` when the browser should close.
     pub(crate) fn key(&mut self, key: KeyEvent, view: &View) -> bool {
-        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        if !is_action_key(&key) {
             return false;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -231,7 +173,7 @@ impl Browser {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let theme = Theme { color: self.color };
+        let theme = Theme::new(self.color);
 
         let groups_len = view.groups.len();
         if groups_len == 0 {
@@ -285,7 +227,7 @@ impl Browser {
             None => "none".to_owned(),
         };
         let mut lines = vec![Line::from(vec![
-            Span::styled("Groups", theme.header()),
+            Span::styled("Groups", theme.mint_bold()),
             Span::styled(format!("  by {}", self.group_by), theme.cyan()),
             Span::styled(format!("  Filter: {filter}"), theme.muted()),
             Span::styled(format!("  {} groups", view.groups.len()), theme.muted()),
@@ -378,7 +320,7 @@ impl Browser {
             for (index, item) in jobs.iter().enumerate().skip(skip) {
                 let selected = index == self.selected_job;
                 let style = if selected {
-                    theme.selected()
+                    Theme::reversed()
                 } else {
                     theme.text()
                 };
@@ -547,7 +489,7 @@ fn group_row_lines(
 ) -> Vec<Line<'static>> {
     let marker = if selected { "> " } else { "  " };
     let style = if selected {
-        theme.selected()
+        Theme::reversed()
     } else {
         theme.text()
     };
@@ -688,7 +630,7 @@ fn render_section(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'stati
         .border_style(theme.slate())
         .title(Line::from(Span::styled(
             format!(" {title} "),
-            theme.section(),
+            theme.cyan_bold(),
         )));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -701,7 +643,7 @@ fn render_section(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'stati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
