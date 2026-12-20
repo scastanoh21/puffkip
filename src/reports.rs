@@ -4,7 +4,7 @@
 //! value, job phases and sizes, timestamps and incident labels. Project paths,
 //! arbitrary labels and other internal values are never selected for output.
 //! Legacy rows without a timestamp are counted separately from the requested
-//! time window.
+//! time window. Measured peaks are additive: output without them is unchanged.
 
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
@@ -92,12 +92,16 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
     execute_with(&conn, cmd, json, now, &mut out)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 struct JobRow {
     ticket: i64,
     phase: String,
     bytes: u64,
     created: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peak_rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved_vs_peak_ratio: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -134,6 +138,50 @@ struct StatsReport {
     total_bytes: u64,
     counts: [u64; 7],
     bytes: [u64; 7],
+    peaks: Peaks,
+}
+
+/// Jobs in the window with a measured peak resident set.
+#[derive(Debug, Default)]
+struct Peaks {
+    jobs: u64,
+    reserved_bytes: u64,
+    peak_bytes: u64,
+    max_peak_bytes: u64,
+}
+
+impl Peaks {
+    fn add(&mut self, reserved: u64, peak: Option<u64>) {
+        let Some(peak) = peak.filter(|&p| p > 0) else {
+            return;
+        };
+        self.jobs = self.jobs.saturating_add(1);
+        self.reserved_bytes = self.reserved_bytes.saturating_add(reserved);
+        self.peak_bytes = self.peak_bytes.saturating_add(peak);
+        self.max_peak_bytes = self.max_peak_bytes.max(peak);
+    }
+
+    /// Reserved bytes per peak byte across measured jobs, weighted by size.
+    fn ratio(&self) -> Option<f64> {
+        crate::timeline::reserved_vs_peak_ratio(self.reserved_bytes, Some(self.peak_bytes))
+    }
+}
+
+/// The peak column, or NULL on a database the daemon has not migrated yet.
+fn peak_select(conn: &Connection) -> io::Result<&'static str> {
+    let has_timeline: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='timeline')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    let present = has_timeline && crate::timeline::has_peak_column(conn)?;
+    Ok(if present {
+        "(SELECT t.peak_rss_bytes FROM timeline t WHERE t.ticket = jobs.ticket)"
+    } else {
+        "NULL"
+    })
 }
 
 fn execute_with(
@@ -188,7 +236,7 @@ fn execute_with(
                         serde_json::Value::from(report.bytes[index]),
                     );
                 }
-                let value = serde_json::json!({
+                let mut value = serde_json::json!({
                     "host": report.host,
                     "since": report.since,
                     "unknown_time": report.unknown_time,
@@ -198,6 +246,11 @@ fn execute_with(
                     "phases": phases,
                     "bytes_by_phase": bytes_by_phase,
                 });
+                if report.peaks.jobs > 0 {
+                    value["measured_jobs"] = report.peaks.jobs.into();
+                    value["peak_rss_bytes"] = report.peaks.max_peak_bytes.into();
+                    value["reserved_vs_peak_ratio"] = report.peaks.ratio().into();
+                }
                 write_json(out, &value)?;
             } else {
                 write_stats(out, &report)?;
@@ -237,11 +290,12 @@ fn load_history(
         rusqlite::params![],
     )?;
     let mut statement = conn
-        .prepare(
-            "SELECT ticket, phase, bytes, created FROM jobs \
+        .prepare(&format!(
+            "SELECT ticket, phase, bytes, created, {} FROM jobs \
              WHERE created IS NOT NULL AND created >= ?1 \
              ORDER BY created DESC, ticket DESC LIMIT ?2",
-        )
+            peak_select(conn)?
+        ))
         .map_err(sql_error)?;
     let rows = statement
         .query_map(rusqlite::params![cutoff, limit], |row| {
@@ -250,17 +304,22 @@ fn load_history(
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, i64>(3)?,
+                row.get::<_, Option<u64>>(4)?,
             ))
         })
         .map_err(sql_error)?;
     let mut jobs = Vec::new();
     for row in rows {
-        let (ticket, phase, bytes, created) = row.map_err(sql_error)?;
+        let (ticket, phase, bytes, created, peak) = row.map_err(sql_error)?;
+        let bytes = parse_bytes(bytes.as_deref());
+        let peak_rss_bytes = peak.filter(|&p| p > 0);
         jobs.push(JobRow {
             ticket,
             phase: validate_phase(&phase)?,
-            bytes: parse_bytes(bytes.as_deref()),
+            bytes,
             created,
+            peak_rss_bytes,
+            reserved_vs_peak_ratio: crate::timeline::reserved_vs_peak_ratio(bytes, peak_rss_bytes),
         });
     }
     Ok(HistoryReport {
@@ -330,10 +389,11 @@ fn load_stats(
         rusqlite::params![project],
     )?;
     let mut statement = conn
-        .prepare(
-            "SELECT phase, bytes, work FROM jobs \
+        .prepare(&format!(
+            "SELECT phase, bytes, work, {} FROM jobs \
              WHERE created IS NOT NULL AND created >= ?2 AND (?1 IS NULL OR project = ?1)",
-        )
+            peak_select(conn)?
+        ))
         .map_err(sql_error)?;
     let rows = statement
         .query_map(rusqlite::params![project, cutoff], |row| {
@@ -341,6 +401,7 @@ fn load_stats(
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<u64>>(3)?,
             ))
         })
         .map_err(sql_error)?;
@@ -353,9 +414,10 @@ fn load_stats(
         total_bytes: 0,
         counts: [0; 7],
         bytes: [0; 7],
+        peaks: Peaks::default(),
     };
     for row in rows {
-        let (phase, bytes, work) = row.map_err(sql_error)?;
+        let (phase, bytes, work, peak) = row.map_err(sql_error)?;
         use clap::ValueEnum;
         let label = work
             .filter(|s| crate::learning::Work::from_str(s, false).is_ok())
@@ -368,6 +430,7 @@ fn load_stats(
         report.total_bytes = report.total_bytes.saturating_add(bytes);
         report.counts[index] = report.counts[index].saturating_add(1);
         report.bytes[index] = report.bytes[index].saturating_add(bytes);
+        report.peaks.add(bytes, peak);
     }
     Ok(report)
 }
@@ -517,13 +580,32 @@ fn write_history(out: &mut dyn Write, report: &HistoryReport) -> io::Result<()> 
     if report.jobs.is_empty() {
         writeln!(out, "jobs: none")?;
     } else {
-        writeln!(out, "ticket\tphase\tbytes\tcreated")?;
-        for job in &report.jobs {
+        let measured = report.jobs.iter().any(|job| job.peak_rss_bytes.is_some());
+        if measured {
             writeln!(
+                out,
+                "ticket\tphase\tbytes\tcreated\tpeak_rss_bytes\treserved_vs_peak"
+            )?;
+        } else {
+            writeln!(out, "ticket\tphase\tbytes\tcreated")?;
+        }
+        for job in &report.jobs {
+            write!(
                 out,
                 "{}\t{}\t{}\t{}",
                 job.ticket, job.phase, job.bytes, job.created
             )?;
+            if measured {
+                let unknown = || "unknown".to_owned();
+                write!(
+                    out,
+                    "\t{}\t{}",
+                    job.peak_rss_bytes.map_or_else(unknown, |p| p.to_string()),
+                    job.reserved_vs_peak_ratio
+                        .map_or_else(unknown, |r| format!("{r:.2}"))
+                )?;
+            }
+            writeln!(out)?;
         }
     }
     Ok(())
@@ -565,6 +647,13 @@ fn write_stats(out: &mut dyn Write, report: &StatsReport) -> io::Result<()> {
             out,
             "phase {phase} jobs={} bytes={}",
             report.counts[index], report.bytes[index]
+        )?;
+    }
+    if let Some(ratio) = report.peaks.ratio() {
+        writeln!(
+            out,
+            "peak measured_jobs={} peak_rss_bytes={} reserved_vs_peak_ratio={ratio:.2}",
+            report.peaks.jobs, report.peaks.max_peak_bytes
         )?;
     }
     Ok(())
@@ -872,6 +961,60 @@ mod tests {
         assert!(human.contains("unknown_time: 2"));
         assert!(!human.contains("resolved-"));
         assert!(!human.contains("work-"));
+    }
+
+    #[test]
+    fn peaks_are_additive_in_history_and_stats() {
+        let conn = memory_database();
+        add_job(&conn, 1, "finished", "3000", Some(9000), None, None);
+        add_job(&conn, 2, "finished", "1000", Some(9100), None, None);
+        add_job(&conn, 3, "running", "500", Some(9200), None, None);
+        let history = Command::History {
+            filters: Default::default(),
+            since: "1h".to_owned(),
+            limit: 50,
+        };
+        let stats = Command::Stats {
+            since: "1h".to_owned(),
+            project: None,
+        };
+        // Without a migrated timeline the output keeps its original shape.
+        let before = json_output(&conn, history.clone(), 10_000);
+        assert_eq!(
+            keys(&before["jobs"][0]),
+            vec!["bytes", "created", "phase", "ticket"]
+        );
+        let plain = json_output(&conn, stats.clone(), 10_000);
+        assert!(plain.get("peak_rss_bytes").is_none());
+        assert!(plain.get("reserved_vs_peak_ratio").is_none());
+
+        crate::timeline::migrate(&conn).expect("migrate timeline");
+        crate::timeline::peak(&conn, 1, 1000).expect("peak 1");
+        crate::timeline::peak(&conn, 2, 2000).expect("peak 2");
+
+        let after = json_output(&conn, history.clone(), 10_000);
+        let jobs = after["jobs"].as_array().expect("jobs");
+        assert_eq!(jobs[0]["ticket"], 3);
+        assert_eq!(keys(&jobs[0]), vec!["bytes", "created", "phase", "ticket"]);
+        assert_eq!(jobs[1]["peak_rss_bytes"], 2000);
+        assert_eq!(jobs[1]["reserved_vs_peak_ratio"], 0.5);
+        assert_eq!(jobs[2]["peak_rss_bytes"], 1000);
+        assert_eq!(jobs[2]["reserved_vs_peak_ratio"], 3.0);
+
+        let totals = json_output(&conn, stats.clone(), 10_000);
+        assert_eq!(totals["total_jobs"], 3);
+        assert_eq!(totals["measured_jobs"], 2);
+        assert_eq!(totals["peak_rss_bytes"], 2000);
+        assert_eq!(totals["reserved_vs_peak_ratio"], 1.333);
+
+        let human = String::from_utf8(render(&conn, history, false, 10_000)).expect("utf8");
+        assert!(human.contains("ticket\tphase\tbytes\tcreated\tpeak_rss_bytes"));
+        assert!(human.contains("1\tfinished\t3000\t9000\t1000\t3.00"));
+        assert!(human.contains("3\trunning\t500\t9200\tunknown\tunknown"));
+        let human = String::from_utf8(render(&conn, stats, false, 10_000)).expect("utf8");
+        assert!(
+            human.contains("peak measured_jobs=2 peak_rss_bytes=2000 reserved_vs_peak_ratio=1.33")
+        );
     }
 
     #[test]

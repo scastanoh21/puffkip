@@ -3,16 +3,12 @@ use crate::{
     database as db,
     integration::Query,
     origin::{self, Origin},
-    protocol::{Phase, Reply, Request, Response},
+    protocol::{self, Phase, Reply, Request},
 };
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    io,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, io, time::Instant};
 
 fn agent_filter(value: &str) -> Result<String, String> {
     if origin::safe_agent(value) {
@@ -145,22 +141,6 @@ pub(crate) fn reason(d: &crate::policy::Decision) -> String {
         None => "Awaiting admission".into(),
     }
 }
-fn request(host: &str, request: Request) -> io::Result<Reply> {
-    let mut s = std::os::unix::net::UnixStream::connect(
-        crate::runtime::existing_directory()?.join("socket"),
-    )?;
-    crate::ipc::authenticate(&s)?;
-    let limit = Some(Duration::from_secs(3));
-    s.set_read_timeout(limit)?;
-    s.set_write_timeout(limit)?;
-    crate::ipc::send(&mut s, &request)?;
-    let r: Response = crate::ipc::receive(&mut s)?;
-    if r.host != host {
-        return Err(io::Error::other("Host changed"));
-    }
-    Ok(r.result)
-}
-
 fn observed(lines: &[String], start: Instant) -> Observed {
     let value = |prefix: &str| lines.iter().find_map(|s| s.strip_prefix(prefix));
     let coverage = match value("process_scan=") {
@@ -306,7 +286,7 @@ impl Snapshot {
         let start = Instant::now();
         self.observed = observed(
             &crate::observation::report(|| {
-                match request(&self.host, Request::ProcessRoots).ok()? {
+                match protocol::pinned(&self.host, &Request::ProcessRoots).ok()? {
                     Reply::ProcessRoots(v) => Some(v),
                     _ => None,
                 }
@@ -316,7 +296,9 @@ impl Snapshot {
         let mut after = 0;
         for _ in 0..34 {
             let at = Instant::now();
-            let Reply::Read(value) = request(&self.host, Request::GroupMetrics { after })? else {
+            let Reply::Read(value) =
+                protocol::pinned(&self.host, &Request::GroupMetrics { after })?
+            else {
                 return Err(io::Error::other("Metrics unavailable"));
             };
             let metrics: Vec<Metric> = serde_json::from_value(value)?;

@@ -1,15 +1,140 @@
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use puffkip::{
     client::{self, ClientCommand},
     daemon, distribution, integrations,
     platform::{Monitor, Sampler},
+    protocol::{self, offline},
     runtime, service, setup,
 };
 use std::{io, sync::atomic::AtomicBool};
 
+/// Top-level `--help` families in display order. Every visible command is in
+/// exactly one family. Names and aliases are unchanged, so existing scripts
+/// keep working; only the help listing is grouped.
+const FAMILIES: [(&str, &[&str]); 5] = [
+    (
+        "Core Queue",
+        &[
+            "run",
+            "plan",
+            "status",
+            "why",
+            "wait",
+            "cancel",
+            "recover",
+            "drain",
+            "resume",
+            "dashboard",
+        ],
+    ),
+    (
+        "Diagnostics & History",
+        &[
+            "doctor",
+            "timeline",
+            "performance",
+            "history",
+            "stats",
+            "incidents",
+            "origin",
+            "alias",
+        ],
+    ),
+    (
+        "Policy & Tuning",
+        &["policy", "learning", "prevention", "estimate"],
+    ),
+    (
+        "Setup & Integrations",
+        &[
+            "onboard",
+            "init",
+            "integrations",
+            "shims",
+            "agent",
+            "herdr",
+            "adapters",
+            "adapt",
+            "mcp",
+        ],
+    ),
+    (
+        "Service & Updates",
+        &[
+            "daemon",
+            "service",
+            "db",
+            "update",
+            "updates",
+            "rollback",
+            "uninstall",
+        ],
+    ),
+];
+
+/// The parser with grouped help and the R4 `estimate` command marked
+/// deprecated. Parsing is identical to `Cli::command()`.
+fn command() -> clap::Command {
+    let cmd = Cli::command().mut_subcommand("estimate", |estimate| {
+        estimate
+            .about("Deprecated R4 shadow estimate; use `learning explain` or `plan`")
+            .long_about(format!(
+                "Deprecated. Compare a legacy R4 host estimate with the fixed reservation, \
+                 without launching.\n\n{}",
+                puffkip::calibration::DEPRECATION
+            ))
+    });
+    let header = cmd.get_styles().get_header();
+    let template = format!(
+        "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{}\
+         {header}Options:{header:#}\n{{options}}{{after-help}}",
+        families(&cmd)
+    );
+    cmd.help_template(template)
+}
+
+fn families(cmd: &clap::Command) -> String {
+    use std::fmt::Write as _;
+    let styles = cmd.get_styles();
+    let (header, literal) = (styles.get_header(), styles.get_literal());
+    let groups: Vec<(&str, Vec<(String, String)>)> = FAMILIES
+        .iter()
+        .map(|(title, names)| {
+            let rows = names
+                .iter()
+                .filter_map(|name| {
+                    let sub = cmd.get_subcommands().find(|s| s.get_name() == *name)?;
+                    let label = std::iter::once(*name)
+                        .chain(sub.get_visible_aliases())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let about = sub.get_about().map(ToString::to_string);
+                    Some((label, about.unwrap_or_default()))
+                })
+                .collect();
+            (*title, rows)
+        })
+        .collect();
+    let width = groups
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().map(|(label, _)| label.len()))
+        .max()
+        .unwrap_or_default();
+    let mut text = String::new();
+    for (title, rows) in groups {
+        let _ = writeln!(text, "{header}{title}:{header:#}");
+        for (label, about) in rows {
+            let _ = writeln!(text, "  {literal}{label:<width$}{literal:#}  {about}");
+        }
+        text.push('\n');
+    }
+    text
+}
+
 #[derive(Parser)]
 #[command(version, about = "Schedule memory-intensive commands on this host")]
 struct Cli {
+    /// Print machine-readable JSON.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -32,6 +157,7 @@ enum Action {
     Alias(puffkip::origin::Alias),
     #[command(flatten)]
     Reports(puffkip::reports::Command),
+    /// Compact a stopped database or export an idle queue for a downgrade.
     #[command(subcommand)]
     Db(puffkip::database::Command),
     /// Detect available integrations and preview opt-in setup.
@@ -157,7 +283,7 @@ fn run() -> io::Result<i32> {
             result => result.map(|()| 0),
         };
     }
-    let cli = Cli::parse();
+    let cli = Cli::from_arg_matches(&command().get_matches()).unwrap_or_else(|e| e.exit());
     // Keep diagnostics, demo, stop and removal available during transition.
     if matches!(
         &cli.command,
@@ -256,8 +382,8 @@ fn run() -> io::Result<i32> {
         Action::Adapt { tool, args } => puffkip::adapters::execute(&tool, args),
         Action::Mcp { host } => {
             use puffkip::{
-                ipc, mcp,
-                protocol::{Reply, Request, Response},
+                mcp,
+                protocol::{DaemonError, Reply, Request, Response},
             };
             if host.len() != 32 || !host.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(io::Error::other("expected host ID from status --json"));
@@ -268,21 +394,16 @@ fn run() -> io::Result<i32> {
                     return puffkip::views::mcp(&host, query);
                 }
                 let status = matches!(query, puffkip::integration::Query::Status);
-                let mut stream = std::os::unix::net::UnixStream::connect(&path)?;
-                ipc::authenticate(&stream)?;
-                let timeout = Some(std::time::Duration::from_secs(3));
-                stream.set_read_timeout(timeout)?;
-                stream.set_write_timeout(timeout)?;
-                ipc::send(
-                    &mut stream,
+                let response = protocol::exchange(
+                    &path,
                     &Request::Read {
                         host: host.clone(),
                         query,
                     },
+                    protocol::EXCHANGE_TIMEOUT,
                 )?;
-                let response: Response = ipc::receive(&mut stream)?;
                 if response.host == host
-                    && matches!(&response.result,Reply::Error(s) if s=="expired cursor; restart with after=0")
+                    && response.result.daemon_error() == Some(DaemonError::ExpiredCursor)
                 {
                     return Err(io::Error::from(io::ErrorKind::InvalidInput));
                 }
@@ -336,24 +457,27 @@ fn run() -> io::Result<i32> {
             )?;
             Ok(0)
         }
+        Action::Client(command @ ClientCommand::Estimate { .. }) => {
+            eprintln!(
+                "{}: estimate is deprecated. {}",
+                puffkip::brand::SLUG,
+                puffkip::calibration::DEPRECATION
+            );
+            client::execute(command, cli.json)
+        }
         Action::Client(command) => client::execute(command, cli.json),
     }
 }
-fn status_query(request: puffkip::protocol::Request) -> io::Result<puffkip::protocol::Response> {
-    let path = runtime::existing_directory()?.join("socket");
-    path.symlink_metadata()?;
-    let mut socket = std::os::unix::net::UnixStream::connect(path)?;
-    puffkip::ipc::authenticate(&socket)?;
-    let limit = Some(std::time::Duration::from_secs(3));
-    socket.set_read_timeout(limit)?;
-    socket.set_write_timeout(limit)?;
-    puffkip::ipc::send(&mut socket, &request)?;
-    let mut response: puffkip::protocol::Response = puffkip::ipc::receive(&mut socket)?;
-    if matches!(request, puffkip::protocol::Request::Doctor)
-        && let puffkip::protocol::Reply::Doctor { diagnostics, .. } = &mut response.result
+/// One local exchange. A doctor reply also gains the CLI version and the
+/// client-side process scan, which needs the daemon's process roots.
+fn status_query(request: protocol::Request) -> io::Result<protocol::Response> {
+    let mut response = protocol::local(&request)?;
+    if matches!(request, protocol::Request::Doctor)
+        && let protocol::Reply::Doctor { diagnostics, .. } = &mut response.result
     {
         diagnostics.push(format!("cli_version={}", puffkip::brand::VERSION));
-        let supported = diagnostics.iter().any(|d| d == "process_roots=v1");
+        let supported =
+            protocol::Hello::from_doctor(diagnostics).supports(protocol::CAP_PROCESS_ROOTS);
         diagnostics.extend(puffkip::observation::report(|| {
             if !supported {
                 return None;
@@ -369,13 +493,6 @@ fn status_query(request: puffkip::protocol::Request) -> io::Result<puffkip::prot
         }));
     }
     Ok(response)
-}
-
-fn offline(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
 }
 
 fn guard_service_change() -> io::Result<()> {
@@ -423,10 +540,18 @@ fn doctor(json: bool) -> io::Result<i32> {
     }
     match status_query(Request::Doctor) {
         Ok(mut response) => {
-            if let puffkip::protocol::Reply::Doctor { diagnostics, .. } = &mut response.result {
+            if let protocol::Reply::Doctor { diagnostics, .. } = &mut response.result {
                 diagnostics.extend(coverage);
             }
-            client::print_response(&response, json)?
+            // JSON gains a typed `health` object next to the unchanged reply.
+            match protocol::Health::from_reply(&response.result).filter(|_| json) {
+                Some(health) => {
+                    let mut value = serde_json::to_value(&response)?;
+                    value["health"] = serde_json::to_value(health)?;
+                    println!("{value}");
+                }
+                None => client::print_response(&response, json)?,
+            }
         }
         Err(e) if offline(&e) => {
             let home = distribution::home()?;
@@ -460,4 +585,105 @@ fn main() {
         eprintln!("{}: {e}", puffkip::brand::SLUG);
         1
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn visible(cmd: &clap::Command) -> Vec<String> {
+        cmd.get_subcommands()
+            .filter(|s| !s.is_hide_set())
+            .map(|s| s.get_name().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn every_visible_command_is_in_exactly_one_family() {
+        let cmd = command();
+        cmd.clone().debug_assert();
+        let mut listed: Vec<&str> = FAMILIES
+            .iter()
+            .flat_map(|(_, n)| n.iter().copied())
+            .collect();
+        let total = listed.len();
+        listed.sort_unstable();
+        listed.dedup();
+        assert_eq!(listed.len(), total, "a command is listed twice");
+        let mut names = visible(&cmd);
+        names.sort_unstable();
+        assert_eq!(listed, names);
+        for sub in cmd.get_subcommands() {
+            let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+            assert!(
+                !about.contains(['{', '}']),
+                "{} breaks the template",
+                sub.get_name()
+            );
+        }
+    }
+
+    #[test]
+    fn help_is_grouped_and_estimate_is_deprecated() {
+        let help = command().render_help().to_string();
+        let mut at = 0;
+        for (title, names) in FAMILIES {
+            let heading = help[at..]
+                .find(&format!("{title}:"))
+                .unwrap_or_else(|| panic!("missing {title}"));
+            at += heading;
+            for name in names {
+                assert!(
+                    help[at..].lines().any(|l| l.trim_start().starts_with(name)),
+                    "{name} under {title}"
+                );
+            }
+        }
+        assert!(help.contains("Options:"));
+        assert!(help.contains("--json"));
+        assert!(help.contains("init, setup"));
+        assert!(help.contains("dashboard, top"));
+        assert!(
+            help.lines()
+                .any(|l| l.contains("estimate") && l.contains("Deprecated"))
+        );
+        assert!(!help.contains("__install") && !help.contains("__scheduled"));
+        let estimate = command()
+            .find_subcommand_mut("estimate")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(estimate.contains("learning explain"));
+        assert!(estimate.contains(puffkip::calibration::DEPRECATION));
+    }
+
+    #[test]
+    fn existing_names_and_aliases_still_parse() {
+        for argv in [
+            &["puffkip", "estimate", "cargo", "--mode", "cold", "--json"][..],
+            &["puffkip", "setup", "--mcp"],
+            &["puffkip", "top", "--demo"],
+            &["puffkip", "history", "--since", "1d"],
+            &["puffkip", "status"],
+            &["puffkip", "learning", "explain", "typecheck"],
+            &["puffkip", "service", "status", "--dry-run"],
+            &["puffkip", "__scheduled", "notify"],
+            &["puffkip", "help", "run"],
+        ] {
+            let parsed = command().try_get_matches_from(argv);
+            match parsed {
+                Ok(matches) => {
+                    Cli::from_arg_matches(&matches).unwrap();
+                }
+                Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::DisplayHelp, "{argv:?}"),
+            }
+        }
+        let matches = command()
+            .try_get_matches_from(["puffkip", "estimate", "rustc", "--mode", "incremental"])
+            .unwrap();
+        assert!(matches!(
+            Cli::from_arg_matches(&matches).unwrap().command,
+            Action::Client(ClientCommand::Estimate { .. })
+        ));
+    }
 }

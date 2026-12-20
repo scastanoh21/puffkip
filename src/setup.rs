@@ -5,8 +5,7 @@
 //! that are foreign or edited after installation.
 
 use crate::brand::SLUG;
-use crate::ipc;
-use crate::protocol::{Reply, Request, Response};
+use crate::protocol::{Reply, Request};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,11 +14,9 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 const MANIFEST_VERSION: u8 = 1;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -504,21 +501,11 @@ pub(crate) fn local_daemon_host(state_dir: Option<&Path>) -> io::Result<String> 
         Some(dir) => dir.to_path_buf(),
         None => crate::runtime::existing_directory()?,
     };
-    let path = dir.join("socket");
-    let meta = fs::symlink_metadata(&path)?;
-    if !meta.file_type().is_socket() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "local daemon socket is not a socket",
-        ));
-    }
-    let mut stream = UnixStream::connect(&path)?;
-    ipc::authenticate(&stream)?;
-    let timeout = Some(Duration::from_secs(3));
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
-    ipc::send(&mut stream, &Request::Status)?;
-    let response: Response = ipc::receive(&mut stream)?;
+    let response = crate::protocol::exchange(
+        &dir.join("socket"),
+        &Request::Status,
+        crate::protocol::EXCHANGE_TIMEOUT,
+    )?;
     if !matches!(response.result, Reply::Status { .. }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1249,6 +1236,7 @@ fn write_json(out: &mut dyn Write, value: &serde_json::Value) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Response;
     use std::io::Cursor;
     use std::os::unix::fs::{PermissionsExt, symlink};
 

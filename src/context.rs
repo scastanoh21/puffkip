@@ -102,6 +102,21 @@ pub fn detect() -> Attribution {
     detect_with(&env, &mut runner)
 }
 
+/// Detect the launcher (Herdr Core, Herdr TUI or Orca) without the Git
+/// workspace probe.
+///
+/// [`detect`] falls back to two `git rev-parse` processes with a 750 ms
+/// bound each. Callers that read Git evidence from files instead use this on
+/// their hot path. The Orca CLI is still consulted because it is the only
+/// verified Orca signal, but no workspace digest is returned. Without a
+/// launcher the result is a degraded [`Source::Shell`]; the caller decides
+/// whether its own Git evidence upgrades it.
+pub(crate) fn detect_without_workspace() -> Attribution {
+    let env = EnvView::from_process();
+    let mut runner = SystemRunner;
+    detect_launcher(&env, &mut runner)
+}
+
 fn finish_digest(hasher: Sha256) -> String {
     let bytes = hasher.finalize();
     let mut out = String::with_capacity(32);
@@ -595,6 +610,16 @@ fn detect_git_workspace(env: &EnvView, runner: &mut dyn CommandRunner) -> Option
 }
 
 fn detect_with(env: &EnvView, runner: &mut dyn CommandRunner) -> Attribution {
+    detect_probing(env, runner, true)
+}
+
+fn detect_launcher(env: &EnvView, runner: &mut dyn CommandRunner) -> Attribution {
+    let mut attribution = detect_probing(env, runner, false);
+    attribution.workspace = None;
+    attribution
+}
+
+fn detect_probing(env: &EnvView, runner: &mut dyn CommandRunner, git: bool) -> Attribution {
     let mut attribution = Attribution {
         origin: None,
         source: Source::Shell,
@@ -676,7 +701,8 @@ fn detect_with(env: &EnvView, runner: &mut dyn CommandRunner) -> Attribution {
         }
     }
 
-    if attribution.workspace.is_none()
+    if git
+        && attribution.workspace.is_none()
         && let Some(workspace) = detect_git_workspace(env, runner)
     {
         attribution.workspace = Some(workspace);
@@ -896,6 +922,100 @@ mod tests {
             assert!(!json.contains(secret), "JSON leaked a raw value");
             assert!(!debug.contains(secret), "Debug leaked a raw value");
         }
+    }
+
+    fn git_calls(calls: &CallLog) -> usize {
+        calls
+            .borrow()
+            .iter()
+            .filter(|(program, _)| program == "git")
+            .count()
+    }
+
+    #[test]
+    fn launcher_detection_never_spawns_git() {
+        fn runner(program: &Path, args: &[&str]) -> CommandResult {
+            if program == Path::new("hc") && args_eq(args, &["get", "--json", "t12"]) {
+                success(r#"{"id":"t12","parent":"t10","host":"synthetic-host"}"#)
+            } else if program == Path::new("git") {
+                success("/synthetic/worktree\n")
+            } else {
+                CommandResult::Missing
+            }
+        }
+
+        // A bare shell inside a repository: no launcher and no subprocess.
+        let (mut shell_runner, calls) = fake(runner);
+        let shell = detect_launcher(&base_env(&[]), &mut shell_runner);
+        assert_eq!(shell.source, Source::Shell);
+        assert!(shell.degraded);
+        assert_eq!(shell.workspace, None);
+        assert!(calls.borrow().is_empty());
+
+        // Herdr Core keeps its verified terminal and parent without Git.
+        let env = base_env(&[("HC_TERMINAL_ID", "t12")]);
+        let (mut core_runner, calls) = fake(runner);
+        let core = detect_launcher(&env, &mut core_runner);
+        assert_eq!(core.source, Source::HerdrCore);
+        assert_eq!(core.terminal, Some(digest(DOMAIN_TERMINAL, b"t12")));
+        assert_eq!(core.parent, Some(digest(DOMAIN_PARENT, b"t10")));
+        assert!(!core.degraded);
+        assert_eq!(core.workspace, None);
+        assert!(was_called(&calls, "hc", &["get", "--json", "t12"]));
+        assert_eq!(git_calls(&calls), 0);
+        assert_no_shell(&calls);
+
+        // The full detector still probes Git twice in the same context.
+        let (mut full_runner, calls) = fake(runner);
+        let full = detect_with(&env, &mut full_runner);
+        assert_eq!(
+            (full.source, full.terminal, full.parent, full.degraded),
+            (core.source, core.terminal, core.parent, core.degraded)
+        );
+        assert!(full.workspace.is_some());
+        assert_eq!(git_calls(&calls), 2);
+    }
+
+    #[test]
+    fn launcher_detection_still_verifies_orca_without_returning_a_workspace() {
+        let temp = tempdir().expect("tempdir");
+        let worktree = fs::canonicalize(temp.path()).expect("canonical worktree");
+        let mut env = base_env(&[("ORCA_TERMINAL_HANDLE", "managed")]);
+        env.cwd = worktree.clone();
+        let body = serde_json::json!({
+            "result": {
+                "worktree": {
+                    "id": "w1",
+                    "path": worktree.to_str().expect("utf8"),
+                    "host": "synthetic-host",
+                    "hostId": "local"
+                }
+            }
+        })
+        .to_string();
+        let orca = move |program: &Path, args: &[&str]| {
+            if program == Path::new("orca-ide") && args_eq(args, &["worktree", "current", "--json"])
+            {
+                success(&body)
+            } else {
+                CommandResult::Missing
+            }
+        };
+        let (mut runner, calls) = fake(orca.clone());
+        let launcher = detect_launcher(&env, &mut runner);
+        assert_eq!(launcher.source, Source::Orca);
+        assert!(!launcher.degraded);
+        assert_eq!(launcher.workspace, None);
+        assert_eq!(git_calls(&calls), 0);
+        assert!(was_called(
+            &calls,
+            "orca-ide",
+            &["worktree", "current", "--json"]
+        ));
+        let (mut full_runner, _) = fake(orca);
+        let full = detect_with(&env, &mut full_runner);
+        assert_eq!(full.source, Source::Orca);
+        assert!(full.workspace.is_some());
     }
 
     #[test]

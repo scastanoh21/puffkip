@@ -6,7 +6,7 @@ use crate::{
     protocol::{Reply, Request, Response},
 };
 use serde::{Deserialize, Serialize};
-use std::{io, os::unix::net::UnixStream, time::Duration};
+use std::io;
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,23 +74,26 @@ impl Snapshot {
 }
 
 pub(crate) fn request(cmd: Command) -> io::Result<Snapshot> {
-    let mut socket = UnixStream::connect(crate::runtime::existing_directory()?.join("socket"))?;
-    let limit = Some(Duration::from_secs(3));
-    socket.set_read_timeout(limit)?;
-    socket.set_write_timeout(limit)?;
-    crate::ipc::authenticate(&socket)?;
-    let req = Request::Settings(cmd);
-    crate::ipc::send(&mut socket, &req)?;
-    let response = crate::ipc::receive(&mut socket).map_err(|_| {
-        io::Error::other(
-            "Settings unavailable or reply lost. Check the daemon version and re-read live policy.",
-        )
-    })?;
-    let expected = match &req {
-        Request::Settings(Command::Apply { host, .. } | Command::Reload { host, .. }) => {
-            Some(host.as_str())
-        }
-        _ => None,
+    let expected = match &cmd {
+        Command::Apply { host, .. } | Command::Reload { host, .. } => Some(host.clone()),
+        Command::Get => None,
     };
-    Snapshot::decode(response, expected)
+    let response = crate::protocol::local(&Request::Settings(cmd)).map_err(lost)?;
+    Snapshot::decode(response, expected.as_deref())
+}
+
+/// A settings write may have been applied even when its reply was lost, so
+/// failures after the request left say so. Offline and permission errors keep
+/// their own text because nothing was sent.
+fn lost(error: io::Error) -> io::Error {
+    use io::ErrorKind::*;
+    match error.kind() {
+        UnexpectedEof | InvalidData | WouldBlock | TimedOut | ConnectionReset | BrokenPipe => {
+            io::Error::new(
+                error.kind(),
+                "Settings unavailable or reply lost. Check the daemon version and re-read live policy.",
+            )
+        }
+        _ => error,
+    }
 }

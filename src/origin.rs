@@ -294,8 +294,7 @@ fn read_env(k: &str) -> Option<String> {
 }
 
 /// Whether any client context variable is present. The check is a superset
-/// of what `context::detect` reads, so a false answer means detection could
-/// only fall back to its Git probe.
+/// of what `context` reads, so a false answer means no launcher can be found.
 fn client_context(mut keys: impl Iterator<Item = std::ffi::OsString>) -> bool {
     keys.any(|key| {
         let key = key.as_encoded_bytes();
@@ -303,14 +302,24 @@ fn client_context(mut keys: impl Iterator<Item = std::ffi::OsString>) -> bool {
     })
 }
 
+/// A context without a launcher is attributed to Git when the file-based
+/// probe finds a repository, as the subprocess probe in `context` would.
+fn git_fallback(a: &mut Attribution, repository: bool) -> bool {
+    let upgrade = repository && a.source == Source::Shell;
+    if upgrade {
+        a.source = Source::Git;
+    }
+    upgrade
+}
+
 pub(crate) fn capture() -> Attribution {
     use Evidence::*;
-    // Outside Herdr and Orca, context detection can only spawn `git rev-parse`
-    // twice for a workspace digest that new records never keep. Skip it there
-    // and take the Git evidence from the file-based probe below.
+    // New records keep only salted IDs from `origin_git`, which reads `.git`
+    // directly. Detect the launcher alone so no submission spawns
+    // `git rev-parse`, inside Herdr or Orca or not.
     let probed = client_context(std::env::vars_os().map(|(key, _)| key));
     let mut a = if probed {
-        crate::context::detect()
+        crate::context::detect_without_workspace()
     } else {
         Attribution {
             origin: None,
@@ -323,12 +332,11 @@ pub(crate) fn capture() -> Attribution {
     };
     let cwd = std::env::current_dir().ok();
     let Ok(salt) = db::salt() else {
-        if !probed
-            && cwd
+        if a.source == Source::Shell {
+            let repository = cwd
                 .as_ref()
-                .is_some_and(|p| crate::origin_git::detect(p, &[0; 32]).project.is_some())
-        {
-            a.source = Source::Git;
+                .is_some_and(|p| crate::origin_git::detect(p, &[0; 32]).project.is_some());
+            git_fallback(&mut a, repository);
         }
         a.degraded = true;
         a.terminal = None;
@@ -340,8 +348,7 @@ pub(crate) fn capture() -> Attribution {
         .as_ref()
         .map(|p| crate::origin_git::detect(p, &salt))
         .unwrap_or_default();
-    if !probed && git.project.is_some() {
-        a.source = Source::Git;
+    if git_fallback(&mut a, git.project.is_some()) {
         a.degraded = false;
     }
     let (agent, session) = identify(&salt, read_env);
@@ -610,6 +617,29 @@ mod tests {
         assert_ne!(s(1, "claude", "a"), s(2, "claude", "a"));
         assert_eq!(identify(&[0; 32], |_| None).1, Field::default());
         assert_eq!(identify(&[0; 32], |k| Some(k.into())).1, Field::conflict());
+    }
+
+    #[test]
+    fn git_evidence_upgrades_only_a_context_without_launcher() {
+        let context = |source| Attribution {
+            origin: None,
+            source,
+            terminal: None,
+            parent: None,
+            workspace: None,
+            degraded: source == Source::Shell,
+        };
+        let mut shell = context(Source::Shell);
+        assert!(git_fallback(&mut shell, true));
+        assert_eq!(shell.source, Source::Git);
+        let mut outside = context(Source::Shell);
+        assert!(!git_fallback(&mut outside, false));
+        assert_eq!(outside.source, Source::Shell);
+        for source in [Source::HerdrCore, Source::HerdrTui, Source::Orca] {
+            let mut launched = context(source);
+            assert!(!git_fallback(&mut launched, true));
+            assert_eq!(launched.source, source);
+        }
     }
 
     #[test]
