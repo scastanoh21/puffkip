@@ -17,7 +17,8 @@ const DEFAULT_EVENTS_LIMIT: u16 = 20;
 const DEFAULT_STATUS_GROUP_BY: &str = "session";
 const DEFAULT_STATUS_LIMIT: u16 = 12;
 const STATUS_GROUP_BY: [&str; 4] = ["agent", "session", "project", "worktree"];
-const STATUS_AGENTS: [&str; 5] = ["claude", "codex", "opencode", "pi", "agy"];
+/// Known agent categories, from the single catalog in `origin`.
+const STATUS_AGENTS: [&str; crate::origin::AGENTS.len()] = crate::origin::AGENTS;
 
 const PARSE_ERROR: (i64, &str) = (-32700, "Parse error");
 const INVALID_REQUEST: (i64, &str) = (-32600, "Invalid Request");
@@ -830,7 +831,7 @@ mod tests {
         assert_eq!(status["group_by"]["default"], "session");
         assert_eq!(
             status["agent"]["enum"],
-            json!(["claude", "codex", "opencode", "pi", "agy"])
+            json!(["claude", "codex", "opencode", "pi", "agy", "omp"])
         );
         for key in ["session", "project", "worktree"] {
             assert_eq!(status[key]["pattern"], "^[0-9a-f]{64}$");

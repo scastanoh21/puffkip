@@ -3,6 +3,12 @@
 //! Matching inspects raw `OsStr` bytes only: no filesystem reads, no lossy
 //! conversion and no argv rewriting. Wrapper commands delegate with a bounded
 //! recursion depth.
+//!
+//! This module owns the tables every caller shares: the value-taking options
+//! of each package manager, the script names that count as heavy work and the
+//! [`MANAGERS`] rows that drive `pnpm`, `npm`, `yarn` and `bun` through one
+//! walker. Process observation reads the same tables and adds only its own
+//! wrapper bookkeeping.
 
 use crate::calibration::Profile;
 use std::ffi::{OsStr, OsString};
@@ -64,9 +70,10 @@ const VITEST_VALUE_OPTIONS: &[&str] = &[
     "--configLoader",
 ];
 
-const PNPM_VALUE_OPTIONS: &[&str] = &[
+pub(crate) const PNPM_VALUE_OPTIONS: &[&str] = &[
     "--filter",
     "--filter-prod",
+    "--package",
     "-F",
     "-C",
     "--dir",
@@ -90,7 +97,7 @@ const PNPM_VALUE_OPTIONS: &[&str] = &[
     "--child-concurrency",
 ];
 
-const NODE_VALUE_OPTIONS: &[&str] = &[
+pub(crate) const NODE_VALUE_OPTIONS: &[&str] = &[
     "-r",
     "--require",
     "--import",
@@ -132,6 +139,229 @@ const NODE_VALUE_OPTIONS: &[&str] = &[
     "--heap-prof-interval",
     "--experimental-policy",
     "--policy-integrity",
+    "--inspect-port",
+    "--debug-port",
+    "--diagnostic-report-dir",
+];
+
+pub(crate) const NPM_VALUE_OPTIONS: &[&str] = &[
+    "--prefix",
+    "-C",
+    "--workspace",
+    "-w",
+    "--userconfig",
+    "--globalconfig",
+    "--cache",
+    "--registry",
+    "--loglevel",
+    "--tag",
+    "--otp",
+    "--before",
+    "--omit",
+    "--include",
+    "--install-strategy",
+    "--location",
+    "--scope",
+    "--fetch-retries",
+    "--fetch-timeout",
+];
+
+pub(crate) const YARN_VALUE_OPTIONS: &[&str] = &[
+    "--cwd",
+    "--cache-folder",
+    "--modules-folder",
+    "--registry",
+    "--proxy",
+    "--https-proxy",
+    "--network-timeout",
+    "--network-concurrency",
+    "--mutex",
+    "--preferred-cache-folder",
+    "--use-yarnrc",
+    "--ignore-path",
+    "--otp",
+    "--global-folder",
+];
+
+pub(crate) const BUN_VALUE_OPTIONS: &[&str] = &[
+    "--cwd",
+    "--config",
+    "-c",
+    "--env-file",
+    "--conditions",
+    "--filter",
+    "--elide-lines",
+    "--preload",
+    "-r",
+    "--require",
+    "--loader",
+    "--import",
+    "--inspect-port",
+    "--origin",
+];
+
+/// Options of `npx`, `pnpm dlx`, `npm exec` and similar package runners.
+pub(crate) const RUNNER_VALUE_OPTIONS: &[&str] = &[
+    "--package",
+    "-p",
+    "--node-options",
+    "--registry",
+    "--cache",
+    "--prefix",
+    "--workspace",
+    "-w",
+    "--userconfig",
+];
+
+/// One family of package scripts treated as heavy work.
+struct ScriptRule {
+    /// Exact script names of the family.
+    names: &'static [&'static str],
+    profile: Profile,
+    /// Family label reported to learning, when it refines the profile.
+    label: Option<&'static str>,
+    /// Whether `name:variant` scripts such as `build:prod` also match.
+    variants: bool,
+}
+
+const SCRIPT_RULES: &[ScriptRule] = &[
+    ScriptRule {
+        names: &["typecheck", "type-check"],
+        profile: Profile::Tsc,
+        label: None,
+        variants: true,
+    },
+    ScriptRule {
+        names: &["build"],
+        profile: Profile::Build,
+        label: None,
+        variants: true,
+    },
+    ScriptRule {
+        names: &["lint"],
+        profile: Profile::Build,
+        label: Some("lint"),
+        variants: true,
+    },
+    ScriptRule {
+        names: &["test"],
+        profile: Profile::Vitest,
+        label: Some("test"),
+        variants: true,
+    },
+    ScriptRule {
+        names: &["check"],
+        profile: Profile::Tsc,
+        label: None,
+        variants: false,
+    },
+];
+
+/// Variant segments that mark a script as long-running rather than a build.
+const LONG_RUNNING_VARIANTS: &[&str] = &["watch", "dev", "serve", "start", "preview"];
+
+/// Local binaries a package manager runs when named without `exec`.
+const BARE_BINARIES: &[&str] = &["tsc", "vite", "vitest"];
+
+/// A subcommand of a package manager that is heavy work by itself.
+struct Builtin {
+    word: &'static str,
+    profile: Profile,
+    label: Option<&'static str>,
+}
+
+/// One package manager row. The same walker handles every row.
+struct Manager {
+    name: &'static str,
+    value_options: &'static [&'static str],
+    /// Subcommands followed by one value before the real command.
+    scopes: &'static [&'static str],
+    /// Subcommands that run a named package script.
+    run: &'static [&'static str],
+    /// Subcommands that run a local binary.
+    exec: &'static [&'static str],
+    builtins: &'static [Builtin],
+    /// Whether a bare word runs a package script or local binary.
+    bare: bool,
+    /// Whether a bare path is executed the way `node` would run it.
+    runtime: bool,
+    /// Whether `-w` after the script name asks for watch mode. For npm it is
+    /// the workspace option until `--` hands the rest to the script.
+    short_watch: bool,
+}
+
+const MANAGERS: &[Manager] = &[
+    Manager {
+        name: "pnpm",
+        value_options: PNPM_VALUE_OPTIONS,
+        scopes: &[],
+        run: &["run", "run-script"],
+        exec: &["exec"],
+        builtins: &[],
+        bare: true,
+        runtime: false,
+        short_watch: true,
+    },
+    Manager {
+        name: "npm",
+        value_options: NPM_VALUE_OPTIONS,
+        scopes: &[],
+        run: &["run", "run-script"],
+        exec: &["exec", "x"],
+        builtins: &[
+            Builtin {
+                word: "test",
+                profile: Profile::Vitest,
+                label: Some("test"),
+            },
+            Builtin {
+                word: "t",
+                profile: Profile::Vitest,
+                label: Some("test"),
+            },
+            Builtin {
+                word: "tst",
+                profile: Profile::Vitest,
+                label: Some("test"),
+            },
+        ],
+        bare: false,
+        runtime: false,
+        short_watch: false,
+    },
+    Manager {
+        name: "yarn",
+        value_options: YARN_VALUE_OPTIONS,
+        scopes: &["workspace"],
+        run: &["run"],
+        exec: &["exec"],
+        builtins: &[],
+        bare: true,
+        runtime: false,
+        short_watch: true,
+    },
+    Manager {
+        name: "bun",
+        value_options: BUN_VALUE_OPTIONS,
+        scopes: &[],
+        run: &["run"],
+        exec: &["x"],
+        builtins: &[
+            Builtin {
+                word: "build",
+                profile: Profile::Build,
+                label: None,
+            },
+            Builtin {
+                word: "test",
+                profile: Profile::Vitest,
+                label: Some("test"),
+            },
+        ],
+        bare: true,
+        runtime: true,
+        short_watch: true,
+    },
 ];
 
 pub(crate) fn classify(tool: &str, args: &[OsString]) -> Option<Profile> {
@@ -140,6 +370,13 @@ pub(crate) fn classify(tool: &str, args: &[OsString]) -> Option<Profile> {
 
 pub(crate) fn pnpm_script(args: &[OsString]) -> Option<&'static str> {
     resolve_at("pnpm", args, 0).and_then(|resolved| resolved.script)
+}
+
+/// Profile of a package script run by any script runner, or `None` when the
+/// name is not heavy work or its arguments ask for help or watch mode.
+pub(crate) fn script_profile(script: &OsStr, tail: &[OsString]) -> Option<Profile> {
+    let resolved = script_rule(script)?;
+    tail_ok(tail, true).then_some(resolved.profile)
 }
 
 struct Resolved {
@@ -152,13 +389,6 @@ impl Resolved {
         Self {
             profile,
             script: None,
-        }
-    }
-
-    fn scripted(profile: Profile, script: &'static str) -> Self {
-        Self {
-            profile,
-            script: Some(script),
         }
     }
 }
@@ -176,9 +406,11 @@ fn resolve_at(tool: &str, args: &[OsString], depth: u8) -> Option<Resolved> {
         "tsc" => classify_tsc(args).map(Resolved::plain),
         "vite" => classify_vite(args).map(Resolved::plain),
         "vitest" => classify_vitest(args).map(Resolved::plain),
-        "pnpm" => resolve_pnpm(args, depth),
         "node" => classify_node(args).map(Resolved::plain),
-        _ => None,
+        _ => MANAGERS
+            .iter()
+            .find(|manager| manager.name == name)
+            .and_then(|manager| resolve_manager(manager, args, depth)),
     }
 }
 
@@ -278,7 +510,7 @@ fn is_vitest_other_command(arg: &OsString) -> bool {
         .any(|command| arg_is(arg, command))
 }
 
-fn resolve_pnpm(args: &[OsString], depth: u8) -> Option<Resolved> {
+fn resolve_manager(manager: &Manager, args: &[OsString], depth: u8) -> Option<Resolved> {
     for arg in args {
         if is_informational_flag(arg) || long_flag(arg, "--watch") {
             return None;
@@ -290,7 +522,7 @@ fn resolve_pnpm(args: &[OsString], depth: u8) -> Option<Resolved> {
         if arg_is(arg, "--") {
             return None;
         }
-        match value_option_step(args, index, PNPM_VALUE_OPTIONS, true) {
+        match value_option_step(args, index, manager.value_options, true) {
             Err(()) => return None,
             Ok(Some(step)) => {
                 index += step;
@@ -298,49 +530,80 @@ fn resolve_pnpm(args: &[OsString], depth: u8) -> Option<Resolved> {
             }
             Ok(None) => {}
         }
+        // A leading -w is pnpm's workspace switch, not a watch request.
         if arg_starts_with(arg, "-") {
             index += 1;
             continue;
         }
-        // -w is pnpm's workspace switch only before the script name.
-        if let Some(resolved) = pnpm_script_classification(arg.as_os_str()) {
-            if !script_tail_ok(&args[index + 1..]) {
-                return None;
+        if manager.scopes.iter().any(|scope| arg_is(arg, scope)) {
+            index += 2;
+            continue;
+        }
+        let rest = &args[index + 1..];
+        if let Some(builtin) = manager.builtins.iter().find(|b| arg_is(arg, b.word)) {
+            return tail_ok(rest, manager.short_watch).then_some(Resolved {
+                profile: builtin.profile,
+                script: builtin.label,
+            });
+        }
+        if manager.run.iter().any(|command| arg_is(arg, command)) {
+            let at = run_script_index(manager, args, index + 1)?;
+            if let Some(resolved) = script_rule(args[at].as_os_str()) {
+                return tail_ok(&args[at + 1..], manager.short_watch).then_some(resolved);
             }
-            return Some(resolved);
+            return runtime_entry(manager, &args[at..]);
         }
-        if arg_is(arg, "run") {
-            let (script, tail) = pnpm_run_script(args, index + 1)?;
-            if !script_tail_ok(tail) {
-                return None;
-            }
-            return pnpm_script_classification(script);
+        if manager.exec.iter().any(|command| arg_is(arg, command)) {
+            return manager_exec(rest, depth);
         }
-        if arg_is(arg, "exec") {
-            return pnpm_exec(args, index + 1, depth);
+        if !manager.bare {
+            return None;
         }
-        return None;
+        if let Some(resolved) = script_rule(arg.as_os_str()) {
+            return tail_ok(rest, manager.short_watch).then_some(resolved);
+        }
+        if BARE_BINARIES.iter().any(|binary| arg_is(arg, binary)) {
+            return resolve_at(arg.to_str()?, rest, depth + 1);
+        }
+        return runtime_entry(manager, &args[index..]);
     }
     None
 }
 
-fn pnpm_script_classification(script: &OsStr) -> Option<Resolved> {
-    if os_is(script, "typecheck") {
-        return Some(Resolved::plain(Profile::Tsc));
+fn runtime_entry(manager: &Manager, args: &[OsString]) -> Option<Resolved> {
+    if manager.runtime {
+        classify_node(args).map(Resolved::plain)
+    } else {
+        None
     }
-    if os_is(script, "build") {
-        return Some(Resolved::plain(Profile::Build));
-    }
-    if os_is(script, "lint") {
-        return Some(Resolved::scripted(Profile::Build, "lint"));
-    }
-    if os_is(script, "test") {
-        return Some(Resolved::scripted(Profile::Vitest, "test"));
-    }
-    None
 }
 
-fn pnpm_run_script(args: &[OsString], start: usize) -> Option<(&OsStr, &[OsString])> {
+fn script_rule(script: &OsStr) -> Option<Resolved> {
+    let bytes = script.as_bytes();
+    let (family, variant) = match bytes.iter().position(|byte| *byte == b':') {
+        Some(colon) => (&bytes[..colon], Some(&bytes[colon + 1..])),
+        None => (bytes, None),
+    };
+    let rule = SCRIPT_RULES
+        .iter()
+        .find(|rule| rule.names.iter().any(|name| name.as_bytes() == family))?;
+    if let Some(variant) = variant {
+        let long_running = variant.split(|byte| *byte == b':').any(|segment| {
+            LONG_RUNNING_VARIANTS
+                .iter()
+                .any(|word| word.as_bytes() == segment)
+        });
+        if !rule.variants || variant.is_empty() || long_running {
+            return None;
+        }
+    }
+    Some(Resolved {
+        profile: rule.profile,
+        script: rule.label,
+    })
+}
+
+fn run_script_index(manager: &Manager, args: &[OsString], start: usize) -> Option<usize> {
     let mut index = start;
     while index < args.len() {
         let arg = &args[index];
@@ -348,7 +611,7 @@ fn pnpm_run_script(args: &[OsString], start: usize) -> Option<(&OsStr, &[OsStrin
             index += 1;
             continue;
         }
-        match value_option_step(args, index, PNPM_VALUE_OPTIONS, true) {
+        match value_option_step(args, index, manager.value_options, true) {
             Err(()) => return None,
             Ok(Some(step)) => {
                 index += step;
@@ -360,15 +623,35 @@ fn pnpm_run_script(args: &[OsString], start: usize) -> Option<(&OsStr, &[OsStrin
             index += 1;
             continue;
         }
-        return Some((arg.as_os_str(), &args[index + 1..]));
+        return Some(index);
     }
     None
 }
 
-fn pnpm_exec(args: &[OsString], start: usize, depth: u8) -> Option<Resolved> {
-    let mut index = start;
-    while index < args.len() && arg_is(&args[index], "--") {
-        index += 1;
+fn manager_exec(args: &[OsString], depth: u8) -> Option<Resolved> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg_is(arg, "--") {
+            index += 1;
+            continue;
+        }
+        if arg_is(arg, "-c") || long_flag(arg, "--call") || long_flag(arg, "--shell-mode") {
+            return None;
+        }
+        match value_option_step(args, index, RUNNER_VALUE_OPTIONS, true) {
+            Err(()) => return None,
+            Ok(Some(step)) => {
+                index += step;
+                continue;
+            }
+            Ok(None) => {}
+        }
+        if arg_starts_with(arg, "-") {
+            index += 1;
+            continue;
+        }
+        break;
     }
     let tool = args.get(index)?.to_str()?;
     resolve_at(tool, &args[index + 1..], depth + 1)
@@ -429,13 +712,7 @@ enum NodeEntry {
 }
 
 fn node_entry(entry: &OsStr) -> Option<NodeEntry> {
-    let parts: Vec<&[u8]> = Path::new(entry)
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name.as_bytes()),
-            _ => None,
-        })
-        .collect();
+    let parts = path_parts(entry);
     if ends_with(&parts, &[".bin", "tsc"])
         || ends_with(&parts, &["typescript", "bin", "tsc"])
         || ends_with(&parts, &["typescript", "lib", "tsc.js"])
@@ -463,7 +740,17 @@ fn node_entry(entry: &OsStr) -> Option<NodeEntry> {
     None
 }
 
-fn ends_with(parts: &[&[u8]], suffix: &[&str]) -> bool {
+pub(crate) fn path_parts(value: &OsStr) -> Vec<&[u8]> {
+    Path::new(value)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.as_bytes()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn ends_with(parts: &[&[u8]], suffix: &[&str]) -> bool {
     parts.len() >= suffix.len()
         && parts[parts.len() - suffix.len()..]
             .iter()
@@ -481,9 +768,24 @@ fn is_typecheck_filename(name: &[u8]) -> bool {
 }
 
 fn script_tail_ok(args: &[OsString]) -> bool {
-    !args
-        .iter()
-        .any(|arg| is_informational_flag(arg) || is_watch_flag(arg))
+    tail_ok(args, true)
+}
+
+/// Whether the arguments after a script name leave it a one-shot run. With
+/// `short_watch` unset, `-w` only counts as watch mode after `--`.
+fn tail_ok(args: &[OsString], short_watch: bool) -> bool {
+    let mut forwarded = short_watch;
+    for arg in args {
+        if arg_is(arg, "--") {
+            forwarded = true;
+        } else if is_informational_flag(arg)
+            || long_flag(arg, "--watch")
+            || (forwarded && arg_is(arg, "-w"))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn has_forbidden_before_separator(args: &[OsString]) -> bool {
@@ -510,7 +812,7 @@ fn is_eval_flag(arg: &OsString) -> bool {
     (bytes.starts_with(b"-e") || bytes.starts_with(b"-p")) && !bytes.starts_with(b"--")
 }
 
-fn is_informational_flag(arg: &OsString) -> bool {
+pub(crate) fn is_informational_flag(arg: &OsString) -> bool {
     arg_is(arg, "-h")
         || arg_is(arg, "-v")
         || arg_is(arg, "-V")
@@ -573,7 +875,11 @@ fn arg_starts_with(arg: &OsString, prefix: &str) -> bool {
 }
 
 fn long_flag(arg: &OsString, flag: &str) -> bool {
-    let bytes = arg_bytes(arg);
+    long_flag_bytes(arg_bytes(arg), flag)
+}
+
+/// Whether `bytes` is `flag` alone or `flag=value`.
+pub(crate) fn long_flag_bytes(bytes: &[u8], flag: &str) -> bool {
     let name = flag.as_bytes();
     bytes == name
         || (bytes.len() > name.len() && bytes.starts_with(name) && bytes[name.len()] == b'=')
@@ -824,6 +1130,9 @@ mod tests {
             (&["lint", "--fix"], Some("lint")),
             (&["test", "--run"], Some("test")),
             (&["exec", "pnpm", "lint"], Some("lint")),
+            (&["lint:fix"], Some("lint")),
+            (&["run", "test:unit"], Some("test")),
+            (&["test:e2e:ci", "--run"], Some("test")),
             (&["exec", "--", "pnpm", "run", "test"], Some("test")),
         ] {
             assert_eq!(script(items), expected, "pnpm_script {items:?}");
@@ -839,8 +1148,11 @@ mod tests {
             &["serve"],
             &["install"],
             &["unknown"],
-            &["lint:fix"],
             &["test:watch"],
+            &["lint:dev"],
+            &["test:"],
+            &["check:fix"],
+            &["testing"],
             &["--filter"],
             &["--filter", "lint"],
             &["--filter", "test"],
@@ -1066,7 +1378,7 @@ mod tests {
 
     #[test]
     fn unknown_tools_and_tool_paths_are_handled_by_basename() {
-        assert_eq!(check("npm", &["run", "build"]), None);
+        assert_eq!(check("npx", &["tsc", "-b"]), None);
         assert_eq!(check("deno", &["task", "build"]), None);
         assert_eq!(check("", &[]), None);
         assert_eq!(
@@ -1076,6 +1388,195 @@ mod tests {
         assert_eq!(
             check("/project/node_modules/.bin/vite", &["build"]),
             Some(Profile::Vite)
+        );
+    }
+
+    #[test]
+    fn matches_script_families_and_variants_from_one_table() {
+        use Profile::{Build, Tsc, Vitest};
+        for (script, expected) in [
+            ("build", Some(Build)),
+            ("build:prod", Some(Build)),
+            ("build:web:release", Some(Build)),
+            ("test", Some(Vitest)),
+            ("test:unit", Some(Vitest)),
+            ("typecheck", Some(Tsc)),
+            ("typecheck:app", Some(Tsc)),
+            ("type-check", Some(Tsc)),
+            ("lint", Some(Build)),
+            ("lint:fix", Some(Build)),
+            ("check", Some(Tsc)),
+            ("check:types", None),
+            ("build:watch", None),
+            ("build:lib:watch", None),
+            ("test:watch", None),
+            ("lint:dev", None),
+            ("build:serve", None),
+            ("build:", None),
+            ("builder", None),
+            ("prebuild", None),
+            ("dev", None),
+            ("start", None),
+            ("", None),
+        ] {
+            assert_eq!(check("pnpm", &[script]), expected, "pnpm {script}");
+            assert_eq!(
+                check("pnpm", &["run", script]),
+                expected,
+                "pnpm run {script}"
+            );
+            assert_eq!(
+                script_profile(OsStr::new(script), &[]),
+                expected,
+                "script {script}"
+            );
+        }
+        assert_eq!(
+            script_profile(OsStr::new("build"), &args(&["--watch"])),
+            None
+        );
+        assert_eq!(script_profile(OsStr::new("test"), &args(&["-w"])), None);
+        assert_eq!(script_profile(OsStr::new("lint"), &args(&["--help"])), None);
+        assert_eq!(
+            script_profile(OsStr::new("build:prod"), &args(&["--mode", "x"])),
+            Some(Build)
+        );
+    }
+
+    #[test]
+    fn runs_local_binaries_named_without_exec() {
+        assert_eq!(check("pnpm", &["tsc", "--noEmit"]), Some(Profile::Tsc));
+        assert_eq!(check("pnpm", &["vitest", "run"]), Some(Profile::Vitest));
+        assert_eq!(
+            check("pnpm", &["--filter", "web", "vite", "build"]),
+            Some(Profile::Vite)
+        );
+        assert_eq!(check("yarn", &["tsc", "-b"]), Some(Profile::Tsc));
+        assert_eq!(check("pnpm", &["vitest"]), None);
+        assert_eq!(check("pnpm", &["vite", "dev"]), None);
+        assert_eq!(check("pnpm", &["tsc", "--watch"]), None);
+        assert_eq!(check("npm", &["tsc", "-b"]), None);
+    }
+
+    #[test]
+    fn classifies_npm_scripts_tests_and_exec() {
+        use Profile::{Build, Tsc, Vite, Vitest};
+        for (items, expected) in [
+            (&["run", "build"][..], Build),
+            (&["run-script", "typecheck"], Tsc),
+            (&["run", "lint:ci"], Build),
+            (&["run", "test:unit"], Vitest),
+            (&["test"], Vitest),
+            (&["t"], Vitest),
+            (&["tst", "--", "--run"], Vitest),
+            (&["--prefix", "web", "run", "build"], Build),
+            (&["-w", "web", "run", "build"], Build),
+            (&["run", "build", "-w", "web"], Build),
+            (&["run", "build", "--workspace=web"], Build),
+            (&["run", "build", "--", "--mode", "production"], Build),
+            (&["exec", "--", "vite", "build"], Vite),
+            (&["exec", "--yes", "--", "tsc", "-b"], Tsc),
+            (&["x", "vitest", "run"], Vitest),
+            (&["exec", "--package", "typescript", "tsc", "-b"], Tsc),
+        ] {
+            assert_eq!(check("npm", items), Some(expected), "npm {items:?}");
+        }
+        for items in [
+            &[][..],
+            &["install"],
+            &["ci"],
+            &["build"],
+            &["start"],
+            &["run"],
+            &["run", "dev"],
+            &["run", "build:watch"],
+            &["run", "build", "--watch"],
+            &["run", "build", "--", "-w"],
+            &["run", "build", "--help"],
+            &["--version"],
+            &["-v"],
+            &["test", "--", "--watch"],
+            &["exec", "-c", "tsc -b"],
+            &["exec", "--call", "tsc -b"],
+            &["exec", "eslint", "."],
+            &["exec"],
+            &["--prefix"],
+        ] {
+            assert_eq!(check("npm", items), None, "npm {items:?}");
+        }
+    }
+
+    #[test]
+    fn classifies_yarn_scripts_workspaces_and_binaries() {
+        use Profile::{Build, Tsc, Vitest};
+        for (items, expected) in [
+            (&["build"][..], Build),
+            (&["run", "build"], Build),
+            (&["typecheck"], Tsc),
+            (&["test:unit"], Vitest),
+            (&["--cwd", "web", "lint"], Build),
+            (&["workspace", "web", "build"], Build),
+            (&["workspace", "web", "run", "test"], Vitest),
+            (&["exec", "vitest", "run"], Vitest),
+            (&["vitest", "--run"], Vitest),
+        ] {
+            assert_eq!(check("yarn", items), Some(expected), "yarn {items:?}");
+        }
+        for items in [
+            &[][..],
+            &["install"],
+            &["add", "build"],
+            &["dev"],
+            &["workspace", "build"],
+            &["build", "--watch"],
+            &["build", "-w"],
+            &["run", "test", "--help"],
+            &["--version"],
+        ] {
+            assert_eq!(check("yarn", items), None, "yarn {items:?}");
+        }
+    }
+
+    #[test]
+    fn classifies_bun_scripts_builtins_and_entries() {
+        use Profile::{Build, Tsc, Vite, Vitest};
+        for (items, expected) in [
+            (&["run", "build"][..], Build),
+            (&["run", "typecheck"], Tsc),
+            (&["build", "./src/index.ts", "--outdir", "dist"], Build),
+            (&["test"], Vitest),
+            (&["test", "--bail"], Vitest),
+            (&["lint"], Build),
+            (&["--cwd", "web", "run", "test:unit"], Vitest),
+            (&["x", "vite", "build"], Vite),
+            (&["vitest", "run"], Vitest),
+            (&["scripts/build.js"], Build),
+            (&["run", "scripts/build.mjs"], Build),
+            (&["node_modules/.bin/tsc", "-b"], Tsc),
+        ] {
+            assert_eq!(check("bun", items), Some(expected), "bun {items:?}");
+        }
+        for items in [
+            &[][..],
+            &["install"],
+            &["add", "vite"],
+            &["dev"],
+            &["run", "dev"],
+            &["run"],
+            &["--watch", "run", "build"],
+            &["build", "--watch"],
+            &["test", "--watch"],
+            &["run", "build", "-w"],
+            &["--version"],
+            &["x", "eslint", "."],
+            &["scripts/deploy.js"],
+            &["scripts/build.js", "--watch"],
+        ] {
+            assert_eq!(check("bun", items), None, "bun {items:?}");
+        }
+        assert_eq!(
+            check("/opt/bun/bin/bun", &["run", "build"]),
+            Some(Profile::Build)
         );
     }
 

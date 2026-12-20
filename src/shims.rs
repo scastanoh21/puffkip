@@ -43,6 +43,27 @@ pub const EXTENDED: &[&str] = &[
     "rustc",
 ];
 
+/// Optional shims for other package managers and Go. They are linked by the
+/// extended profile only and are never required for launcher validation.
+pub const POLYGLOT: &[&str] = &["npm", "yarn", "bun", "go"];
+
+/// Every tool name a managed shim may carry: [`EXTENDED`] plus [`POLYGLOT`].
+pub const MANAGED: &[&str] = &[
+    "pnpm",
+    "cargo",
+    "tsc",
+    "vite",
+    "vitest",
+    "docker",
+    "docker-compose",
+    "node",
+    "rustc",
+    "npm",
+    "yarn",
+    "bun",
+    "go",
+];
+
 fn home_directory() -> io::Result<PathBuf> {
     let home = PathBuf::from(
         std::env::var_os("HOME")
@@ -69,7 +90,7 @@ pub(crate) fn managed_directory() -> Option<PathBuf> {
 fn tool_name(argv0: &OsStr) -> Option<&'static str> {
     let name = Path::new(argv0).file_name()?;
     let bytes = name.as_bytes();
-    EXTENDED
+    MANAGED
         .iter()
         .copied()
         .find(|tool| tool.as_bytes() == bytes)
@@ -422,16 +443,23 @@ mod tests {
             assert!(EXTENDED.contains(tool), "{tool}");
         }
         assert_eq!(EXTENDED.len(), STANDARD.len() + 2);
+        assert_eq!(POLYGLOT, &["npm", "yarn", "bun", "go"]);
+        assert_eq!(MANAGED.len(), EXTENDED.len() + POLYGLOT.len());
+        assert_eq!(&MANAGED[..EXTENDED.len()], EXTENDED);
+        assert_eq!(&MANAGED[EXTENDED.len()..], POLYGLOT);
+        for tool in POLYGLOT {
+            assert!(!EXTENDED.contains(tool), "{tool}");
+        }
     }
 
     #[test]
     fn recognizes_tool_names_only_by_basename() {
-        for tool in EXTENDED {
+        for tool in MANAGED {
             assert_eq!(tool_name(OsStr::new(tool)), Some(*tool));
             let path = Path::new("/opt/tools").join(tool);
             assert_eq!(tool_name(path.as_os_str()), Some(*tool));
         }
-        for name in ["puffkip", "npm", "sh", "", "cargo.exe", "CARGO"] {
+        for name in ["puffkip", "npx", "sh", "", "cargo.exe", "CARGO"] {
             assert_eq!(tool_name(OsStr::new(name)), None, "{name}");
         }
         assert_eq!(tool_name(OsStr::new("cargo\nextra")), None);
@@ -552,6 +580,8 @@ mod tests {
             os_args(&["./local-script", "--flag"]),
             os_args(&["/usr/bin/env", "cargo"]),
             os_args(&["echo", "two words"]),
+            os_args(&["npx", "tsc"]),
+            // npm is shimmed but absent from PATH and the managed dir.
             os_args(&["npm", "run", "build"]),
             // rustc is shimmed but absent from PATH and the managed dir.
             os_args(&["rustc", "src/lib.rs"]),

@@ -5,7 +5,7 @@
 //! managed shims first on `PATH`. No remote transport or shell is involved and
 //! arguments are carried as `OsString` values.
 
-use crate::{adapters, brand, shims};
+use crate::{adapters, brand, origin, shims};
 use clap::Subcommand;
 use std::{
     env,
@@ -19,7 +19,6 @@ use std::{
 };
 
 const DEFAULT_PATH: &str = "/usr/bin:/bin";
-const AGENTS: [&str; 5] = ["claude", "opencode", "codex", "pi", "agy"];
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
@@ -44,6 +43,10 @@ pub enum Command {
     },
     /// Validate the Herdr child environment and report shim coverage.
     Check {
+        /// Also report every installed shim, the real tools behind them and
+        /// the covered ratio. The default output keeps its original shape.
+        #[arg(long)]
+        tools: bool,
         #[arg(last = true, required = true)]
         argv: Vec<OsString>,
     },
@@ -59,7 +62,7 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
             argv,
         } => run_command(bg, name.as_deref(), cwd.as_deref(), &argv),
         Command::Exec { argv } => exec_command(argv),
-        Command::Check { argv } => check_command(&argv, json),
+        Command::Check { tools, argv } => check_command(&argv, json, tools),
     }
 }
 
@@ -89,7 +92,7 @@ fn exec_command(argv: Vec<OsString>) -> io::Result<i32> {
     let managed = managed_directory()?;
     let path_env = env::var_os("PATH");
     let valid = validate_execution(&argv, &managed, path_env.as_deref(), &current)?;
-    shims::agent(argv, valid.agent)
+    shims::agent(argv, &valid.agent)
 }
 
 pub(crate) fn shim_path(json: bool) -> io::Result<i32> {
@@ -107,12 +110,12 @@ pub(crate) fn shim_path(json: bool) -> io::Result<i32> {
     Ok(0)
 }
 
-fn check_command(argv: &[OsString], json: bool) -> io::Result<i32> {
+fn check_command(argv: &[OsString], json: bool, tools: bool) -> io::Result<i32> {
     let current = current_executable()?;
     let managed = managed_directory()?;
     let path_env = env::var_os("PATH");
     let report = check_in(argv, &managed, path_env.as_deref(), &current)?;
-    let rendered = render_report(&report, json);
+    let rendered = render_report(&report, json, tools);
     let mut output = io::stdout().lock();
     output.write_all(rendered.as_bytes())?;
     output.flush()?;
@@ -182,11 +185,20 @@ fn hc_argv(
 fn unsupported_agent() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "unsupported herdr agent; expected claude, opencode, codex, pi, agy or an absolute path with the same name",
+        format!(
+            "unsupported herdr agent; expected {} or another plain executable name, or an absolute path to one",
+            origin::AGENTS.join(", ")
+        ),
     )
 }
 
-fn agent_name(token: &OsStr) -> io::Result<&'static str> {
+/// Category recorded for the launched agent: the executable basename.
+///
+/// Known agents come from [`origin::CATALOG`]. Any other safe basename is
+/// accepted too, so new agent CLIs launch without a release. Relative paths,
+/// names with unsafe characters, Puffkip itself and the shimmed tools are
+/// refused, and the offending token is never echoed.
+fn agent_name(token: &OsStr) -> io::Result<&str> {
     let bytes = token.as_bytes();
     let name: &[u8] = if bytes.contains(&b'/') {
         let path = Path::new(token);
@@ -197,14 +209,15 @@ fn agent_name(token: &OsStr) -> io::Result<&'static str> {
     } else {
         bytes
     };
-    AGENTS
-        .iter()
-        .copied()
-        .find(|agent| agent.as_bytes() == name)
+    std::str::from_utf8(name)
+        .ok()
+        .filter(|name| {
+            origin::safe_agent(name) && *name != brand::SLUG && !shims::MANAGED.contains(name)
+        })
         .ok_or_else(unsupported_agent)
 }
 
-fn validate_agent_args(argv: &[OsString]) -> io::Result<(&'static str, &OsStr)> {
+fn validate_agent_args(argv: &[OsString]) -> io::Result<(&str, &OsStr)> {
     let Some(first) = argv.first() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -289,7 +302,7 @@ fn effective_path(managed: &Path, path_env: Option<&OsStr>) -> io::Result<OsStri
 }
 
 fn validate_shims(managed: &Path, current: &Path) -> io::Result<()> {
-    for &tool in shims::EXTENDED {
+    for &tool in shims::MANAGED {
         let required = shims::STANDARD.contains(&tool);
         let link = managed.join(tool);
         let metadata = match fs::symlink_metadata(&link) {
@@ -342,7 +355,7 @@ fn validate_shims(managed: &Path, current: &Path) -> io::Result<()> {
 }
 
 fn validate_agent(
-    agent: &'static str,
+    agent: &str,
     token: &OsStr,
     managed: &Path,
     path_env: Option<&OsStr>,
@@ -384,15 +397,57 @@ fn validate_agent(
     }
 }
 
-fn validate_pnpm(managed: &Path, path_env: Option<&OsStr>, current: &Path) -> io::Result<PathBuf> {
+fn shim_linked(managed: &Path, tool: &str) -> bool {
+    fs::symlink_metadata(managed.join(tool)).is_ok()
+}
+
+/// Linked shims whose real tool exists on the inherited `PATH`.
+///
+/// No single tool is mandatory: a Rust-only host passes with `cargo`, a
+/// JavaScript host with `pnpm`. At least one linked shim must have a real
+/// tool behind it, otherwise the launcher would cover nothing.
+fn real_tools(
+    managed: &Path,
+    path_env: Option<&OsStr>,
+    current: &Path,
+) -> io::Result<Vec<&'static str>> {
     let inherited = path_env.unwrap_or(OsStr::new(DEFAULT_PATH));
-    lookup_on_path(OsStr::new("pnpm"), inherited, Some(managed), current)
-        .map_err(|failure| lookup_error(failure, "real pnpm"))
+    let mut real = Vec::new();
+    let mut denied = false;
+    for &tool in shims::MANAGED {
+        if !shim_linked(managed, tool) {
+            continue;
+        }
+        match lookup_on_path(OsStr::new(tool), inherited, Some(managed), current) {
+            Ok(_) => real.push(tool),
+            Err(LookupFailure::Recursive) => {
+                return Err(lookup_error(
+                    LookupFailure::Recursive,
+                    &format!("real {tool}"),
+                ));
+            }
+            Err(LookupFailure::NotExecutable) => denied = true,
+            Err(LookupFailure::Missing) => {}
+        }
+    }
+    if real.is_empty() {
+        let failure = if denied {
+            LookupFailure::NotExecutable
+        } else {
+            LookupFailure::Missing
+        };
+        return Err(lookup_error(
+            failure,
+            "a real tool behind the managed shims",
+        ));
+    }
+    Ok(real)
 }
 
 #[derive(Debug)]
 struct Validated {
-    agent: &'static str,
+    agent: String,
+    real: Vec<&'static str>,
 }
 
 fn validate_execution(
@@ -404,8 +459,11 @@ fn validate_execution(
     let (agent, token) = validate_agent_args(argv)?;
     validate_shims(managed, current)?;
     validate_agent(agent, token, managed, path_env, current)?;
-    validate_pnpm(managed, path_env, current)?;
-    Ok(Validated { agent })
+    let real = real_tools(managed, path_env, current)?;
+    Ok(Validated {
+        agent: agent.to_owned(),
+        real,
+    })
 }
 
 fn tool_covered(tool: &str, path_env: &OsStr, managed: &Path) -> bool {
@@ -426,22 +484,52 @@ fn tool_covered(tool: &str, path_env: &OsStr, managed: &Path) -> bool {
     false
 }
 
-fn covered_tools(path_env: &OsStr, managed: &Path) -> Vec<&'static str> {
-    let mut covered = Vec::new();
-    for &tool in shims::STANDARD {
-        if tool_covered(tool, path_env, managed) {
-            covered.push(tool);
-        }
-    }
-    covered
+/// Coverage of one linked shim on both sides of the launcher.
+#[derive(Debug, PartialEq, Eq)]
+struct ToolState {
+    tool: &'static str,
+    /// A real copy exists on `PATH` behind the shim.
+    real: bool,
+    inherited: bool,
+    effective: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct CheckReport {
-    agent: &'static str,
+    agent: String,
     inherited: Vec<&'static str>,
     effective: Vec<&'static str>,
     pnpm: bool,
+    /// One row per linked shim, in catalog order.
+    tools: Vec<ToolState>,
+}
+
+impl CheckReport {
+    /// Covered and total counts over the linked shims with a real tool.
+    fn measured(&self, effective: bool) -> (usize, usize) {
+        let real = self.tools.iter().filter(|state| state.real);
+        let total = real.clone().count();
+        let covered = real
+            .filter(|state| {
+                if effective {
+                    state.effective
+                } else {
+                    state.inherited
+                }
+            })
+            .count();
+        (covered, total)
+    }
+}
+
+fn coverage_status((covered, total): (usize, usize)) -> &'static str {
+    if covered == total {
+        "covered"
+    } else if covered == 0 {
+        "missing"
+    } else {
+        "partial"
+    }
 }
 
 fn check_in(
@@ -452,25 +540,88 @@ fn check_in(
 ) -> io::Result<CheckReport> {
     let validated = validate_execution(argv, managed, path_env, current)?;
     let inherited = path_env.unwrap_or(OsStr::new(DEFAULT_PATH));
-    let inherited = covered_tools(inherited, managed);
     let effective = effective_path(managed, path_env)?;
-    let effective = covered_tools(effective.as_os_str(), managed);
+    let tools: Vec<ToolState> = shims::MANAGED
+        .iter()
+        .copied()
+        .filter(|tool| shim_linked(managed, tool))
+        .map(|tool| ToolState {
+            tool,
+            real: validated.real.contains(&tool),
+            inherited: tool_covered(tool, inherited, managed),
+            effective: tool_covered(tool, effective.as_os_str(), managed),
+        })
+        .collect();
+    let covered = |effective: bool| {
+        tools
+            .iter()
+            .filter(|state| {
+                if effective {
+                    state.effective
+                } else {
+                    state.inherited
+                }
+            })
+            .map(|state| state.tool)
+            .collect()
+    };
     Ok(CheckReport {
+        inherited: covered(false),
+        effective: covered(true),
+        pnpm: validated.real.contains(&"pnpm"),
         agent: validated.agent,
-        inherited,
-        effective,
-        pnpm: true,
+        tools,
     })
 }
 
-fn render_report(report: &CheckReport, json: bool) -> String {
+/// Render the check report. Without `detailed` the output is exactly the
+/// original agent, inherited, effective and pnpm fields, which existing
+/// consumers compare verbatim. `detailed` appends the per-tool picture.
+fn render_report(report: &CheckReport, json: bool, detailed: bool) -> String {
+    let inherited = report.measured(false);
+    let effective = report.measured(true);
+    let real: Vec<&str> = report
+        .tools
+        .iter()
+        .filter(|state| state.real)
+        .map(|state| state.tool)
+        .collect();
     if json {
-        let value = serde_json::json!({
+        let tools: Vec<_> = report
+            .tools
+            .iter()
+            .map(|state| {
+                serde_json::json!({
+                    "tool": state.tool,
+                    "real": state.real,
+                    "inherited": state.inherited,
+                    "effective": state.effective,
+                })
+            })
+            .collect();
+        let mut value = serde_json::json!({
             "agent": report.agent,
             "inherited": &report.inherited,
             "effective": &report.effective,
             "pnpm": report.pnpm,
         });
+        if detailed {
+            value["shims"] = report.tools.len().into();
+            value["real"] = real.into();
+            value["tools"] = tools.into();
+            value["coverage"] = serde_json::json!({
+                "inherited": {
+                    "covered": inherited.0,
+                    "total": inherited.1,
+                    "status": coverage_status(inherited),
+                },
+                "effective": {
+                    "covered": effective.0,
+                    "total": effective.1,
+                    "status": coverage_status(effective),
+                },
+            });
+        }
         format!("{value}\n")
     } else {
         let list = |tools: &[&str]| {
@@ -480,21 +631,36 @@ fn render_report(report: &CheckReport, json: bool) -> String {
                 tools.join(", ")
             }
         };
-        format!(
+        let mut text = format!(
             "Agent: {}\nInherited coverage: {}/{} ({})\nEffective coverage: {}/{} ({})\nReal pnpm: {}\n",
             report.agent,
             report.inherited.len(),
-            shims::STANDARD.len(),
+            report.tools.len(),
             list(report.inherited.as_slice()),
             report.effective.len(),
-            shims::STANDARD.len(),
+            report.tools.len(),
             list(report.effective.as_slice()),
             if report.pnpm {
                 "available"
             } else {
                 "unavailable"
             },
-        )
+        );
+        if detailed {
+            text.push_str(&format!(
+                "Real tools: {}/{} ({})\nInstalled tool coverage: inherited {}/{} ({}), effective {}/{} ({})\n",
+                real.len(),
+                report.tools.len(),
+                list(real.as_slice()),
+                inherited.0,
+                inherited.1,
+                coverage_status(inherited),
+                effective.0,
+                effective.1,
+                coverage_status(effective),
+            ));
+        }
+        text
     }
 }
 
@@ -634,8 +800,17 @@ mod tests {
         }
 
         match parse(&["puffkip", "check", "--", "/opt/bin/codex"]) {
-            Command::Check { argv } => {
+            Command::Check { tools, argv } => {
+                assert!(!tools);
                 assert_eq!(argv, vec![OsString::from("/opt/bin/codex")]);
+            }
+            _ => panic!("expected check"),
+        }
+
+        match parse(&["puffkip", "check", "--tools", "--", "omp"]) {
+            Command::Check { tools, argv } => {
+                assert!(tools);
+                assert_eq!(argv, vec![OsString::from("omp")]);
             }
             _ => panic!("expected check"),
         }
@@ -657,6 +832,12 @@ mod tests {
             ("/bin/pi", "pi"),
             ("agy", "agy"),
             ("/opt/tools/agy", "agy"),
+            ("omp", "omp"),
+            ("/opt/tools/omp", "omp"),
+            // The catalog is open: other plain executable names launch too.
+            ("aider", "aider"),
+            ("goose-cli", "goose-cli"),
+            ("/opt/tools/my_agent.v2", "my_agent.v2"),
         ] {
             let argv = vec![OsString::from(token), OsString::from("arg")];
             let (agent, first) = validate_agent_args(&argv).expect("valid agent");
@@ -664,15 +845,31 @@ mod tests {
             assert_eq!(first, OsStr::new(token));
         }
 
-        let leaked = "/secret/place/not-an-agent";
+        for agent in origin::AGENTS {
+            assert_eq!(agent_name(OsStr::new(agent)).expect("catalog agent"), agent);
+        }
+
+        let leaked = "/secret/place/not an agent";
+        let long = "a".repeat(origin::MAX_AGENT_NAME + 1);
         for token in [
             "",
             "npm",
-            "CLAUDE",
+            "cargo",
+            "/usr/bin/docker",
+            "puffkip",
+            "/opt/bin/puffkip",
             "foo/claude",
             "./claude",
-            "/opt/other",
+            "../claude",
+            "/opt/..",
             "/",
+            "-claude",
+            ".claude",
+            "two words",
+            "tab\tname",
+            "line\nbreak",
+            "unknown",
+            long.as_str(),
             leaked,
         ] {
             let argv = vec![OsString::from(token)];
@@ -680,11 +877,14 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             let message = error.to_string();
             assert!(message.contains("claude"));
+            assert!(message.contains("omp"));
             assert!(!message.contains(leaked));
             if !token.is_empty() {
-                assert!(!message.contains(token));
+                assert!(!message.contains(token), "{token:?}");
             }
         }
+        let raw = OsString::from_vec(b"agent\xff".to_vec());
+        assert!(validate_agent_args(&[raw]).is_err());
 
         let error = validate_agent_args(&[]).expect_err("missing agent");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -775,7 +975,7 @@ mod tests {
 
     #[test]
     fn run_rejects_unsupported_agent_before_launching() {
-        let error = run_command(false, None, None, &[OsString::from("/bin/sh")])
+        let error = run_command(false, None, None, &[OsString::from("../bin/sh")])
             .expect_err("unsupported agent");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(!error.to_string().contains("/bin/sh"));
@@ -912,14 +1112,15 @@ mod tests {
             .expect("resolved bare agent"),
             claude
         );
+        assert!(pnpm.is_file());
         assert_eq!(
-            validate_pnpm(
+            real_tools(
                 &fixture.managed,
                 Some(inherited.as_os_str()),
                 &fixture.current,
             )
             .expect("resolved real pnpm"),
-            pnpm
+            vec!["pnpm"]
         );
 
         let claude_path = fixture.agent_dir.join("claude");
@@ -974,9 +1175,13 @@ mod tests {
             Some(inherited.as_os_str()),
             &fixture.current,
         )
-        .expect_err("missing pnpm");
+        .expect_err("no real tool");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(error.to_string().contains("real pnpm"));
+        assert!(
+            error
+                .to_string()
+                .contains("real tool behind the managed shims")
+        );
         assert!(
             !error
                 .to_string()
@@ -990,7 +1195,7 @@ mod tests {
             Some(managed_only.as_os_str()),
             &fixture.current,
         )
-        .expect_err("managed shim is not real pnpm");
+        .expect_err("managed shims are not real tools");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
 
         fs::write(&pnpm_path, b"synthetic non-executable").expect("write non-executable pnpm");
@@ -1096,9 +1301,11 @@ mod tests {
         assert_eq!(report.effective, shims::STANDARD.to_vec());
         assert!(report.pnpm);
 
-        let json_output = render_report(&report, true);
+        let json_output = render_report(&report, true, false);
         let value: serde_json::Value =
             serde_json::from_str(&json_output).expect("json check report");
+        // Without --tools the report keeps exactly its original four keys.
+        assert_eq!(value.as_object().expect("report object").len(), 4);
         assert_eq!(value["agent"], "claude");
         assert_eq!(value["inherited"], serde_json::json!([]));
         assert_eq!(value["effective"], serde_json::json!(shims::STANDARD));
@@ -1107,10 +1314,42 @@ mod tests {
         assert!(!json_output.contains(&fixture.root.display().to_string()));
         assert!(!json_output.contains(&fixture.managed.display().to_string()));
 
-        let text = render_report(&report, false);
+        let text = render_report(&report, false, false);
+        assert_eq!(
+            text,
+            format!(
+                "Agent: claude\nInherited coverage: 0/7 (none)\nEffective coverage: 7/7 ({})\nReal pnpm: available\n",
+                shims::STANDARD.join(", ")
+            )
+        );
+        let text = render_report(&report, false, true);
+        let value: serde_json::Value =
+            serde_json::from_str(&render_report(&report, true, true)).expect("detailed report");
+        assert_eq!(value["agent"], "claude");
+        assert_eq!(value["pnpm"], serde_json::Value::Bool(true));
         assert!(text.contains("Inherited coverage: 0/7"));
         assert!(text.contains("Effective coverage: 7/7"));
         assert!(text.contains("Real pnpm: available"));
+        assert!(text.contains("Real tools: 1/7 (pnpm)"));
+        assert!(
+            text.contains(
+                "Installed tool coverage: inherited 0/1 (missing), effective 1/1 (covered)"
+            )
+        );
+        assert_eq!(value["shims"], 7);
+        assert_eq!(value["real"], serde_json::json!(["pnpm"]));
+        assert_eq!(value["tools"].as_array().expect("tool rows").len(), 7);
+        assert_eq!(
+            value["tools"][0],
+            serde_json::json!({"tool":"pnpm","real":true,"inherited":false,"effective":true})
+        );
+        assert_eq!(
+            value["coverage"],
+            serde_json::json!({
+                "inherited": {"covered": 0, "total": 1, "status": "missing"},
+                "effective": {"covered": 1, "total": 1, "status": "covered"},
+            })
+        );
         assert!(!text.contains("secret-token"));
         assert!(!text.contains(&fixture.root.display().to_string()));
 
@@ -1161,9 +1400,13 @@ mod tests {
             Some(managed_and_agent.as_os_str()),
             &fixture.current,
         )
-        .expect_err("missing real pnpm");
+        .expect_err("no real tool");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(error.to_string().contains("real pnpm"));
+        assert!(
+            error
+                .to_string()
+                .contains("real tool behind the managed shims")
+        );
         assert!(
             !error
                 .to_string()
@@ -1189,5 +1432,103 @@ mod tests {
                 .to_string()
                 .contains(&fixture.root.display().to_string())
         );
+    }
+
+    #[test]
+    fn launches_on_a_rust_only_host_without_pnpm() {
+        let fixture = Fixture::new();
+        fixture.executable(&fixture.agent_dir, "omp");
+        fixture.executable(&fixture.tools, "cargo");
+        let inherited = path_env(&[fixture.agent_dir.as_path(), fixture.tools.as_path()]);
+        let argv = vec![OsString::from("omp")];
+        let validated = validate_execution(
+            &argv,
+            &fixture.managed,
+            Some(inherited.as_os_str()),
+            &fixture.current,
+        )
+        .expect("cargo alone verifies the launcher");
+        assert_eq!(validated.agent, "omp");
+        assert_eq!(validated.real, vec!["cargo"]);
+
+        let report = check_in(
+            &argv,
+            &fixture.managed,
+            Some(inherited.as_os_str()),
+            &fixture.current,
+        )
+        .expect("check without pnpm");
+        assert!(!report.pnpm);
+        assert_eq!(report.measured(false), (0, 1));
+        assert_eq!(report.measured(true), (1, 1));
+        let text = render_report(&report, false, true);
+        assert!(text.contains("Agent: omp"));
+        assert!(text.contains("Real pnpm: unavailable"));
+        assert!(text.contains("Real tools: 1/7 (cargo)"));
+    }
+
+    #[test]
+    fn check_reports_mixed_per_tool_coverage_with_optional_shims() {
+        let fixture = Fixture::new();
+        for tool in ["go", "npm"] {
+            symlink(&fixture.current, fixture.managed.join(tool)).expect("optional shim");
+        }
+        let early = fixture.root.join("early bin");
+        fs::create_dir_all(&early).expect("synthetic directory");
+        fixture.executable(&fixture.agent_dir, "aider");
+        fixture.executable(&early, "docker");
+        for tool in ["cargo", "go", "yarn"] {
+            fixture.executable(&fixture.tools, tool);
+        }
+        // docker is reached before the shims, cargo and go after them. yarn
+        // has no linked shim and npm has no real tool, so neither is measured.
+        let inherited = path_env(&[
+            early.as_path(),
+            fixture.managed.as_path(),
+            fixture.tools.as_path(),
+            fixture.agent_dir.as_path(),
+        ]);
+        let report = check_in(
+            &[OsString::from("aider")],
+            &fixture.managed,
+            Some(inherited.as_os_str()),
+            &fixture.current,
+        )
+        .expect("mixed check");
+        assert_eq!(report.agent, "aider");
+        assert_eq!(report.tools.len(), 9);
+        assert!(report.tools.iter().all(|state| state.tool != "yarn"));
+        assert_eq!(report.measured(false), (2, 3));
+        assert_eq!(report.measured(true), (3, 3));
+        assert_eq!(coverage_status(report.measured(false)), "partial");
+        assert!(!report.inherited.contains(&"docker"));
+        assert!(report.effective.contains(&"docker"));
+
+        let text = render_report(&report, false, true);
+        assert!(text.contains("Inherited coverage: 8/9"));
+        assert!(text.contains("Real tools: 3/9 (cargo, docker, go)"));
+        assert!(
+            text.contains(
+                "Installed tool coverage: inherited 2/3 (partial), effective 3/3 (covered)"
+            )
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&render_report(&report, true, true)).expect("json check report");
+        assert_eq!(value["coverage"]["inherited"]["status"], "partial");
+        assert_eq!(value["real"], serde_json::json!(["cargo", "docker", "go"]));
+        assert!(!text.contains(&fixture.root.display().to_string()));
+
+        // A self link in place of a real tool is still refused as recursion.
+        fs::remove_file(fixture.tools.join("go")).expect("remove real go");
+        symlink(&fixture.current, fixture.tools.join("go")).expect("self go link");
+        let error = check_in(
+            &[OsString::from("aider")],
+            &fixture.managed,
+            Some(inherited.as_os_str()),
+            &fixture.current,
+        )
+        .expect_err("self go");
+        assert!(error.to_string().contains("recursive"));
+        assert!(error.to_string().contains("real go"));
     }
 }

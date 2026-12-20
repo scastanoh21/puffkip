@@ -98,25 +98,95 @@ pub struct Origin {
     pub worktree: Field,
     pub branch: Field,
 }
-pub(crate) fn agent_name(agent: &str) -> &str {
-    match agent {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "agy" => "Antigravity",
-        "pi" => "Pi",
-        v => v,
-    }
+/// One agent CLI that Puffkip recognizes by name.
+pub struct Agent {
+    /// Executable basename, also the stored category.
+    pub name: &'static str,
+    /// Human label for interactive views.
+    pub label: &'static str,
+    /// Environment variable the agent exports for its own session, if known.
+    pub session_env: Option<&'static str>,
 }
-const AGENTS: [&str; 5] = ["claude", "codex", "opencode", "pi", "agy"];
+
+/// The single catalog of known agents. Launch validation, process
+/// observation, grouped views and the MCP schema all read this table.
+pub const CATALOG: [Agent; 6] = [
+    Agent {
+        name: "claude",
+        label: "Claude Code",
+        session_env: Some("CLAUDE_CODE_SESSION_ID"),
+    },
+    Agent {
+        name: "codex",
+        label: "Codex",
+        session_env: Some("CODEX_THREAD_ID"),
+    },
+    Agent {
+        name: "opencode",
+        label: "OpenCode",
+        session_env: Some("OPENCODE_SESSION_ID"),
+    },
+    Agent {
+        name: "pi",
+        label: "Pi",
+        session_env: Some("PI_SESSION_ID"),
+    },
+    Agent {
+        name: "agy",
+        label: "Antigravity",
+        session_env: Some("AGY_SESSION_ID"),
+    },
+    Agent {
+        name: "omp",
+        label: "Oh My Pi",
+        session_env: None,
+    },
+];
+
+/// Names of the known agents, in catalog order.
+pub const AGENTS: [&str; CATALOG.len()] = {
+    let mut names = [""; CATALOG.len()];
+    let mut index = 0;
+    while index < CATALOG.len() {
+        names[index] = CATALOG[index].name;
+        index += 1;
+    }
+    names
+};
+
+/// Longest accepted agent name in bytes.
+pub const MAX_AGENT_NAME: usize = 32;
+
+/// The catalog name equal to `name`, if it is a known agent.
+pub fn known_agent(name: &str) -> Option<&'static str> {
+    AGENTS.iter().copied().find(|agent| *agent == name)
+}
+
+/// Whether `name` is acceptable as an agent category. The catalog is open:
+/// any plain executable basename passes, so unknown agents launch and group
+/// under their own name. Separators, control characters, leading dots or
+/// dashes and the reserved evidence words are refused.
+pub fn safe_agent(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_AGENT_NAME
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !matches!(name, "unknown" | "conflict")
+}
+
+pub(crate) fn agent_name(agent: &str) -> &str {
+    CATALOG
+        .iter()
+        .find(|known| known.name == agent)
+        .map_or(agent, |known| known.label)
+}
 impl Origin {
     pub fn valid(&self) -> bool {
         self.version == 1
-            && self
-                .agent
-                .value
-                .as_ref()
-                .is_none_or(|s| AGENTS.contains(&s.as_str()))
+            && self.agent.value.as_ref().is_none_or(|s| safe_agent(s))
             && self
                 .launcher
                 .value
@@ -154,14 +224,11 @@ fn identify(salt: &[u8; 32], get: impl Fn(&str) -> Option<String>) -> (Field, Fi
     use Evidence::*;
     let mut names = vec![];
     let mut sessions = vec![];
-    for (var, name) in [
-        ("CLAUDE_CODE_SESSION_ID", "claude"),
-        ("CODEX_THREAD_ID", "codex"),
-        ("OPENCODE_SESSION_ID", "opencode"),
-        ("PI_SESSION_ID", "pi"),
-        ("AGY_SESSION_ID", "agy"),
-        ("PUFFKIP_SESSION", ""),
-    ] {
+    let declared = CATALOG
+        .iter()
+        .filter_map(|agent| Some((agent.session_env?, agent.name)))
+        .chain([("PUFFKIP_SESSION", "")]);
+    for (var, name) in declared {
         if let Some(value) = get(var) {
             if !acceptable(&value) {
                 return (Field::conflict(), Field::conflict());
@@ -177,7 +244,7 @@ fn identify(salt: &[u8; 32], get: impl Fn(&str) -> Option<String>) -> (Field, Fi
         ("PUFFKIP_LAUNCHED_AGENT", Launcher),
     ] {
         if let Some(name) = get(var) {
-            if !AGENTS.contains(&name.as_str()) {
+            if !safe_agent(&name) {
                 return (Field::conflict(), Field::conflict());
             }
             names.push((name, source));
@@ -226,16 +293,57 @@ fn read_env(k: &str) -> Option<String> {
     std::env::var_os(k).map(|s| s.into_string().unwrap_or_default())
 }
 
+/// Whether any client context variable is present. The check is a superset
+/// of what `context::detect` reads, so a false answer means detection could
+/// only fall back to its Git probe.
+fn client_context(mut keys: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    keys.any(|key| {
+        let key = key.as_encoded_bytes();
+        key.starts_with(b"HC_") || key.starts_with(b"HERDR_") || key.starts_with(b"ORCA_")
+    })
+}
+
 pub(crate) fn capture() -> Attribution {
     use Evidence::*;
-    let mut a = crate::context::detect();
+    // Outside Herdr and Orca, context detection can only spawn `git rev-parse`
+    // twice for a workspace digest that new records never keep. Skip it there
+    // and take the Git evidence from the file-based probe below.
+    let probed = client_context(std::env::vars_os().map(|(key, _)| key));
+    let mut a = if probed {
+        crate::context::detect()
+    } else {
+        Attribution {
+            origin: None,
+            source: Source::Shell,
+            terminal: None,
+            parent: None,
+            workspace: None,
+            degraded: true,
+        }
+    };
+    let cwd = std::env::current_dir().ok();
     let Ok(salt) = db::salt() else {
+        if !probed
+            && cwd
+                .as_ref()
+                .is_some_and(|p| crate::origin_git::detect(p, &[0; 32]).project.is_some())
+        {
+            a.source = Source::Git;
+        }
         a.degraded = true;
         a.terminal = None;
         a.parent = None;
         a.workspace = None;
         return a;
     };
+    let git = cwd
+        .as_ref()
+        .map(|p| crate::origin_git::detect(p, &salt))
+        .unwrap_or_default();
+    if !probed && git.project.is_some() {
+        a.source = Source::Git;
+        a.degraded = false;
+    }
     let (agent, session) = identify(&salt, read_env);
     let evidence = if a.degraded { Declared } else { Herdr };
     let orca_terminal = read_env("ORCA_TERMINAL_HANDLE").filter(|s| acceptable(s));
@@ -250,11 +358,6 @@ pub(crate) fn capture() -> Attribution {
         Source::Shell | Source::Git if orca => Field::label("Orca", Declared),
         Source::Shell | Source::Git => Field::default(),
     };
-    let cwd = std::env::current_dir().ok();
-    let git = cwd
-        .as_ref()
-        .map(|p| crate::origin_git::detect(p, &salt))
-        .unwrap_or_default();
     let project = if git.project.is_some() {
         Field::new(git.project, Git)
     } else {
@@ -507,5 +610,79 @@ mod tests {
         assert_ne!(s(1, "claude", "a"), s(2, "claude", "a"));
         assert_eq!(identify(&[0; 32], |_| None).1, Field::default());
         assert_eq!(identify(&[0; 32], |k| Some(k.into())).1, Field::conflict());
+    }
+
+    #[test]
+    fn catalog_is_the_single_agent_table_and_includes_omp() {
+        assert_eq!(AGENTS, ["claude", "codex", "opencode", "pi", "agy", "omp"]);
+        for agent in &CATALOG {
+            assert!(safe_agent(agent.name), "{}", agent.name);
+            assert_eq!(known_agent(agent.name), Some(agent.name));
+            assert_eq!(agent_name(agent.name), agent.label);
+            assert_ne!(agent.label, agent.name);
+        }
+        assert_eq!(agent_name("omp"), "Oh My Pi");
+        assert_eq!(known_agent("aider"), None);
+        assert_eq!(agent_name("aider"), "aider");
+    }
+
+    #[test]
+    fn open_agent_names_are_accepted_only_when_safe() {
+        for name in ["omp", "aider", "goose-cli", "my_agent.v2", "Agent9"] {
+            assert!(safe_agent(name), "{name}");
+        }
+        let long = "a".repeat(MAX_AGENT_NAME + 1);
+        for name in [
+            "",
+            "unknown",
+            "conflict",
+            ".",
+            "..",
+            ".hidden",
+            "-flag",
+            "a/b",
+            "../a",
+            "a b",
+            "a\nb",
+            "a\0b",
+            "agént",
+            long.as_str(),
+        ] {
+            assert!(!safe_agent(name), "{name:?}");
+        }
+        let launched = |name: &'static str| {
+            identify(&[7; 32], move |k| {
+                (k == "PUFFKIP_LAUNCHED_AGENT").then(|| name.to_owned())
+            })
+            .0
+        };
+        assert_eq!(launched("omp"), Field::label("omp", Evidence::Launcher));
+        assert_eq!(launched("aider"), Field::label("aider", Evidence::Launcher));
+        assert_eq!(launched("../aider"), Field::conflict());
+        let origin = |name: &str| Origin {
+            version: 1,
+            agent: Field::label(name, Evidence::Launcher),
+            ..Origin::default()
+        };
+        assert!(origin("omp").valid());
+        assert!(origin("aider").valid());
+        assert!(!origin("a/b").valid());
+        assert!(!origin("unknown").valid());
+    }
+
+    #[test]
+    fn only_client_context_variables_trigger_context_detection() {
+        let keys = |names: &[&str]| {
+            names
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        assert!(!client_context(keys(&["PATH", "HOME", "PUFFKIP_AGENT"])));
+        assert!(!client_context(keys(&[])));
+        for key in ["HC_TERMINAL_ID", "HERDR_ENV", "ORCA_TERMINAL_HANDLE"] {
+            assert!(client_context(keys(&["PATH", key])), "{key}");
+        }
     }
 }

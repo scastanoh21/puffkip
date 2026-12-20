@@ -82,7 +82,9 @@ pub enum Command {
 }
 #[derive(ValueEnum, Clone, Copy, Debug)]
 pub enum Profile {
+    /// pnpm, cargo, tsc, vite, vitest, docker and docker-compose.
     Standard,
+    /// Standard plus node, rustc, npm, yarn, bun and go.
     Extended,
 }
 #[derive(Subcommand, Debug)]
@@ -406,7 +408,7 @@ impl Plan {
                 kind: Kind::Skill,
             },
         );
-        for tool in shims::EXTENDED {
+        for tool in shims::MANAGED {
             targets.insert(
                 format!("shim.{tool}"),
                 Target {
@@ -700,7 +702,7 @@ impl Plan {
         }
         list.push(format!("Shared skill · {}", self.status("shared.skill")));
         let dir = self.home.join(DIR);
-        for tool in shims::EXTENDED {
+        for tool in shims::MANAGED {
             let status = self.status(&format!("shim.{tool}"));
             let first = env::split_paths(&env::var_os("PATH").unwrap_or_default())
                 .find(|p| p.join(tool).is_file());
@@ -756,7 +758,7 @@ impl Plan {
         Ok(())
     }
     fn shim_plan(&mut self, profile: Option<Profile>, shell: Option<&str>) -> io::Result<()> {
-        for tool in shims::EXTENDED {
+        for tool in shims::MANAGED {
             let enable = match profile {
                 Some(Profile::Standard) => shims::STANDARD.contains(tool),
                 Some(Profile::Extended) => true,

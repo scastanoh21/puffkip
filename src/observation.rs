@@ -4,12 +4,18 @@ use crate::{
     adapters,
     calibration::Profile,
     identity::{Identity, same_process},
+    javascript::{
+        self, BUN_VALUE_OPTIONS, NODE_VALUE_OPTIONS, NPM_VALUE_OPTIONS, PNPM_VALUE_OPTIONS,
+        RUNNER_VALUE_OPTIONS, YARN_VALUE_OPTIONS, ends_with as path_ends_with,
+        is_informational_flag as is_informational_arg, long_flag_bytes as long_flag_is, path_parts,
+    },
+    shims,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
-    path::{Component, Path},
+    path::Path,
 };
 
 #[cfg(any(test, target_os = "linux"))]
@@ -30,9 +36,14 @@ struct Process {
     build: Option<BuildMatch>,
     agent: Option<&'static str>,
     path: &'static str,
+    /// Per-tool coverage behind the worst-case `path`.
+    tools: ToolCoverage,
     herdr: &'static str,
     rss: Option<u64>,
 }
+
+/// Coverage state of each measured shimmed tool on one process `PATH`.
+type ToolCoverage = Vec<(&'static str, &'static str)>;
 
 fn base(value: &OsStr) -> &str {
     Path::new(value)
@@ -56,181 +67,69 @@ fn agent_name(argv: &[OsString]) -> Option<&'static str> {
         }
         other => other,
     };
-    ["claude", "opencode", "codex", "pi", "agy"]
-        .into_iter()
-        .find(|a| *a == agent)
+    crate::origin::known_agent(agent)
 }
 
-fn coverage(path: &OsStr, dir: &Path, binary: &Path) -> &'static str {
+/// Coverage of one tool on `path`: `None` when no real copy exists outside
+/// the managed directory, so there is nothing to measure.
+fn tool_coverage(tool: &str, path: &OsStr, dir: &Path, binary: &Path) -> Option<&'static str> {
     let mut shim = false;
     for (n, entry) in std::env::split_paths(path).enumerate() {
         if n >= 128 || !entry.is_absolute() {
-            return "unknown";
+            return Some("unknown");
         }
-        let file = entry.join("pnpm");
+        let file = entry.join(tool);
         match file.metadata() {
             Ok(m) if m.is_file() && adapters::is_executable(&m) => {}
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return "unknown",
+            Err(_) => return Some("unknown"),
         };
         if entry == dir {
             if !file.is_symlink() || !adapters::same_executable(&file, binary) {
-                return "broken";
+                return Some("broken");
             }
             shim = true;
         } else if adapters::same_executable(&file, binary) {
-            return "broken";
+            return Some("broken");
         } else {
-            return if shim { "covered" } else { "missing" };
+            return Some(if shim { "covered" } else { "missing" });
         }
     }
-    "missing"
+    None
+}
+
+/// Measure every managed shim whose real tool is on `path`. Standard tools
+/// are always expected. Optional ones count only once their shim is linked,
+/// so a host without pnpm or without the extended profile is not penalized.
+fn tool_coverages(path: &OsStr, dir: &Path, binary: &Path) -> ToolCoverage {
+    let mut tools = Vec::new();
+    for &tool in shims::MANAGED {
+        if !shims::STANDARD.contains(&tool) && dir.join(tool).symlink_metadata().is_err() {
+            continue;
+        }
+        if let Some(state) = tool_coverage(tool, path, dir, binary) {
+            tools.push((tool, state));
+        }
+    }
+    tools
+}
+
+/// Worst-case state across the measured tools, or `unknown` without any.
+fn worst_coverage(tools: &[(&'static str, &'static str)]) -> &'static str {
+    tools
+        .iter()
+        .map(|(_, state)| *state)
+        .max_by_key(|state| path_rank(state))
+        .unwrap_or("unknown")
+}
+
+#[cfg(test)]
+fn coverage(path: &OsStr, dir: &Path, binary: &Path) -> &'static str {
+    worst_coverage(&tool_coverages(path, dir, binary))
 }
 
 const MAX_CLASSIFY_DEPTH: u8 = 6;
-
-const PNPM_VALUE_OPTIONS: &[&str] = &[
-    "--filter",
-    "--filter-prod",
-    "--package",
-    "-F",
-    "-C",
-    "--dir",
-    "--workspace-concurrency",
-    "--reporter",
-    "--loglevel",
-    "--registry",
-    "--store-dir",
-    "--virtual-store-dir",
-    "--state-dir",
-    "--modules-dir",
-    "--config",
-    "--config-dir",
-    "--sort",
-    "--use-node-version",
-    "--npmrc-file",
-    "--resolution-mode",
-    "--test-pattern",
-    "--changed-files-ignore-pattern",
-    "--package-import-method",
-    "--child-concurrency",
-];
-
-const NODE_VALUE_OPTIONS: &[&str] = &[
-    "-r",
-    "--require",
-    "--import",
-    "--loader",
-    "--experimental-loader",
-    "--conditions",
-    "-C",
-    "--env-file",
-    "--env-file-if-exists",
-    "--input-type",
-    "--max-old-space-size",
-    "--max-semi-space-size",
-    "--stack-size",
-    "--title",
-    "--disable-warning",
-    "--cpu-prof-dir",
-    "--heap-prof-dir",
-    "--diagnostic-dir",
-    "--redirect-warnings",
-    "--trace-event-file-pattern",
-    "--trace-event-categories",
-    "--icu-data-dir",
-    "--openssl-config",
-    "--tls-cipher-list",
-    "--report-dir",
-    "--report-directory",
-    "--dns-result-order",
-    "--network-family-autoselection-attempt-timeout",
-    "--max-http-header-size",
-    "--experimental-default-type",
-    "--heapsnapshot-signal",
-    "--secure-heap",
-    "--secure-heap-min",
-    "--allow-fs-read",
-    "--allow-fs-write",
-    "--cpu-prof-name",
-    "--heap-prof-name",
-    "--cpu-prof-interval",
-    "--heap-prof-interval",
-    "--experimental-policy",
-    "--policy-integrity",
-    "--inspect-port",
-    "--debug-port",
-    "--diagnostic-report-dir",
-];
-
-const RUNNER_VALUE_OPTIONS: &[&str] = &[
-    "--package",
-    "-p",
-    "--node-options",
-    "--registry",
-    "--cache",
-    "--prefix",
-    "--workspace",
-    "-w",
-    "--userconfig",
-];
-
-const NPM_VALUE_OPTIONS: &[&str] = &[
-    "--prefix",
-    "-C",
-    "--workspace",
-    "-w",
-    "--userconfig",
-    "--globalconfig",
-    "--cache",
-    "--registry",
-    "--loglevel",
-    "--tag",
-    "--otp",
-    "--before",
-    "--omit",
-    "--include",
-    "--install-strategy",
-    "--location",
-    "--scope",
-    "--fetch-retries",
-    "--fetch-timeout",
-];
-
-const YARN_VALUE_OPTIONS: &[&str] = &[
-    "--cwd",
-    "--cache-folder",
-    "--modules-folder",
-    "--registry",
-    "--proxy",
-    "--https-proxy",
-    "--network-timeout",
-    "--network-concurrency",
-    "--mutex",
-    "--preferred-cache-folder",
-    "--use-yarnrc",
-    "--ignore-path",
-    "--otp",
-    "--global-folder",
-];
-
-const BUN_VALUE_OPTIONS: &[&str] = &[
-    "--cwd",
-    "--config",
-    "-c",
-    "--env-file",
-    "--conditions",
-    "--filter",
-    "--elide-lines",
-    "--preload",
-    "-r",
-    "--require",
-    "--loader",
-    "--import",
-    "--inspect-port",
-    "--origin",
-];
 
 const BUN_RUN_VALUE_OPTIONS: &[&str] = &[
     "--cwd",
@@ -327,12 +226,6 @@ fn flag_is(value: &[u8], flag: &str) -> bool {
     value == flag.as_bytes()
 }
 
-fn long_flag_is(value: &[u8], flag: &str) -> bool {
-    let name = flag.as_bytes();
-    value == name
-        || (value.len() > name.len() && value.starts_with(name) && value[name.len()] == b'=')
-}
-
 fn is_watch_arg(arg: &OsString) -> bool {
     let value = arg_bytes(arg);
     value == b"-w"
@@ -354,19 +247,6 @@ fn is_long_watch_arg(arg: &OsString) -> bool {
 fn is_hot_arg(arg: &OsString) -> bool {
     let value = arg_bytes(arg);
     long_flag_is(value, "--hot") || long_flag_is(value, "--hot-reload")
-}
-
-fn is_informational_arg(arg: &OsString) -> bool {
-    let value = arg_bytes(arg);
-    flag_is(value, "-h")
-        || flag_is(value, "-v")
-        || flag_is(value, "-V")
-        || long_flag_is(value, "--help")
-        || long_flag_is(value, "--version")
-        || long_flag_is(value, "--showConfig")
-        || long_flag_is(value, "--dry")
-        || long_flag_is(value, "--dry-run")
-        || long_flag_is(value, "--dryRun")
 }
 
 fn is_eval_node_arg(arg: &OsString) -> bool {
@@ -435,24 +315,6 @@ fn has_watch_or_info(args: &[OsString]) -> bool {
         .any(|arg| is_watch_arg(arg) || is_informational_arg(arg))
 }
 
-fn path_parts(value: &OsStr) -> Vec<&[u8]> {
-    Path::new(value)
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name.as_bytes()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn path_ends_with(parts: &[&[u8]], suffix: &[&str]) -> bool {
-    parts.len() >= suffix.len()
-        && parts[parts.len() - suffix.len()..]
-            .iter()
-            .zip(suffix)
-            .all(|(part, expected)| *part == expected.as_bytes())
-}
-
 #[derive(Clone, Copy)]
 enum NodeCli {
     Pnpm,
@@ -498,10 +360,35 @@ fn classify_script(script: &OsStr, tail: &[OsString]) -> Option<Profile> {
     if tail.iter().any(is_watch_arg) {
         return None;
     }
-    let mut argv = Vec::with_capacity(tail.len() + 1);
-    argv.push(script.to_os_string());
-    argv.extend_from_slice(tail);
-    adapters::profile("pnpm", &argv)
+    javascript::script_profile(script, tail)
+}
+
+/// Profile of the script named after a `run` style subcommand. `options` are
+/// the value-taking options of the runner that may precede the script name.
+fn run_script_profile(args: &[OsString], start: usize, options: &[&str]) -> Option<Profile> {
+    let mut index = start;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            continue;
+        }
+        if is_watch_arg(arg) || is_informational_arg(arg) {
+            return None;
+        }
+        if let Some(step) = skip_value_option(args, index, options) {
+            index += step;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let script = args.get(index)?;
+    classify_script(script.as_os_str(), &args[index + 1..])
 }
 
 fn ts_script_profile(entry: &OsStr, rest: &[OsString]) -> Option<Profile> {
@@ -771,31 +658,8 @@ fn classify_npm(args: &[OsString], direct_node: bool, depth: u8) -> Option<Build
     let command = args.get(index)?;
     let value = arg_bytes(command);
     if value == b"run" || value == b"run-script" {
-        let mut script_index = index + 1;
-        while script_index < args.len() {
-            let arg = &args[script_index];
-            let script_value = arg_bytes(arg);
-            if script_value == b"--" {
-                script_index += 1;
-                continue;
-            }
-            if is_watch_arg(arg) || is_informational_arg(arg) {
-                return None;
-            }
-            if let Some(step) = skip_value_option(args, script_index, NPM_VALUE_OPTIONS) {
-                script_index += step;
-                continue;
-            }
-            if script_value.starts_with(b"-") {
-                script_index += 1;
-                continue;
-            }
-            break;
-        }
-        let script = args.get(script_index)?;
-        let profile = classify_script(script.as_os_str(), &args[script_index + 1..])?;
         return Some(BuildMatch {
-            profile,
+            profile: run_script_profile(args, index + 1, NPM_VALUE_OPTIONS)?,
             direct_node,
             wrapper: true,
         });
@@ -842,31 +706,8 @@ fn classify_yarn(args: &[OsString], direct_node: bool, depth: u8) -> Option<Buil
     let command = args.get(index)?;
     let value = arg_bytes(command);
     if value == b"run" {
-        let mut script_index = index + 1;
-        while script_index < args.len() {
-            let arg = &args[script_index];
-            let script_value = arg_bytes(arg);
-            if script_value == b"--" {
-                script_index += 1;
-                continue;
-            }
-            if is_watch_arg(arg) || is_informational_arg(arg) {
-                return None;
-            }
-            if let Some(step) = skip_value_option(args, script_index, YARN_VALUE_OPTIONS) {
-                script_index += step;
-                continue;
-            }
-            if script_value.starts_with(b"-") {
-                script_index += 1;
-                continue;
-            }
-            break;
-        }
-        let script = args.get(script_index)?;
-        let profile = classify_script(script.as_os_str(), &args[script_index + 1..])?;
         return Some(BuildMatch {
-            profile,
+            profile: run_script_profile(args, index + 1, YARN_VALUE_OPTIONS)?,
             direct_node,
             wrapper: true,
         });
@@ -1078,31 +919,8 @@ fn classify_deno(args: &[OsString], direct_node: bool, depth: u8) -> Option<Buil
         return Some(matched);
     }
     if value == b"task" {
-        let mut script_index = index + 1;
-        while script_index < args.len() {
-            let arg = &args[script_index];
-            let script_value = arg_bytes(arg);
-            if script_value == b"--" {
-                script_index += 1;
-                continue;
-            }
-            if is_watch_arg(arg) || is_informational_arg(arg) {
-                return None;
-            }
-            if let Some(step) = skip_value_option(args, script_index, DENO_TASK_VALUE_OPTIONS) {
-                script_index += step;
-                continue;
-            }
-            if script_value.starts_with(b"-") {
-                script_index += 1;
-                continue;
-            }
-            break;
-        }
-        let script = args.get(script_index)?;
-        let profile = classify_script(script.as_os_str(), &args[script_index + 1..])?;
         return Some(BuildMatch {
-            profile,
+            profile: run_script_profile(args, index + 1, DENO_TASK_VALUE_OPTIONS)?,
             direct_node,
             wrapper: true,
         });
@@ -1423,6 +1241,7 @@ fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[
     let agent = agent_name(argv);
     let build = build_profile(argv);
     let mut path = "unknown";
+    let mut tools = ToolCoverage::new();
     let mut herdr = "unknown";
     let mut orca = false;
     if (agent.is_some() || build.is_some())
@@ -1450,7 +1269,8 @@ fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[
                 && let Some(dir) = crate::shims::managed_directory()
                 && let Ok(binary) = std::env::current_exe()
             {
-                path = coverage(OsStr::from_bytes(raw), &dir, &binary);
+                tools = tool_coverages(OsStr::from_bytes(raw), &dir, &binary);
+                path = worst_coverage(&tools);
             }
         }
     }
@@ -1459,6 +1279,7 @@ fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[
         id,
         agent,
         path,
+        tools,
         herdr,
         rss,
         build,
@@ -1617,10 +1438,10 @@ fn path_gap_action(agent: &str, path: &str) -> String {
             "Repair managed shims with puffkip shims enable standard --yes, then start new {agent} sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent}."
         ),
         "missing" => format!(
-            "Enable standard shims with puffkip shims enable standard --yes, then start new {agent} sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent} and verify command -v pnpm in the child shell."
+            "Enable standard shims with puffkip shims enable standard --yes, then start new {agent} sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent} and verify with puffkip herdr check -- {agent} that each installed tool resolves to its shim."
         ),
         _ => format!(
-            "Verify pnpm coverage in a new {agent} child with command -v pnpm, then start sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent} after enabling standard shims."
+            "Verify shim coverage for a new {agent} child with puffkip herdr check -- {agent}, then start sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent} after enabling standard shims."
         ),
     }
 }
@@ -1644,7 +1465,7 @@ fn coverage_context_action(agent: &str, herdr: &str, counts: &CoverageCounts) ->
     } else if counts.missing > 0 {
         "Enable standard shims with puffkip shims enable standard --yes"
     } else {
-        "Verify pnpm coverage in a new child shell with command -v pnpm"
+        "Verify shim coverage in a new child shell with puffkip herdr check"
     };
     let launch = match herdr {
         "yes" => format!(
@@ -1697,6 +1518,10 @@ fn analyze(
     let mut uncertain = 0usize;
     let mut lost = BTreeSet::new();
     let mut tree_gaps: BTreeMap<(u32, &'static str), (bool, bool)> = BTreeMap::new();
+    // Covered and measured tool slots per agent context, and per-tool states
+    // across every observed agent process.
+    let mut tool_ratios: BTreeMap<(&'static str, &'static str), (usize, usize)> = BTreeMap::new();
+    let mut tool_counts: BTreeMap<&'static str, CoverageCounts> = BTreeMap::new();
     'row: for p in rows.values() {
         if p.agent.is_none() && p.build.is_none() {
             continue;
@@ -1748,6 +1573,12 @@ fn analyze(
         }
         if let Some(agent) = p.agent {
             agents.push((p.id.pid, agent, p.path, safe_herdr(p.herdr)));
+            let ratio = tool_ratios.entry((agent, safe_herdr(p.herdr))).or_default();
+            for (tool, state) in &p.tools {
+                ratio.1 += 1;
+                ratio.0 += usize::from(*state == "covered");
+                tool_counts.entry(*tool).or_default().add(state);
+            }
         }
         if let Some(profile) = p.build {
             if let Some(pid) = agent_pid
@@ -1856,6 +1687,16 @@ fn analyze(
             out.push(format!("agent={agent} path={path} herdr={herdr}{marker}"));
         }
     }
+    // Additive ratio lines: the path above stays the worst case per process,
+    // these show how many measured tool slots are actually covered.
+    for &tool in shims::MANAGED {
+        if let Some(counts) = tool_counts.get(tool) {
+            out.push(format!(
+                "coverage_tool tool={tool} covered={} missing={} broken={} unknown={}",
+                counts.covered, counts.missing, counts.broken, counts.unknown
+            ));
+        }
+    }
     let root = builds
         .keys()
         .next()
@@ -1958,6 +1799,15 @@ fn analyze(
         }
     }
     for &(agent, herdr) in &contexts {
+        if let Some((covered, total)) = tool_ratios.get(&(agent, herdr))
+            && *total > 0
+        {
+            out.push(format!(
+                "coverage_ratio agent={agent} herdr={herdr} tools_covered={covered} tools_total={total}"
+            ));
+        }
+    }
+    for &(agent, herdr) in &contexts {
         if let Some(counts) = grouped.get(&(agent, herdr))
             && counts.has_gap()
         {
@@ -1985,6 +1835,15 @@ fn analyze(
         "coverage_summary=agents={} covered={covered} missing={missing} broken={broken} unknown={unknown} direct_node={direct_total} runtime_wrapper={wrapper_total} unattributed={unattributed} gap_lines={gap_lines}",
         summaries.len()
     ));
+    let (tools_covered, tools_total) = tool_ratios
+        .values()
+        .fold((0, 0), |sum, ratio| (sum.0 + ratio.0, sum.1 + ratio.1));
+    if tools_total > 0 {
+        out.push(format!(
+            "coverage_tools=covered={tools_covered} total={tools_total} processes={}",
+            agents.len()
+        ));
+    }
     (out, root)
 }
 
@@ -2045,6 +1904,149 @@ mod tests {
         assert_eq!(check([&d, t.path()]), "broken");
     }
     #[test]
+    fn coverage_measures_each_installed_tool_without_requiring_pnpm() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("shims");
+        let early = t.path().join("early");
+        let late = t.path().join("late");
+        for dir in [&d, &early, &late] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let binary = std::env::current_exe().unwrap();
+        for tool in ["cargo", "docker", "go"] {
+            std::os::unix::fs::symlink(&binary, d.join(tool)).unwrap();
+        }
+        std::os::unix::fs::symlink("/bin/sh", early.join("docker")).unwrap();
+        for tool in ["cargo", "go", "yarn"] {
+            std::os::unix::fs::symlink("/bin/sh", late.join(tool)).unwrap();
+        }
+        // A Rust and Go host: no pnpm anywhere, yet coverage is measurable.
+        let path = std::env::join_paths([&d, &late]).unwrap();
+        let tools = tool_coverages(&path, &d, &binary);
+        assert_eq!(tools, vec![("cargo", "covered"), ("go", "covered")]);
+        assert_eq!(worst_coverage(&tools), "covered");
+
+        // docker is reached before the shims: mixed, worst case missing.
+        let path = std::env::join_paths([&early, &d, &late]).unwrap();
+        let tools = tool_coverages(&path, &d, &binary);
+        assert_eq!(
+            tools,
+            vec![
+                ("cargo", "covered"),
+                ("docker", "missing"),
+                ("go", "covered")
+            ]
+        );
+        assert_eq!(worst_coverage(&tools), "missing");
+
+        // Optional tools without a linked shim are not counted as gaps, and a
+        // standard tool is expected even before its shim exists.
+        std::fs::remove_file(d.join("go")).unwrap();
+        std::fs::remove_file(d.join("cargo")).unwrap();
+        let path = std::env::join_paths([&d, &late]).unwrap();
+        assert_eq!(
+            tool_coverages(&path, &d, &binary),
+            vec![("cargo", "missing")]
+        );
+
+        // Nothing measurable is unknown, never silently covered.
+        let empty = std::env::join_paths([&d]).unwrap();
+        assert!(tool_coverages(&empty, &d, &binary).is_empty());
+        assert_eq!(coverage(&empty, &d, &binary), "unknown");
+    }
+
+    #[test]
+    fn reports_tool_ratios_beside_the_worst_case_path() {
+        let mut full = synthetic_row(30, 1, 1, Some("omp"), "covered", "yes", None);
+        full.tools = vec![("cargo", "covered"), ("docker", "covered")];
+        let mut mixed = synthetic_row(31, 1, 1, Some("omp"), "missing", "yes", None);
+        mixed.tools = vec![
+            ("pnpm", "missing"),
+            ("cargo", "covered"),
+            ("docker", "broken"),
+        ];
+        let bare = synthetic_row(32, 1, 1, Some("claude"), "unknown", "no", None);
+        let lines = summarize(vec![full, mixed, bare], &[], false);
+        // Existing keys keep their worst-case meaning.
+        assert!(lines.contains(&"agent=omp path=covered herdr=yes".to_owned()));
+        assert!(lines.contains(&"agent=omp path=missing herdr=yes".to_owned()));
+        assert!(lines.contains(
+            &"coverage_count agent=omp herdr=yes covered=1 missing=1 broken=0 unknown=0".to_owned()
+        ));
+        assert!(lines.iter().any(|line| {
+            line.starts_with("agent_action=omp path=missing herdr=yes processes=2 ")
+        }));
+        // Additive ratio and per-tool lines expose the mixed state.
+        assert!(lines.contains(
+            &"coverage_ratio agent=omp herdr=yes tools_covered=3 tools_total=5".to_owned()
+        ));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("coverage_ratio agent=claude"))
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("coverage_tool "))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "coverage_tool tool=pnpm covered=0 missing=1 broken=0 unknown=0",
+                "coverage_tool tool=cargo covered=2 missing=0 broken=0 unknown=0",
+                "coverage_tool tool=docker covered=1 missing=0 broken=1 unknown=0",
+            ]
+        );
+        assert!(lines.contains(&"coverage_tools=covered=3 total=5 processes=3".to_owned()));
+    }
+
+    #[test]
+    fn recognizes_every_catalog_agent_including_omp() {
+        for agent in crate::origin::AGENTS {
+            assert_eq!(agent_name(&os_args(&[agent])), Some(agent));
+            let path = format!("/opt/tools/{agent}");
+            assert_eq!(agent_name(&os_args(&[path.as_str()])), Some(agent));
+        }
+        assert_eq!(
+            agent_name(&os_args(&["bun", "/opt/omp/omp.js"])),
+            Some("omp")
+        );
+        assert_eq!(agent_name(&os_args(&["aider"])), None);
+        assert_eq!(agent_name(&os_args(&["node", "server.js"])), None);
+    }
+
+    #[test]
+    fn classifies_go_cargo_aliases_and_docker_variants_as_external_builds() {
+        use Profile::{Build, Cargo, Docker, Tsc, Vitest};
+        for (items, profile) in [
+            (&["go", "build", "./..."][..], Build),
+            (&["go", "test", "./..."], Build),
+            (&["cargo", "t"], Cargo),
+            (&["cargo", "nextest", "run"], Cargo),
+            (&["docker", "image", "build", "."], Docker),
+            (&["docker", "buildx", "bake"], Docker),
+            (&["pnpm", "build:prod"], Build),
+            (&["pnpm", "vitest", "run"], Vitest),
+            (&["npm", "run", "typecheck:app"], Tsc),
+            (&["deno", "task", "test:unit"], Vitest),
+        ] {
+            assert_eq!(
+                classified(items).map(|matched| matched.0),
+                Some(profile),
+                "{items:?}"
+            );
+        }
+        for items in [
+            &["go", "run", "."][..],
+            &["go", "version"],
+            &["npm", "run", "build:watch"],
+            &["docker", "image", "ls"],
+        ] {
+            assert_eq!(classified(items), None, "{items:?}");
+        }
+    }
+
+    #[test]
     fn managed_roots_wrapper_and_reused_parent_do_not_inflate_external_count() {
         let row = |pid, parent, started| Process {
             orca: false,
@@ -2063,6 +2065,7 @@ mod tests {
                 wrapper: false,
             }),
             path: "unknown",
+            tools: Vec::new(),
             herdr: "unknown",
         };
         let mut wrapper = row(2, 1, 1);
@@ -2317,6 +2320,7 @@ mod tests {
             build,
             agent,
             path,
+            tools: Vec::new(),
             herdr,
             rss: Some(128),
         }
@@ -2505,10 +2509,7 @@ mod tests {
                     "agent" | "herdr" | "covered" | "missing" | "broken" | "unknown"
                 ));
                 if key == "agent" {
-                    assert!(matches!(
-                        value,
-                        "claude" | "opencode" | "codex" | "pi" | "agy"
-                    ));
+                    assert!(crate::origin::known_agent(value).is_some());
                 }
                 if key == "herdr" {
                     assert!(matches!(value, "yes" | "no" | "unknown"));

@@ -14,6 +14,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn agent_filter(value: &str) -> Result<String, String> {
+    if origin::safe_agent(value) {
+        Ok(value.to_owned())
+    } else {
+        Err(format!(
+            "expected {} or another plain agent name",
+            origin::AGENTS.join(", ")
+        ))
+    }
+}
+
 #[derive(clap::Args, Default, Debug, Clone, PartialEq, Eq)]
 pub struct Filters {
     #[arg(long,value_parser=["agent","session","project","worktree"])]
@@ -21,7 +32,8 @@ pub struct Filters {
     /// Only this local session. Missing or conflicting evidence matches nothing.
     #[arg(long, conflicts_with = "session")]
     mine: bool,
-    #[arg(long,value_parser=["claude","codex","opencode","pi","agy"])]
+    /// A known agent such as claude or omp, or any other launched agent name.
+    #[arg(long, value_parser = agent_filter)]
     agent: Option<String>,
     /// Exact host-local session digest, not a display alias.
     #[arg(long)]

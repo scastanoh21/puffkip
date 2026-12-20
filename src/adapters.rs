@@ -15,9 +15,24 @@ use std::process::Command;
 
 const DEFAULT_PATH: &str = "/usr/bin:/bin";
 
+/// Cargo subcommands that compile, with the built-in one-letter aliases
+/// `b`, `t`, `c`, `r` and `d`. `run` and `r` stay gated for the lifetime of
+/// the program they start, exactly as `cargo run` always was.
 const CARGO_EXPENSIVE: &[&str] = &[
-    "build", "test", "check", "clippy", "run", "bench", "doc", "rustc",
+    "build", "test", "check", "clippy", "run", "bench", "doc", "rustc", "b", "t", "c", "r", "d",
 ];
+
+/// `cargo nextest` subcommands that build the test binaries.
+const NEXTEST_EXPENSIVE: &[&str] = &["run", "r", "list", "archive"];
+
+/// Go subcommands that compile. `go run` is left alone: its reservation would
+/// last as long as the program it starts.
+const GO_EXPENSIVE: &[&str] = &["build", "test", "install", "vet"];
+
+/// Docker management groups whose `build` is the classic image build.
+const DOCKER_BUILD_GROUPS: &[&str] = &["image", "builder"];
+
+const BUILDX_EXPENSIVE: &[&str] = &["build", "bake"];
 
 const RUSTC_VALUE_OPTIONS: &[&str] = &[
     "-o",
@@ -95,7 +110,7 @@ fn session_mib(value: Option<OsString>) -> io::Result<Option<u64>> {
 /// this process with the direct `PATH` executable, refusing to recurse if
 /// that executable resolves to Puffkip itself.
 pub fn execute(tool: &str, args: Vec<OsString>) -> io::Result<i32> {
-    if !TOOLS.contains(&tool) {
+    if !TOOLS.contains(&tool) && !crate::shims::POLYGLOT.contains(&tool) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unsupported adapter tool {tool:?}"),
@@ -232,6 +247,8 @@ pub(crate) fn profile(tool: &str, args: &[OsString]) -> Option<Profile> {
         "rustc" => rustc_is_expensive(args).then_some(Profile::Rustc),
         "docker" => docker_is_expensive(args).then_some(Profile::Docker),
         "docker-compose" => crate::compose::is_build(args).then_some(Profile::Docker),
+        // No Go calibration profile exists yet; the generic build one is used.
+        "go" => go_is_expensive(args).then_some(Profile::Build),
         _ => crate::javascript::classify(tool, args),
     }
 }
@@ -300,10 +317,48 @@ fn cargo_is_expensive(args: &[OsString]) -> bool {
             index += 1;
             continue;
         }
+        if arg_is(arg, "nextest") {
+            return subcommand_in(&args[index + 1..], NEXTEST_EXPENSIVE);
+        }
         return CARGO_EXPENSIVE.iter().any(|command| arg_is(arg, command))
             && !has_help_or_version_before_separator(&args[index + 1..]);
     }
     false
+}
+
+/// Whether the first word after any leading flags is one of `expected` and no
+/// help or version flag follows it.
+fn subcommand_in(args: &[OsString], expected: &[&str]) -> bool {
+    for (index, arg) in args.iter().enumerate() {
+        if arg_is(arg, "--") || is_help_flag(arg) || is_version_flag(arg) {
+            return false;
+        }
+        if arg_starts_with(arg, "-") {
+            continue;
+        }
+        return expected.iter().any(|command| arg_is(arg, command))
+            && !has_help_or_version_before_separator(&args[index + 1..]);
+    }
+    false
+}
+
+fn go_is_expensive(args: &[OsString]) -> bool {
+    // `-C dir` is the only flag go accepts before its subcommand.
+    let args = match args {
+        [flag, _, rest @ ..] if arg_is(flag, "-C") => rest,
+        [flag, rest @ ..] if arg_starts_with(flag, "-C=") || arg_starts_with(flag, "--C=") => rest,
+        other => other,
+    };
+    let Some((command, rest)) = args.split_first() else {
+        return false;
+    };
+    GO_EXPENSIVE
+        .iter()
+        .any(|expected| arg_is(command, expected))
+        && !rest
+            .iter()
+            .take_while(|arg| !arg_is(arg, "--") && !arg_is(arg, "-args") && !arg_is(arg, "--args"))
+            .any(|arg| is_help_flag(arg) || arg_is(arg, "-help"))
 }
 
 fn rustc_is_expensive(args: &[OsString]) -> bool {
@@ -381,6 +436,9 @@ pub(crate) fn docker_is_expensive(args: &[OsString]) -> bool {
         if arg_is(arg, "buildx") {
             return buildx_is_expensive(&args[index + 1..]);
         }
+        if DOCKER_BUILD_GROUPS.iter().any(|group| arg_is(arg, group)) {
+            return subcommand_in(&args[index + 1..], &["build"]);
+        }
         return false;
     }
     false
@@ -427,7 +485,7 @@ fn buildx_is_expensive(args: &[OsString]) -> bool {
             index += 1;
             continue;
         }
-        if arg_is(arg, "build") {
+        if BUILDX_EXPENSIVE.iter().any(|command| arg_is(arg, command)) {
             return !has_help_or_version_before_separator(&args[index + 1..]);
         }
         return false;
@@ -478,6 +536,86 @@ mod tests {
         }
         assert!(!expensive("cargo", &["help", "build"]));
         assert!(!expensive("cargo", &[]));
+    }
+
+    #[test]
+    fn classifies_cargo_aliases_and_nextest() {
+        for alias in ["b", "t", "c", "r", "d"] {
+            assert!(expensive("cargo", &[alias]), "cargo {alias}");
+            assert!(expensive("cargo", &["+nightly", "-q", alias, "--release"]));
+            assert!(!expensive("cargo", &[alias, "--help"]), "cargo {alias}");
+            assert_eq!(profile("cargo", &args(&[alias])), Some(Profile::Cargo));
+        }
+        assert!(expensive("cargo", &["t", "--", "--version"]));
+        assert!(expensive("cargo", &["nextest", "run"]));
+        assert!(expensive("cargo", &["nextest", "r", "--workspace"]));
+        assert!(expensive("cargo", &["nextest", "list"]));
+        assert!(expensive(
+            "cargo",
+            &["nextest", "archive", "--archive-file", "a"]
+        ));
+        assert!(expensive(
+            "cargo",
+            &["--locked", "nextest", "--color", "run"]
+        ));
+        assert!(expensive("cargo", &["nextest", "run", "--", "--help"]));
+        for items in [
+            &["nextest"][..],
+            &["nextest", "--help"],
+            &["nextest", "--version"],
+            &["nextest", "help", "run"],
+            &["nextest", "show-config", "version"],
+            &["nextest", "self", "update"],
+            &["nextest", "run", "--help"],
+            &["nextest", "--", "run"],
+            &["bb"],
+            &["tt"],
+            &["B"],
+        ] {
+            assert!(!expensive("cargo", items), "cargo {items:?}");
+        }
+    }
+
+    #[test]
+    fn classifies_go_compiling_subcommands_only() {
+        for command in GO_EXPENSIVE.iter().copied() {
+            assert!(expensive("go", &[command, "./..."]), "go {command}");
+            assert_eq!(profile("go", &args(&[command])), Some(Profile::Build));
+        }
+        assert!(expensive("go", &["-C", "service", "build", "./..."]));
+        assert!(expensive("go", &["test", "-race", "-v", "./..."]));
+        assert!(expensive("go", &["test", "./...", "-args", "-h"]));
+        for items in [
+            &[][..],
+            &["version"],
+            &["env"],
+            &["run", "."],
+            &["fmt", "./..."],
+            &["mod", "tidy"],
+            &["help", "build"],
+            &["build", "-h"],
+            &["test", "--help"],
+            &["test", "-help"],
+            &["-C"],
+            &["-C", "service"],
+            &["-C", "service", "version"],
+        ] {
+            assert!(!expensive("go", items), "go {items:?}");
+        }
+    }
+
+    #[test]
+    fn classifies_other_package_managers_through_the_shared_table() {
+        for tool in ["npm", "yarn", "bun"] {
+            assert_eq!(
+                profile(tool, &args(&["run", "build"])),
+                Some(Profile::Build),
+                "{tool}"
+            );
+            assert_eq!(profile(tool, &args(&["install"])), None, "{tool}");
+        }
+        assert_eq!(profile("npm", &args(&["test"])), Some(Profile::Vitest));
+        assert_eq!(profile("yarn", &args(&["typecheck"])), Some(Profile::Tsc));
     }
 
     #[test]
@@ -586,7 +724,29 @@ mod tests {
         assert!(!expensive("docker", &["buildx", "--help"]));
         assert!(!expensive("docker", &["buildx", "build", "--help"]));
         assert!(expensive("docker", &["compose", "build"]));
-        assert!(!expensive("docker", &["image", "build", "."]));
+        assert!(expensive("docker", &["image", "build", "."]));
+        assert!(expensive("docker", &["builder", "build", "-t", "app", "."]));
+        assert!(expensive(
+            "docker",
+            &["--context=remote", "image", "build", "."]
+        ));
+        assert!(expensive("docker", &["buildx", "bake"]));
+        assert!(expensive(
+            "docker",
+            &["buildx", "--builder", "default", "bake", "--push", "app"]
+        ));
+        for items in [
+            &["image", "ls"][..],
+            &["image", "build", "--help"],
+            &["image", "--help", "build"],
+            &["image"],
+            &["builder", "prune"],
+            &["builder", "build", "-h"],
+            &["buildx", "bake", "--help"],
+            &["images"],
+        ] {
+            assert!(!expensive("docker", items), "docker {items:?}");
+        }
         assert!(!expensive("docker", &[]));
     }
 
@@ -634,7 +794,7 @@ mod tests {
             let error = script(shell).expect_err("unsupported shell");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
-        for tool in ["", "puffkip", "cargo ", "CARGO", "sh"] {
+        for tool in ["", "puffkip", "cargo ", "CARGO", "sh", "npx", "deno"] {
             let error = execute(tool, args(&["--version"])).expect_err("unsupported tool");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
