@@ -14,8 +14,8 @@ sys.dont_write_bytecode = True
 from package import ROOT, pack
 
 BINARY = ROOT / "target/debug/puffkip"
-CURRENT = "0.12.0"
-NEWER = "0.12.1"
+CURRENT = "0.13.0"
+NEWER = "0.13.1"
 API = "https://api.github.com/repos/scastanoh21/puffkip/releases/latest"
 DOWNLOAD = "https://github.com/scastanoh21/puffkip/releases/download"
 GH_TOKEN = "fixture-gh-token-must-not-appear"
@@ -298,9 +298,9 @@ def check_json(result):
 def test_check(fixture):
     before_home = snapshot(fixture.home)
     before_tmp = snapshot(fixture.tmp)
-    fixture.set_release("v0.13.0")
+    fixture.set_release("v0.14.0")
     result = fixture.cli("update", "--check", "--json", ok=True)
-    assert check_json(result) == {"current": CURRENT, "latest": "0.13.0", "available": True}
+    assert check_json(result) == {"current": CURRENT, "latest": "0.14.0", "available": True}
     calls = fixture.calls()
     assert len(calls) == 1 and API in calls[0], calls
     fixture.assert_untouched(before_home, before_tmp)
@@ -327,8 +327,8 @@ def test_check(fixture):
         fixture.assert_untouched(before_home, before_tmp)
     fixture.set_fail(None)
 
-    for bad in ("latest", "1.2", "1.2.3.4", "0.12.0-rc1", "../0.13.0", "v", "0.13.0 "):
-        fixture.set_release("v0.13.0")
+    for bad in ("latest", "1.2", "1.2.3.4", "0.13.0-rc1", "../0.14.0", "v", "0.14.0 "):
+        fixture.set_release("v0.14.0")
         result = fixture.cli("update", "--check", "--version", bad, "--json", ok=False)
         assert (result.stdout + result.stderr).strip()
         fixture.assert_untouched(before_home, before_tmp)
@@ -338,19 +338,19 @@ def test_invalid_releases(fixture):
     before_home = snapshot(fixture.home)
     before_tmp = snapshot(fixture.tmp)
     invalid = [
-        {"tag_name": "v0.13.0", "draft": True, "prerelease": False},
-        {"tag_name": "v0.13.0", "draft": False, "prerelease": True},
-        {"tag_name": "V0.13.0", "draft": False, "prerelease": False},
+        {"tag_name": "v0.14.0", "draft": True, "prerelease": False},
+        {"tag_name": "v0.14.0", "draft": False, "prerelease": True},
+        {"tag_name": "V0.14.0", "draft": False, "prerelease": False},
         {"tag_name": "v01.7.0", "draft": False, "prerelease": False},
         {"tag_name": "v0.7", "draft": False, "prerelease": False},
-        {"tag_name": "v0.13.0.1", "draft": False, "prerelease": False},
-        {"tag_name": "v0.13.0-rc1", "draft": False, "prerelease": False},
+        {"tag_name": "v0.14.0.1", "draft": False, "prerelease": False},
+        {"tag_name": "v0.14.0-rc1", "draft": False, "prerelease": False},
         {"tag_name": "vnext", "draft": False, "prerelease": False},
         {"tag_name": "", "draft": False, "prerelease": False},
         {"tag_name": 7, "draft": False, "prerelease": False},
         {"draft": False, "prerelease": False},
-        {"tag_name": "v0.13.0", "draft": "false", "prerelease": False},
-        {"tag_name": "v0.13.0", "draft": False},
+        {"tag_name": "v0.14.0", "draft": "false", "prerelease": False},
+        {"tag_name": "v0.14.0", "draft": False},
     ]
     for release in invalid:
         fixture.set_release_raw(json.dumps(release))
@@ -371,7 +371,7 @@ def test_network_errors(fixture):
     before_home = snapshot(fixture.home)
     before_tmp = snapshot(fixture.tmp)
 
-    fixture.set_release("v0.13.0")
+    fixture.set_release("v0.14.0")
     fixture.set_fail("metadata")
     for args in (("update", "--check", "--json"), ("update",)):
         result = fixture.cli(*args, ok=False)

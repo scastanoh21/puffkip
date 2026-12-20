@@ -41,7 +41,7 @@ python3 -B scripts/formula.py "$ARCHIVE" "$OUTPUT_DIR/puffkip.rb"
 
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.12.0 in development. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.13.0 in development. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -500,3 +500,26 @@ To return to a JSON version, drain and resolve the queue, stop the daemon and di
 ### Cross-compilation
 
 Both Linux musl targets use bundled SQLite, Zig 0.13.0 on PATH for C compilation and archiving, and Rust's bundled rust-lld. Install the Rust target first. For example, on a Linux x86_64 builder run `python3 scripts/package.py --target x86_64-unknown-linux-musl`. For ARM64 use `--target aarch64-unknown-linux-musl --emulator /usr/bin/qemu-aarch64`. The packaging workflow installs Zig in runner temporary storage. The C wrapper filters the redundant Rust target triple from cc-rs. A native musl toolchain may override both target-specific CC and AR variables.
+
+## History and coverage
+
+Run `puffkip timeline 42 --json` on the execution host. Replace 42 with the
+numeric ticket. Times are Unix milliseconds. The latest 16 blocker transitions
+are retained with each job. See `cancel` for requested cancellation, client
+disconnect, offer failure, failed admission recheck, restart or recovery.
+A missing timestamp stays null. Active waits and runs use the current clock.
+Use `why` for a live decision and `origin` for attribution.
+
+`puffkip performance --hours 24 --json` accepts 1–720 hours. Wait percentiles
+use started jobs queued in the window. Counts group cancellations and the
+last observed blocker by enqueue time. Peak and average concurrency use
+overlapping reservation intervals clipped to the window, including idle time
+in the average. An unresolved running reservation counts until resolution.
+These are retained scheduler records. They exclude untracked processes.
+Trimming jobs removes their history. Legacy jobs are counted separately.
+
+`puffkip doctor` reports observed process coverage. Review `agent_action`
+and `coverage_gap` for missing shims or direct Node and runtime invocations.
+A partial scan cannot establish complete coverage. Prefer explicit
+`puffkip run -- <command>` for builds that bypass a shim. Scans are local,
+sampled and advisory. The guard can defer new grants on sustained evidence.

@@ -19,6 +19,13 @@ struct Cli {
 enum Action {
     /// Preview local installation ownership, migration and next steps.
     Onboard(puffkip::onboard::Options),
+    /// Inspect queue delays, last blockers and cancellation by ticket.
+    Timeline { ticket: u64 },
+    /// Show local concurrency and wait statistics.
+    Performance {
+        #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u32).range(1..=720))]
+        hours: u32,
+    },
     /// Inspect private origin evidence by ticket or preview the current context.
     Origin { ticket: Option<u64> },
     /// Name an identifier locally for all matching jobs. Preview unless --yes.
@@ -172,6 +179,18 @@ fn run() -> io::Result<i32> {
     }
     match cli.command {
         Action::Onboard(opts) => puffkip::onboard::execute(opts, cli.json),
+        Action::Timeline { ticket } => puffkip::show_timeline(ticket, cli.json),
+        Action::Performance { hours } => {
+            let value = puffkip::performance::report(hours)?;
+            if cli.json {
+                println!("{value}");
+            } else {
+                for line in puffkip::performance::lines(&value) {
+                    println!("{line}");
+                }
+            }
+            Ok(0)
+        }
         Action::Origin { ticket } => puffkip::origin::execute(ticket, cli.json),
         Action::Alias(args) => args.execute(cli.json),
         Action::Agent { argv } => {

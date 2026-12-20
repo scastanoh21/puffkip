@@ -6,7 +6,7 @@ set -eu
 umask 077
 unset GH_DEBUG DEBUG GH_TRACE GIT_TRACE GIT_CURL_VERBOSE TAR_OPTIONS
 export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
-PUFFKIP_VERSION=0.12.0
+PUFFKIP_VERSION=0.13.0
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 usage() {
     echo 'Usage: sh install.sh [--version X.Y.Z] | --from ARCHIVE.tar.gz | --repo OWNER/REPO [--version X.Y.Z | --run ID]'

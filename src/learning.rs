@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{io, path::Path, time::Instant};
 
+mod bootstrap;
+mod hardware;
 mod local;
 mod model;
 mod reduction;
@@ -74,7 +76,7 @@ pub enum Setting {
     #[default]
     Observe,
     Apply,
-    /// Allow guarded project reductions after sustained evidence.
+    /// Allow hardware-aware initial sizing and evidence-based project reductions.
     Reduce,
 }
 
@@ -110,6 +112,7 @@ struct Data {
 }
 #[derive(Default)]
 pub(crate) struct Book {
+    capacity: Option<(u64, u64, usize)>,
     data: Data,
     db: Option<rusqlite::Connection>,
     failed: bool,
@@ -133,6 +136,7 @@ impl Book {
     pub fn open(dir: &Path) -> io::Result<Self> {
         let c = crate::database::open(dir, true)?;
         Ok(Self {
+            capacity: None,
             data: sql::read(&c)?,
             db: Some(c),
             failed: false,
@@ -168,6 +172,23 @@ impl Book {
     pub fn enabled(&self) -> bool {
         self.data.mode != Setting::Off
     }
+    pub fn capacity(&mut self, total: Option<u64>, margin: u64, slots: usize) {
+        self.capacity = total.map(|total| (total, margin, slots));
+    }
+
+    fn project_size(&self, work: Work, fixed: u64, rows: &[Sample]) -> (u64, &'static str, u64) {
+        let initial = self.capacity.map_or(fixed, |(total, margin, slots)| {
+            hardware::initial(work, fixed, total, margin, slots)
+        });
+        if initial < fixed && rows.len() < 10 {
+            let (bytes, reason) =
+                bootstrap::seed(rows, self.data.history.rows(work), initial, fixed);
+            return (bytes, reason, initial);
+        }
+        let advice = reduction::evaluate(rows, fixed);
+        (advice.bytes, advice.reason, initial)
+    }
+
     pub fn bytes(&self, bytes: u64, hint: Option<Hint>) -> u64 {
         let Some(Hint {
             work,
@@ -186,7 +207,7 @@ impl Book {
             && let Some(c) = &self.db
         {
             return local::rows(c, id, work)
-                .map(|rows| reduction::evaluate(&rows, bytes).bytes)
+                .map(|rows| self.project_size(work, bytes, &rows).0)
                 .unwrap_or(bytes);
         }
         if !matches!(self.data.mode, Setting::Apply | Setting::Reduce) {
@@ -238,6 +259,12 @@ impl Book {
                     _ => vec![],
                 };
                 let advice = reduction::evaluate(&rows, fixed);
+                let (_, stage, initial) = self.project_size(profile, fixed, &rows);
+                let bootstrapping = project.is_some()
+                    && self.data.mode == Setting::Reduce
+                    && !self.failed
+                    && initial < fixed
+                    && rows.len() < 10;
                 let mut history = History::default();
                 for row in &rows {
                     history.observe(profile, *row);
@@ -250,12 +277,13 @@ impl Book {
                     Setting::Observe => "observe_only",
                     Setting::Apply => "increases_only",
                     Setting::Reduce if project.is_none() => "no_project",
-                    Setting::Reduce => advice.reason,
+                    Setting::Reduce => stage,
                 };
                 return Ok(
                     json!({"mode":self.data.mode,"profile":profile,"scope":if project.is_some(){"project"}else{"host"},"report":report,"rows":rows,
                     "fixed_bytes":fixed,"automatic_bytes":self.bytes(fixed,Some(hint)),"reason":reason,
-                    "minimum_bytes":fixed-fixed/5,"minimum_streak":10,"step_percent":5,"step_samples":5,
+                    "hardware_bytes":initial,"bootstrap":bootstrapping,
+                    "minimum_bytes":if bootstrapping { initial }else{fixed-fixed/5},"minimum_streak":10,"step_percent":5,"step_samples":5,
                     "empirical_bytes":report.p90_bytes.map(|n|n.saturating_add(n.div_ceil(4))),"advice":advice}),
                 );
             }
@@ -452,6 +480,46 @@ mod project_tests {
         book.record(c, ok);
         assert!(!book.failed);
     }
+    #[test]
+    fn cold_start_requires_project_and_rebounds_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(crate::store::State::open(dir.path()).unwrap());
+        let mut b = Book::open(dir.path()).unwrap();
+        b.capacity(Some(18 << 30), 2 << 30, 4);
+        assert_eq!(b.bytes(BASE, Some(hint(1))), BASE);
+        b.control(Command::Set {
+            mode: Setting::Reduce,
+            yes: true,
+        })
+        .unwrap();
+        assert_eq!(b.bytes(BASE, Some(hint(1))), 4 << 30);
+        for h in [
+            Hint {
+                explicit: true,
+                ..hint(1)
+            },
+            Hint {
+                unclassified: true,
+                ..hint(1)
+            },
+            Hint {
+                project: None,
+                ..hint(1)
+            },
+            Hint {
+                work: Work::Docker,
+                ..hint(1)
+            },
+        ] {
+            assert_eq!(b.bytes(BASE, Some(h)), BASE);
+        }
+        observe(&mut b, 1, 1000, false);
+        assert_eq!(b.bytes(BASE, Some(hint(1))), BASE);
+        assert_eq!(b.bytes(BASE, Some(hint(2))), 4 << 30);
+        b.capacity(None, 2 << 30, 4);
+        assert_eq!(b.bytes(BASE, Some(hint(2))), BASE);
+    }
+
     #[test]
     fn only_reduce_uses_clean_project_history_and_fences_old_rows() {
         let dir = tempfile::tempdir().unwrap();

@@ -710,6 +710,7 @@ struct App {
     history_scroll: usize,
     detail_scroll: u16,
     detail_max_scroll: u16,
+    performance: Option<Vec<String>>,
     help: bool,
     help_scroll: u16,
     help_max_scroll: u16,
@@ -749,6 +750,7 @@ impl App {
             history_scroll: 0,
             detail_scroll: 0,
             detail_max_scroll: 0,
+            performance: None,
             help: false,
             help_scroll: 0,
             help_max_scroll: 0,
@@ -804,8 +806,25 @@ fn handle_key_with_coverage(
             app.quit = true;
             KeyOutcome::Quit
         }
+        KeyCode::Char('p') if !ctrl => {
+            app.help = !app.help || app.performance.is_none();
+            app.performance = app.help.then(|| {
+                if app.demo {
+                    vec!["Demo · synthetic · peak 2 jobs · average 0.6".into()]
+                } else {
+                    crate::performance::report(24)
+                        .map(|v| crate::performance::lines(&v))
+                        .unwrap_or_else(|_| {
+                            vec!["History unavailable · check the local daemon and database".into()]
+                        })
+                }
+            });
+            app.help_scroll = 0;
+            KeyOutcome::Unchanged
+        }
         KeyCode::Char('?') | KeyCode::Char('h') if !ctrl => {
-            app.help = !app.help;
+            app.help = !app.help || app.performance.is_some();
+            app.performance = None;
             if app.help {
                 app.help_scroll = 0;
                 app.agents = false;
@@ -850,6 +869,7 @@ fn toggle_agents(app: &mut App) {
         return;
     }
     app.help = false;
+    app.performance = None;
     app.diagnostics = false;
     app.integrations = false;
     app.agents_scroll = 0;
@@ -863,6 +883,7 @@ fn toggle_integrations(app: &mut App, coverage: impl FnOnce() -> io::Result<Vec<
         return;
     }
     app.help = false;
+    app.performance = None;
     app.diagnostics = false;
     app.agents = false;
     app.integrations_scroll = 0;
@@ -2378,15 +2399,15 @@ fn pressure_history_line(
 fn footer_text(width: u16, demo: bool) -> String {
     let candidates: &[&str] = if demo {
         &[
-            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
-            "DEMO · synthetic · ↑↓/PgUp/PgDn · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
-            "DEMO · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · p Performance · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "DEMO · synthetic · ↑↓/PgUp/PgDn · p Performance · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "DEMO · p Performance · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
             "DEMO g Groups s Settings e agents i integrations d diagnostics ? help q quit",
         ]
     } else {
         &[
-            "↑↓ select · j/k move · PgUp/PgDn scroll · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
-            "↑↓ select · PgUp/PgDn scroll · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "↑↓ select · j/k move · PgUp/PgDn scroll · p Performance · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "↑↓ select · PgUp/PgDn scroll · p Performance · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
             "s Settings  g Groups  i integrations  e agents  d diagnostics  ? help  q quit",
             "↑↓ · PgUp/PgDn · g Groups · i integrations · e agents · d diagnostics · ? help · s Settings",
             "e agents · d diagnostics · ? help · q quit",
@@ -2407,7 +2428,11 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         let daemon = daemon_version_text(app);
         let (mut title, _) = brand_spans(theme, false, &daemon);
         title.push(Span::styled(
-            "  help & shortcuts ".to_owned(),
+            if app.performance.is_some() {
+                "  Performance · 24h ".to_owned()
+            } else {
+                "  help & shortcuts ".to_owned()
+            },
             theme.cyan_bold(),
         ));
         let block = Block::default()
@@ -2426,139 +2451,154 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     }
     let content = inset_h(inner, 1);
     let mut lines = Vec::new();
-    if app.demo {
+    if let Some(report) = &app.performance {
         lines.push(Line::from(Span::styled(
-            "DEMO · deterministic synthetic sequence — not live host data".to_owned(),
-            theme.amber_bold(),
+            "LOCAL SNAPSHOT    p return · PgUp/PgDn scroll",
+            theme.mint_bold(),
         )));
         lines.push(Line::from(""));
-    }
-    lines.push(Line::from(Span::styled(
-        "NAVIGATION".to_owned(),
-        theme.mint_bold(),
-    )));
-    lines.push(Line::from(Span::styled(
-        "↑/↓ or j/k  select   Home/End or g/G  jump   PgUp/PgDn  scroll".to_owned(),
-        theme.text(),
-    )));
-    lines.push(Line::from(vec![
-        Span::styled("d".to_owned(), theme.cyan_bold()),
-        Span::styled(
-            "  diagnostics (full host, raw doctor, measurements)   ".to_owned(),
+        for line in report {
+            lines.push(Line::from(Span::styled(line.clone(), theme.text())));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "p  Performance · last 24h snapshot · press again to return",
+            theme.cyan_bold(),
+        )));
+        if app.demo {
+            lines.push(Line::from(Span::styled(
+                "DEMO · deterministic synthetic sequence — not live host data".to_owned(),
+                theme.amber_bold(),
+            )));
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            "NAVIGATION".to_owned(),
+            theme.mint_bold(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "↑/↓ or j/k  select   Home/End or g/G  jump   PgUp/PgDn  scroll".to_owned(),
             theme.text(),
-        ),
-        Span::styled("?".to_owned(), theme.cyan_bold()),
-        Span::styled(" or ".to_owned(), theme.text()),
-        Span::styled("h".to_owned(), theme.cyan_bold()),
-        Span::styled("  toggle help   ".to_owned(), theme.text()),
-        Span::styled("q / Esc / Ctrl-C".to_owned(), theme.cyan_bold()),
-        Span::styled("  quit".to_owned(), theme.text()),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("s".to_owned(), theme.cyan_bold()),
-        Span::styled(
-            "  Settings   S review   Enter confirm   Esc cancel".to_owned(),
-            theme.text(),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("g".to_owned(), theme.cyan_bold()),
-        Span::styled(
-            "  Groups   ←/→ group by   Enter tickets   r reset   Esc back".to_owned(),
-            theme.text(),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("i".to_owned(), theme.cyan_bold()),
-        Span::styled(
-            "  integrations overview (read-only; nothing is installed or changed)".to_owned(),
-            theme.text(),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("e".to_owned(), theme.cyan_bold()),
-        Span::styled(
-            "  agents & external builds (PATH coverage, Herdr, RSS; read-only)".to_owned(),
-            theme.text(),
-        ),
-    ]));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "STATUS LEGEND".to_owned(),
-        theme.mint_bold(),
-    )));
-    lines.push(Line::from(vec![
-        Span::styled("●".to_owned(), theme.mint_bold()),
-        Span::styled(" running   ".to_owned(), theme.text()),
-        Span::styled("○".to_owned(), theme.cyan()),
-        Span::styled(" queued   ".to_owned(), theme.text()),
-        Span::styled("◐".to_owned(), theme.amber_bold()),
-        Span::styled(" uncertain   ".to_owned(), theme.text()),
-        Span::styled("✓".to_owned(), theme.muted_bold()),
-        Span::styled(" done   ".to_owned(), theme.text()),
-        Span::styled("×".to_owned(), theme.muted()),
-        Span::styled(" cancelled   ".to_owned(), theme.text()),
-        Span::styled("!".to_owned(), theme.amber()),
-        Span::styled(" rejected".to_owned(), theme.text()),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("▲".to_owned(), theme.mint_bold()),
-        Span::styled(" accepting   ".to_owned(), theme.text()),
-        Span::styled("▼".to_owned(), theme.amber_bold()),
-        Span::styled(" draining".to_owned(), theme.text()),
-    ]));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "READING THE BOARD".to_owned(),
-        theme.mint_bold(),
-    )));
-    lines.push(Line::from(
+        )));
+        lines.push(Line::from(vec![
+            Span::styled("d".to_owned(), theme.cyan_bold()),
+            Span::styled(
+                "  diagnostics (full host, raw doctor, measurements)   ".to_owned(),
+                theme.text(),
+            ),
+            Span::styled("?".to_owned(), theme.cyan_bold()),
+            Span::styled(" or ".to_owned(), theme.text()),
+            Span::styled("h".to_owned(), theme.cyan_bold()),
+            Span::styled("  toggle help   ".to_owned(), theme.text()),
+            Span::styled("q / Esc / Ctrl-C".to_owned(), theme.cyan_bold()),
+            Span::styled("  quit".to_owned(), theme.text()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("s".to_owned(), theme.cyan_bold()),
+            Span::styled(
+                "  Settings   S review   Enter confirm   Esc cancel".to_owned(),
+                theme.text(),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("g".to_owned(), theme.cyan_bold()),
+            Span::styled(
+                "  Groups   ←/→ group by   Enter tickets   r reset   Esc back".to_owned(),
+                theme.text(),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("i".to_owned(), theme.cyan_bold()),
+            Span::styled(
+                "  integrations overview (read-only; nothing is installed or changed)".to_owned(),
+                theme.text(),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("e".to_owned(), theme.cyan_bold()),
+            Span::styled(
+                "  agents & external builds (PATH coverage, Herdr, RSS; read-only)".to_owned(),
+                theme.text(),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "STATUS LEGEND".to_owned(),
+            theme.mint_bold(),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled("●".to_owned(), theme.mint_bold()),
+            Span::styled(" running   ".to_owned(), theme.text()),
+            Span::styled("○".to_owned(), theme.cyan()),
+            Span::styled(" queued   ".to_owned(), theme.text()),
+            Span::styled("◐".to_owned(), theme.amber_bold()),
+            Span::styled(" uncertain   ".to_owned(), theme.text()),
+            Span::styled("✓".to_owned(), theme.muted_bold()),
+            Span::styled(" done   ".to_owned(), theme.text()),
+            Span::styled("×".to_owned(), theme.muted()),
+            Span::styled(" cancelled   ".to_owned(), theme.text()),
+            Span::styled("!".to_owned(), theme.amber()),
+            Span::styled(" rejected".to_owned(), theme.text()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("▲".to_owned(), theme.mint_bold()),
+            Span::styled(" accepting   ".to_owned(), theme.text()),
+            Span::styled("▼".to_owned(), theme.amber_bold()),
+            Span::styled(" draining".to_owned(), theme.text()),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "READING THE BOARD".to_owned(),
+            theme.mint_bold(),
+        )));
+        lines.push(Line::from(
         "Puffkip sleeps at idle, swims during work, inflates under pressure and alerts on holds. Recovery follows a closed reading. Drain takes precedence.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "Active = running and uncertain jobs. Queue = FIFO waiting jobs; the head is never behind itself.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "Memory bar is available / total GiB. Sparklines record real observed samples; missing values are not invented.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "Host CPU sparkline, load 1/5/15 and PSI CPU/memory/IO come from doctor diagnostics; scaled values are divided by 100 and unknown stays unknown.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "Selected job usage comes from active usage_ticket readings: tree then root CPU and RSS; CPU may exceed 100%.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "Blockers explain admission waits in plain language; the host margin is never overridden.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "CLI and daemon versions are shown in the brand line and diagnostics; a missing daemon_version reads unknown.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "Swap total, free and swap-out rate come from doctor diagnostics, and unknown values stay unknown.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "An amber warning appears on the main view when external builds are detected or an agent PATH is missing/broken; press e for agent PATH coverage, Herdr status and per-build RSS.",
     ));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "READ-ONLY & PRIVACY".to_owned(),
-        theme.mint_bold(),
-    )));
-    lines.push(Line::from(
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "READ-ONLY & PRIVACY".to_owned(),
+            theme.mint_bold(),
+        )));
+        lines.push(Line::from(
         "Main view keeps the host short and hides full host, raw bytes and doctor diagnostics; press d for them.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "Monitoring is read-only. Settings pins the host and requires confirmation for changes.",
     ));
-    lines.push(Line::from(
-        "The agents detail shows the latest doctor diagnostics only and sends no extra query.",
-    ));
-    lines.push(Line::from(
+        lines.push(Line::from(
+            "The agents detail shows the latest doctor diagnostics only and sends no extra query.",
+        ));
+        lines.push(Line::from(
         "The integrations overview reads local coverage only when i is pressed; the demo uses synthetic status.",
     ));
-    lines.push(Line::from(
+        lines.push(Line::from(
         "NO_COLOR disables color accents. No argv, environment, credentials or output are displayed.",
     ));
+    }
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let total_rows = u16::try_from(paragraph.line_count(content.width)).unwrap_or(u16::MAX);
     let visible = content.height.max(1);

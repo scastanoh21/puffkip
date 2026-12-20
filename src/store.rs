@@ -58,6 +58,10 @@ pub struct State {
     dir: PathBuf,
     #[serde(skip)]
     db: Option<Connection>,
+    #[serde(skip)]
+    blockers: BTreeMap<u64, &'static str>,
+    #[serde(skip)]
+    cancel_reason: Option<&'static str>,
 }
 
 impl State {
@@ -106,6 +110,8 @@ impl State {
                         events: vec![],
                         dir: PathBuf::new(),
                         db: None,
+                        blockers: BTreeMap::new(),
+                        cancel_reason: None,
                     }
                 }
                 Err(e) => return Err(e),
@@ -133,6 +139,8 @@ impl State {
         let mut state = Self::snapshot(dir)?;
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('project_salt',lower(hex(randomblob(16))))",[]).map_err(err)?;
         crate::origin::migrate(&db)?;
+        crate::timeline::migrate(&db)?;
+        state.cancel_reason = Some("restart");
         state.db = Some(db);
         for name in ["learning.json", "export.next"] {
             match fs::remove_file(dir.join(name)) {
@@ -164,6 +172,7 @@ impl State {
             state.record(index, phase);
         }
         state.save()?;
+        state.cancel_reason = None;
         state.trim()?;
         Ok(state)
     }
@@ -220,6 +229,8 @@ impl State {
             recovered: vec![],
             dir: dir.into(),
             db: None,
+            blockers: BTreeMap::new(),
+            cancel_reason: None,
         };
         let mut stmt=c.prepare("SELECT ticket,data,launch,attribution,recovered,phase,bytes FROM jobs ORDER BY ticket").map_err(err)?;
         let mut rows = stmt.query([]).map_err(err)?;
@@ -313,6 +324,9 @@ impl State {
         let mut changed = std::collections::BTreeSet::new();
         for e in &self.events[self.events.partition_point(|e| e.seq <= last)..] {
             changed.insert(e.ticket);
+            if !legacy {
+                crate::timeline::event(c, e.ticket, &e.phase, self.cancel_reason)?;
+            }
             c.execute(
                 "INSERT INTO events VALUES(?,?,?)",
                 params![e.seq, e.ticket, serde_json::to_string(e)?],
@@ -471,6 +485,7 @@ impl State {
             c.execute("UPDATE meta SET value=? WHERE key=?", params![v, k])
                 .map_err(err)?;
         }
+        crate::timeline::trim(&c)?;
         c.commit().map_err(err)?;
         Ok(true)
     }
@@ -485,7 +500,24 @@ impl State {
         });
     }
 
+    pub fn cancel(&mut self, index: usize, code: &'static str) -> io::Result<()> {
+        self.cancel_reason = Some(code);
+        let result = self.transition(index, Phase::Cancelled);
+        self.cancel_reason = None;
+        result
+    }
+    pub fn blocked(&mut self, ticket: u64, code: &'static str) -> io::Result<()> {
+        if self.blockers.get(&ticket) == Some(&code) {
+            return Ok(());
+        }
+        let tx = self.conn()?.unchecked_transaction().map_err(err)?;
+        crate::timeline::blocked(&tx, ticket, code)?;
+        tx.commit().map_err(err)?;
+        self.blockers.insert(ticket, code);
+        Ok(())
+    }
     pub fn transition(&mut self, index: usize, phase: Phase) -> io::Result<()> {
+        self.blockers.remove(&self.jobs[index].ticket);
         self.record(index, phase);
         self.save()
     }

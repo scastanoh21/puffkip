@@ -124,11 +124,11 @@ def stop_process(proc, grace=3):
 
 
 @contextmanager
-def isolated_daemon(home, env, binary=None):
+def isolated_daemon(home, env, binary=None, flags=()):
     if binary is None:
         binary = BINARY
     proc = subprocess.Popen(
-        [str(binary), "daemon"],
+        [str(binary), "daemon", *flags],
         cwd=home,
         env=env,
         stdin=subprocess.DEVNULL,

@@ -2,13 +2,14 @@
 //! environments or process identities. Only the opt-in guard uses repeated observations.
 use crate::{
     adapters,
+    calibration::Profile,
     identity::{Identity, same_process},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
-    path::Path,
+    path::{Component, Path},
 };
 
 #[cfg(any(test, target_os = "linux"))]
@@ -16,9 +17,16 @@ mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BuildMatch {
+    profile: Profile,
+    direct_node: bool,
+    wrapper: bool,
+}
+
 struct Process {
     id: Identity,
-    build: Option<crate::calibration::Profile>,
+    build: Option<BuildMatch>,
     agent: Option<&'static str>,
     path: &'static str,
     herdr: &'static str,
@@ -79,20 +87,1336 @@ fn coverage(path: &OsStr, dir: &Path, binary: &Path) -> &'static str {
     "missing"
 }
 
-fn build_profile(argv: &[OsString]) -> Option<crate::calibration::Profile> {
-    argv.split_first().and_then(|(tool, args)| {
-        let name = base(tool);
-        if matches!(name, "node" | "nodejs")
-            && let Some((script, rest)) = args.split_first()
-        {
-            match base(script) {
-                "pnpm" | "pnpm.cjs" | "pnpm.js" => return adapters::profile("pnpm", rest),
-                "tsc" => return adapters::profile("tsc", rest),
-                _ => return adapters::profile("node", args),
-            }
+const MAX_CLASSIFY_DEPTH: u8 = 6;
+
+const PNPM_VALUE_OPTIONS: &[&str] = &[
+    "--filter",
+    "--filter-prod",
+    "--package",
+    "-F",
+    "-C",
+    "--dir",
+    "--workspace-concurrency",
+    "--reporter",
+    "--loglevel",
+    "--registry",
+    "--store-dir",
+    "--virtual-store-dir",
+    "--state-dir",
+    "--modules-dir",
+    "--config",
+    "--config-dir",
+    "--sort",
+    "--use-node-version",
+    "--npmrc-file",
+    "--resolution-mode",
+    "--test-pattern",
+    "--changed-files-ignore-pattern",
+    "--package-import-method",
+    "--child-concurrency",
+];
+
+const NODE_VALUE_OPTIONS: &[&str] = &[
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+    "--conditions",
+    "-C",
+    "--env-file",
+    "--env-file-if-exists",
+    "--input-type",
+    "--max-old-space-size",
+    "--max-semi-space-size",
+    "--stack-size",
+    "--title",
+    "--disable-warning",
+    "--cpu-prof-dir",
+    "--heap-prof-dir",
+    "--diagnostic-dir",
+    "--redirect-warnings",
+    "--trace-event-file-pattern",
+    "--trace-event-categories",
+    "--icu-data-dir",
+    "--openssl-config",
+    "--tls-cipher-list",
+    "--report-dir",
+    "--report-directory",
+    "--dns-result-order",
+    "--network-family-autoselection-attempt-timeout",
+    "--max-http-header-size",
+    "--experimental-default-type",
+    "--heapsnapshot-signal",
+    "--secure-heap",
+    "--secure-heap-min",
+    "--allow-fs-read",
+    "--allow-fs-write",
+    "--cpu-prof-name",
+    "--heap-prof-name",
+    "--cpu-prof-interval",
+    "--heap-prof-interval",
+    "--experimental-policy",
+    "--policy-integrity",
+    "--inspect-port",
+    "--debug-port",
+    "--diagnostic-report-dir",
+];
+
+const RUNNER_VALUE_OPTIONS: &[&str] = &[
+    "--package",
+    "-p",
+    "--node-options",
+    "--registry",
+    "--cache",
+    "--prefix",
+    "--workspace",
+    "-w",
+    "--userconfig",
+];
+
+const NPM_VALUE_OPTIONS: &[&str] = &[
+    "--prefix",
+    "-C",
+    "--workspace",
+    "-w",
+    "--userconfig",
+    "--globalconfig",
+    "--cache",
+    "--registry",
+    "--loglevel",
+    "--tag",
+    "--otp",
+    "--before",
+    "--omit",
+    "--include",
+    "--install-strategy",
+    "--location",
+    "--scope",
+    "--fetch-retries",
+    "--fetch-timeout",
+];
+
+const YARN_VALUE_OPTIONS: &[&str] = &[
+    "--cwd",
+    "--cache-folder",
+    "--modules-folder",
+    "--registry",
+    "--proxy",
+    "--https-proxy",
+    "--network-timeout",
+    "--network-concurrency",
+    "--mutex",
+    "--preferred-cache-folder",
+    "--use-yarnrc",
+    "--ignore-path",
+    "--otp",
+    "--global-folder",
+];
+
+const BUN_VALUE_OPTIONS: &[&str] = &[
+    "--cwd",
+    "--config",
+    "-c",
+    "--env-file",
+    "--conditions",
+    "--filter",
+    "--elide-lines",
+    "--preload",
+    "-r",
+    "--require",
+    "--loader",
+    "--import",
+    "--inspect-port",
+    "--origin",
+];
+
+const BUN_RUN_VALUE_OPTIONS: &[&str] = &[
+    "--cwd",
+    "--filter",
+    "--env-file",
+    "--elide-lines",
+    "--conditions",
+    "--preload",
+    "--inspect-port",
+];
+
+const DENO_GLOBAL_VALUE_OPTIONS: &[&str] = &[
+    "--config",
+    "-c",
+    "--import-map",
+    "--lock",
+    "--cert",
+    "--location",
+    "--log-level",
+];
+
+const DENO_RUN_VALUE_OPTIONS: &[&str] = &[
+    "--config",
+    "-c",
+    "--import-map",
+    "--loader",
+    "--lock",
+    "--cert",
+    "--location",
+    "--seed",
+    "--v8-flags",
+    "--node-modules-dir",
+    "--env-file",
+    "--ext",
+    "--log-level",
+    "--inspect-port",
+    "--conditions",
+    "--permission-set",
+];
+
+const DENO_TASK_VALUE_OPTIONS: &[&str] = &[
+    "--cwd",
+    "--config",
+    "-c",
+    "--env-file",
+    "--filter",
+    "--node-modules-dir",
+];
+
+const TS_RUNNER_VALUE_OPTIONS: &[&str] = &[
+    "--tsconfig",
+    "--project",
+    "-P",
+    "--compiler",
+    "--compiler-options",
+    "--ignore",
+    "--scope",
+    "--scope-dir",
+    "--env-file",
+    "--env-file-if-exists",
+    "--conditions",
+    "--import",
+    "--loader",
+    "--require",
+    "-r",
+    "--max-old-space-size",
+    "--input-type",
+    "--inspect-port",
+    "--debug-port",
+    "--title",
+    "--disable-warning",
+];
+
+const VOLTA_VALUE_OPTIONS: &[&str] = &[
+    "--node",
+    "--npm",
+    "--yarn",
+    "--pnpm",
+    "--node-version",
+    "--toolchain",
+];
+
+const MISE_VALUE_OPTIONS: &[&str] = &["-C", "--cd", "--dir", "--env"];
+
+const ASDF_VALUE_OPTIONS: &[&str] = &["--asdf-dir", "--asdf-data-dir", "--asdf-config"];
+
+const FNM_VALUE_OPTIONS: &[&str] = &["--using", "--fnm-dir", "--log-level"];
+
+fn arg_bytes(arg: &OsString) -> &[u8] {
+    arg.as_os_str().as_bytes()
+}
+
+fn flag_is(value: &[u8], flag: &str) -> bool {
+    value == flag.as_bytes()
+}
+
+fn long_flag_is(value: &[u8], flag: &str) -> bool {
+    let name = flag.as_bytes();
+    value == name
+        || (value.len() > name.len() && value.starts_with(name) && value[name.len()] == b'=')
+}
+
+fn is_watch_arg(arg: &OsString) -> bool {
+    let value = arg_bytes(arg);
+    value == b"-w"
+        || value == b"-W"
+        || long_flag_is(value, "--watch")
+        || value.starts_with(b"--watch-")
+        || long_flag_is(value, "--watch-all")
+        || long_flag_is(value, "--watchAll")
+}
+
+fn is_long_watch_arg(arg: &OsString) -> bool {
+    let value = arg_bytes(arg);
+    long_flag_is(value, "--watch")
+        || value.starts_with(b"--watch-")
+        || long_flag_is(value, "--watch-all")
+        || long_flag_is(value, "--watchAll")
+}
+
+fn is_hot_arg(arg: &OsString) -> bool {
+    let value = arg_bytes(arg);
+    long_flag_is(value, "--hot") || long_flag_is(value, "--hot-reload")
+}
+
+fn is_informational_arg(arg: &OsString) -> bool {
+    let value = arg_bytes(arg);
+    flag_is(value, "-h")
+        || flag_is(value, "-v")
+        || flag_is(value, "-V")
+        || long_flag_is(value, "--help")
+        || long_flag_is(value, "--version")
+        || long_flag_is(value, "--showConfig")
+        || long_flag_is(value, "--dry")
+        || long_flag_is(value, "--dry-run")
+        || long_flag_is(value, "--dryRun")
+}
+
+fn is_eval_node_arg(arg: &OsString) -> bool {
+    let value = arg_bytes(arg);
+    flag_is(value, "-e")
+        || long_flag_is(value, "--eval")
+        || flag_is(value, "-p")
+        || long_flag_is(value, "--print")
+        || (value.starts_with(b"-e") || value.starts_with(b"-p")) && !value.starts_with(b"--")
+}
+
+fn skip_value_option(args: &[OsString], index: usize, options: &[&str]) -> Option<usize> {
+    let value = arg_bytes(&args[index]);
+    for option in options {
+        let name = option.as_bytes();
+        if value == name {
+            return Some(if index + 1 < args.len() { 2 } else { 1 });
         }
-        adapters::profile(name, args)
+        let attached = if option.starts_with("--") {
+            value.len() > name.len() && value.starts_with(name) && value[name.len()] == b'='
+        } else {
+            value.len() > name.len() && value.starts_with(name)
+        };
+        if attached {
+            return Some(1);
+        }
+    }
+    None
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn option_value(args: &[OsString], index: usize) -> &[u8] {
+    let value = arg_bytes(&args[index]);
+    if let Some(position) = value.iter().position(|byte| *byte == b'=') {
+        return &value[position + 1..];
+    }
+    args.get(index + 1).map_or(&[], |arg| arg_bytes(arg))
+}
+
+fn is_ts_runtime_option(value: &[u8]) -> bool {
+    flag_is(value, "--import")
+        || value.starts_with(b"--import=")
+        || flag_is(value, "--loader")
+        || value.starts_with(b"--loader=")
+        || flag_is(value, "--experimental-loader")
+        || value.starts_with(b"--experimental-loader=")
+        || flag_is(value, "--require")
+        || value.starts_with(b"--require=")
+        || (value.starts_with(b"-r") && !value.starts_with(b"--"))
+}
+
+fn value_enables_ts_runtime(value: &[u8]) -> bool {
+    contains_bytes(value, b"tsx")
+        || contains_bytes(value, b"ts-node")
+        || contains_bytes(value, b"typescript")
+}
+
+fn has_watch_or_info(args: &[OsString]) -> bool {
+    args.iter()
+        .any(|arg| is_watch_arg(arg) || is_informational_arg(arg))
+}
+
+fn path_parts(value: &OsStr) -> Vec<&[u8]> {
+    Path::new(value)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.as_bytes()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn path_ends_with(parts: &[&[u8]], suffix: &[&str]) -> bool {
+    parts.len() >= suffix.len()
+        && parts[parts.len() - suffix.len()..]
+            .iter()
+            .zip(suffix)
+            .all(|(part, expected)| *part == expected.as_bytes())
+}
+
+#[derive(Clone, Copy)]
+enum NodeCli {
+    Pnpm,
+    Pnpx,
+    Npm,
+    Npx,
+    Yarn,
+    Corepack,
+    Tsx,
+    TsNode,
+}
+
+fn node_cli(value: &OsStr) -> Option<NodeCli> {
+    let parts = path_parts(value);
+    let name = *parts.last()?;
+    let cli = match name {
+        b"pnpm" | b"pnpm.cjs" | b"pnpm.js" | b"pnpm.mjs" => NodeCli::Pnpm,
+        b"pnpx" | b"pnpx.cjs" | b"pnpx.js" | b"pnpx.mjs" => NodeCli::Pnpx,
+        b"npm-cli.js" | b"npm-cli.mjs" | b"npm-cli.cjs" => NodeCli::Npm,
+        b"npx-cli.js" | b"npx-cli.mjs" | b"npx-cli.cjs" => NodeCli::Npx,
+        b"yarn" | b"yarn.js" | b"yarn.cjs" | b"yarn.mjs" => NodeCli::Yarn,
+        b"corepack" | b"corepack.js" | b"corepack.cjs" | b"corepack.mjs" => NodeCli::Corepack,
+        b"tsx" | b"tsx-esm" => NodeCli::Tsx,
+        b"ts-node" | b"ts-node-esm" => NodeCli::TsNode,
+        _ if path_ends_with(&parts, &["tsx", "dist", "cli.mjs"])
+            || path_ends_with(&parts, &["tsx", "dist", "cli.cjs"]) =>
+        {
+            NodeCli::Tsx
+        }
+        _ if path_ends_with(&parts, &["ts-node", "dist", "bin.js"])
+            || path_ends_with(&parts, &["ts-node", "dist", "bin.cjs"])
+            || path_ends_with(&parts, &["ts-node", "dist", "bin.mjs"]) =>
+        {
+            NodeCli::TsNode
+        }
+        _ if path_ends_with(&parts, &["yarn", "lib", "cli.js"]) => NodeCli::Yarn,
+        _ => return None,
+    };
+    Some(cli)
+}
+
+fn classify_script(script: &OsStr, tail: &[OsString]) -> Option<Profile> {
+    if tail.iter().any(is_watch_arg) {
+        return None;
+    }
+    let mut argv = Vec::with_capacity(tail.len() + 1);
+    argv.push(script.to_os_string());
+    argv.extend_from_slice(tail);
+    adapters::profile("pnpm", &argv)
+}
+
+fn ts_script_profile(entry: &OsStr, rest: &[OsString]) -> Option<Profile> {
+    if has_watch_or_info(rest) {
+        return None;
+    }
+    let parts = path_parts(entry);
+    if (path_ends_with(&parts, &["scripts", "build.ts"])
+        || path_ends_with(&parts, &["scripts", "build.mts"])
+        || path_ends_with(&parts, &["scripts", "build.cts"]))
+        && !rest.iter().any(is_hot_arg)
+    {
+        return Some(Profile::Build);
+    }
+    None
+}
+
+struct ParsedNode<'a> {
+    entry: Option<(&'a OsString, &'a [OsString])>,
+    run: Option<(&'a OsStr, &'a [OsString])>,
+    ts_runtime: bool,
+}
+
+fn parse_node_args(args: &[OsString]) -> Option<ParsedNode<'_>> {
+    let mut index = 0;
+    let mut ts_runtime = false;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            return Some(ParsedNode {
+                entry: args.get(index).map(|entry| (entry, &args[index + 1..])),
+                run: None,
+                ts_runtime,
+            });
+        }
+        if value == b"-" || !value.starts_with(b"-") {
+            return Some(ParsedNode {
+                entry: Some((arg, &args[index + 1..])),
+                run: None,
+                ts_runtime,
+            });
+        }
+        if is_watch_arg(arg)
+            || value.starts_with(b"--watch-")
+            || is_informational_arg(arg)
+            || flag_is(value, "-c")
+            || flag_is(value, "--check")
+            || flag_is(value, "-i")
+            || flag_is(value, "--interactive")
+            || flag_is(value, "--v8-options")
+            || is_eval_node_arg(arg)
+            || value == b"--test"
+            || value.starts_with(b"--test-")
+        {
+            return None;
+        }
+        if value == b"--run" {
+            let script = args.get(index + 1)?;
+            return Some(ParsedNode {
+                entry: None,
+                run: Some((script.as_os_str(), &args[index + 2..])),
+                ts_runtime,
+            });
+        }
+        if let Some(rest) = value.strip_prefix(b"--run=") {
+            if rest.is_empty() {
+                return None;
+            }
+            return Some(ParsedNode {
+                entry: None,
+                run: Some((OsStr::from_bytes(rest), &args[index + 1..])),
+                ts_runtime,
+            });
+        }
+        if let Some(step) = skip_value_option(args, index, NODE_VALUE_OPTIONS) {
+            if is_ts_runtime_option(value) && value_enables_ts_runtime(option_value(args, index)) {
+                ts_runtime = true;
+            }
+            index += step;
+            continue;
+        }
+        if flag_is(value, "--experimental-strip-types")
+            || value.starts_with(b"--experimental-strip-types=")
+            || flag_is(value, "--experimental-transform-types")
+            || value.starts_with(b"--experimental-transform-types=")
+        {
+            ts_runtime = true;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn classify_node(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    if args.iter().any(is_watch_arg) {
+        return None;
+    }
+    if let Some(profile) = adapters::profile("node", args) {
+        return Some(BuildMatch {
+            profile,
+            direct_node,
+            wrapper: false,
+        });
+    }
+    let parsed = parse_node_args(args)?;
+    if let Some((script, rest)) = parsed.run {
+        return Some(BuildMatch {
+            profile: classify_script(script, rest)?,
+            direct_node,
+            wrapper: false,
+        });
+    }
+    let (entry, rest) = parsed.entry?;
+    if matches!(base(entry), "tsc" | "tsc.js" | "tsc.cjs" | "tsc.mjs") {
+        return Some(BuildMatch {
+            profile: adapters::profile("tsc", rest)?,
+            direct_node,
+            wrapper: false,
+        });
+    }
+    if let Some(cli) = node_cli(entry.as_os_str()) {
+        let mut matched = match cli {
+            NodeCli::Pnpm => classify_pnpm(rest, direct_node, false, depth + 1)?,
+            NodeCli::Pnpx => classify_package_runner(rest, direct_node, depth + 1)?,
+            NodeCli::Npm => classify_npm(rest, direct_node, depth + 1)?,
+            NodeCli::Npx => classify_package_runner(rest, direct_node, depth + 1)?,
+            NodeCli::Yarn => classify_yarn(rest, direct_node, depth + 1)?,
+            NodeCli::Corepack => classify_corepack(rest, direct_node, depth + 1)?,
+            NodeCli::Tsx => classify_tsx(rest, direct_node, depth + 1)?,
+            NodeCli::TsNode => classify_ts_node(rest, direct_node, depth + 1)?,
+        };
+        matched.direct_node = direct_node;
+        return Some(matched);
+    }
+    if parsed.ts_runtime
+        && let Some(profile) = ts_script_profile(entry.as_os_str(), rest)
+    {
+        return Some(BuildMatch {
+            profile,
+            direct_node,
+            wrapper: false,
+        });
+    }
+    None
+}
+
+fn classify_pnpm(
+    args: &[OsString],
+    direct_node: bool,
+    wrapper: bool,
+    depth: u8,
+) -> Option<BuildMatch> {
+    if args.iter().any(is_long_watch_arg) {
+        return None;
+    }
+    if let Some(profile) = adapters::profile("pnpm", args) {
+        return Some(BuildMatch {
+            profile,
+            direct_node,
+            wrapper,
+        });
+    }
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" || value == b"-" {
+            return None;
+        }
+        if is_long_watch_arg(arg) || is_informational_arg(arg) {
+            return None;
+        }
+        if let Some(step) = skip_value_option(args, index, PNPM_VALUE_OPTIONS) {
+            index += step;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        if value == b"dlx" {
+            let mut matched = classify_package_runner(&args[index + 1..], direct_node, depth + 1)?;
+            matched.direct_node = direct_node;
+            matched.wrapper = true;
+            return Some(matched);
+        }
+        if value == b"exec" {
+            let mut rest = &args[index + 1..];
+            while rest.first().is_some_and(|arg| arg_bytes(arg) == b"--") {
+                rest = &rest[1..];
+            }
+            if rest
+                .first()
+                .is_some_and(|arg| arg_bytes(arg).starts_with(b"-"))
+            {
+                return None;
+            }
+            let mut matched = classify_invocation(rest, depth + 1)?;
+            matched.direct_node |= direct_node;
+            return Some(matched);
+        }
+        return None;
+    }
+    None
+}
+
+fn classify_package_runner(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            break;
+        }
+        if is_watch_arg(arg) || is_informational_arg(arg) {
+            return None;
+        }
+        if flag_is(value, "-c")
+            || flag_is(value, "--call")
+            || value.starts_with(b"--call=")
+            || flag_is(value, "--shell-mode")
+            || value.starts_with(b"--shell-mode=")
+        {
+            return None;
+        }
+        if let Some(step) = skip_value_option(args, index, RUNNER_VALUE_OPTIONS) {
+            index += step;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let mut matched = classify_invocation(args.get(index..)?, depth + 1)?;
+    matched.direct_node |= direct_node;
+    matched.wrapper = true;
+    Some(matched)
+}
+
+fn classify_npm(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            break;
+        }
+        if is_long_watch_arg(arg) || is_informational_arg(arg) {
+            return None;
+        }
+        if let Some(step) = skip_value_option(args, index, NPM_VALUE_OPTIONS) {
+            index += step;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let command = args.get(index)?;
+    let value = arg_bytes(command);
+    if value == b"run" || value == b"run-script" {
+        let mut script_index = index + 1;
+        while script_index < args.len() {
+            let arg = &args[script_index];
+            let script_value = arg_bytes(arg);
+            if script_value == b"--" {
+                script_index += 1;
+                continue;
+            }
+            if is_watch_arg(arg) || is_informational_arg(arg) {
+                return None;
+            }
+            if let Some(step) = skip_value_option(args, script_index, NPM_VALUE_OPTIONS) {
+                script_index += step;
+                continue;
+            }
+            if script_value.starts_with(b"-") {
+                script_index += 1;
+                continue;
+            }
+            break;
+        }
+        let script = args.get(script_index)?;
+        let profile = classify_script(script.as_os_str(), &args[script_index + 1..])?;
+        return Some(BuildMatch {
+            profile,
+            direct_node,
+            wrapper: true,
+        });
+    }
+    if value == b"exec" || value == b"x" {
+        let mut matched = classify_package_runner(&args[index + 1..], direct_node, depth + 1)?;
+        matched.direct_node |= direct_node;
+        matched.wrapper = true;
+        return Some(matched);
+    }
+    if value == b"test" || value == b"t" || value == b"tst" {
+        let profile = classify_script(command.as_os_str(), &args[index + 1..])?;
+        return Some(BuildMatch {
+            profile,
+            direct_node,
+            wrapper: true,
+        });
+    }
+    None
+}
+
+fn classify_yarn(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            break;
+        }
+        if is_long_watch_arg(arg) || is_informational_arg(arg) {
+            return None;
+        }
+        if let Some(step) = skip_value_option(args, index, YARN_VALUE_OPTIONS) {
+            index += step;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let command = args.get(index)?;
+    let value = arg_bytes(command);
+    if value == b"run" {
+        let mut script_index = index + 1;
+        while script_index < args.len() {
+            let arg = &args[script_index];
+            let script_value = arg_bytes(arg);
+            if script_value == b"--" {
+                script_index += 1;
+                continue;
+            }
+            if is_watch_arg(arg) || is_informational_arg(arg) {
+                return None;
+            }
+            if let Some(step) = skip_value_option(args, script_index, YARN_VALUE_OPTIONS) {
+                script_index += step;
+                continue;
+            }
+            if script_value.starts_with(b"-") {
+                script_index += 1;
+                continue;
+            }
+            break;
+        }
+        let script = args.get(script_index)?;
+        let profile = classify_script(script.as_os_str(), &args[script_index + 1..])?;
+        return Some(BuildMatch {
+            profile,
+            direct_node,
+            wrapper: true,
+        });
+    }
+    if value == b"exec" || value == b"dlx" {
+        let mut matched = classify_package_runner(&args[index + 1..], direct_node, depth + 1)?;
+        matched.direct_node |= direct_node;
+        matched.wrapper = true;
+        return Some(matched);
+    }
+    if value == b"node" {
+        let mut matched = classify_node(&args[index + 1..], direct_node, depth + 1)?;
+        matched.wrapper = true;
+        return Some(matched);
+    }
+    if let Some(mut matched) = classify_invocation(&args[index..], depth + 1) {
+        matched.direct_node |= direct_node;
+        matched.wrapper = true;
+        return Some(matched);
+    }
+    let profile = classify_script(command.as_os_str(), &args[index + 1..])?;
+    Some(BuildMatch {
+        profile,
+        direct_node,
+        wrapper: true,
     })
+}
+
+fn classify_js_entry(
+    args: &[OsString],
+    direct_node: bool,
+    wrapper: bool,
+    ts_capable: bool,
+    depth: u8,
+) -> Option<BuildMatch> {
+    let (entry, rest) = args.split_first()?;
+    if let Some(mut matched) = classify_invocation(args, depth + 1) {
+        matched.direct_node |= direct_node;
+        matched.wrapper |= wrapper;
+        return Some(matched);
+    }
+    if let Some(profile) = adapters::profile("node", args) {
+        return Some(BuildMatch {
+            profile,
+            direct_node,
+            wrapper,
+        });
+    }
+    if ts_capable && let Some(profile) = ts_script_profile(entry.as_os_str(), rest) {
+        return Some(BuildMatch {
+            profile,
+            direct_node,
+            wrapper,
+        });
+    }
+    let profile = classify_script(entry.as_os_str(), rest)?;
+    Some(BuildMatch {
+        profile,
+        direct_node,
+        wrapper,
+    })
+}
+
+fn classify_bun(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            break;
+        }
+        if is_watch_arg(arg) || is_hot_arg(arg) || is_informational_arg(arg) {
+            return None;
+        }
+        if let Some(step) = skip_value_option(args, index, BUN_VALUE_OPTIONS) {
+            index += step;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let command = args.get(index)?;
+    let value = arg_bytes(command);
+    if value == b"run" {
+        let mut entry_index = index + 1;
+        while entry_index < args.len() {
+            let arg = &args[entry_index];
+            let entry_value = arg_bytes(arg);
+            if entry_value == b"--" {
+                entry_index += 1;
+                continue;
+            }
+            if is_watch_arg(arg) || is_hot_arg(arg) || is_informational_arg(arg) {
+                return None;
+            }
+            if let Some(step) = skip_value_option(args, entry_index, BUN_RUN_VALUE_OPTIONS) {
+                entry_index += step;
+                continue;
+            }
+            if entry_value.starts_with(b"-") {
+                entry_index += 1;
+                continue;
+            }
+            break;
+        }
+        let mut matched =
+            classify_js_entry(args.get(entry_index..)?, direct_node, true, true, depth + 1)?;
+        matched.direct_node |= direct_node;
+        matched.wrapper = true;
+        return Some(matched);
+    }
+    if value == b"x" {
+        let mut matched = classify_package_runner(&args[index + 1..], direct_node, depth + 1)?;
+        matched.direct_node |= direct_node;
+        matched.wrapper = true;
+        return Some(matched);
+    }
+    if value == b"node" {
+        let mut matched = classify_node(&args[index + 1..], direct_node, depth + 1)?;
+        matched.wrapper = true;
+        return Some(matched);
+    }
+    if value == b"build" {
+        if args[index + 1..]
+            .iter()
+            .any(|arg| is_watch_arg(arg) || is_hot_arg(arg) || is_informational_arg(arg))
+        {
+            return None;
+        }
+        return Some(BuildMatch {
+            profile: Profile::Build,
+            direct_node,
+            wrapper: true,
+        });
+    }
+    if value == b"test" {
+        if args[index + 1..]
+            .iter()
+            .any(|arg| is_watch_arg(arg) || is_hot_arg(arg) || is_informational_arg(arg))
+        {
+            return None;
+        }
+        return Some(BuildMatch {
+            profile: Profile::Vitest,
+            direct_node,
+            wrapper: true,
+        });
+    }
+    let mut matched = classify_js_entry(args.get(index..)?, direct_node, true, true, depth + 1)?;
+    matched.direct_node |= direct_node;
+    matched.wrapper = true;
+    Some(matched)
+}
+
+fn classify_deno(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            break;
+        }
+        if is_informational_arg(arg) {
+            return None;
+        }
+        if let Some(step) = skip_value_option(args, index, DENO_GLOBAL_VALUE_OPTIONS) {
+            index += step;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let command = args.get(index)?;
+    let value = arg_bytes(command);
+    if value == b"run" {
+        let mut entry_index = index + 1;
+        while entry_index < args.len() {
+            let arg = &args[entry_index];
+            let entry_value = arg_bytes(arg);
+            if entry_value == b"--" {
+                entry_index += 1;
+                break;
+            }
+            if is_watch_arg(arg) || is_informational_arg(arg) {
+                return None;
+            }
+            if let Some(step) = skip_value_option(args, entry_index, DENO_RUN_VALUE_OPTIONS) {
+                entry_index += step;
+                continue;
+            }
+            if entry_value.starts_with(b"-") {
+                entry_index += 1;
+                continue;
+            }
+            break;
+        }
+        let mut matched =
+            classify_js_entry(args.get(entry_index..)?, direct_node, true, true, depth + 1)?;
+        matched.direct_node |= direct_node;
+        matched.wrapper = true;
+        return Some(matched);
+    }
+    if value == b"task" {
+        let mut script_index = index + 1;
+        while script_index < args.len() {
+            let arg = &args[script_index];
+            let script_value = arg_bytes(arg);
+            if script_value == b"--" {
+                script_index += 1;
+                continue;
+            }
+            if is_watch_arg(arg) || is_informational_arg(arg) {
+                return None;
+            }
+            if let Some(step) = skip_value_option(args, script_index, DENO_TASK_VALUE_OPTIONS) {
+                script_index += step;
+                continue;
+            }
+            if script_value.starts_with(b"-") {
+                script_index += 1;
+                continue;
+            }
+            break;
+        }
+        let script = args.get(script_index)?;
+        let profile = classify_script(script.as_os_str(), &args[script_index + 1..])?;
+        return Some(BuildMatch {
+            profile,
+            direct_node,
+            wrapper: true,
+        });
+    }
+    if value == b"test" {
+        if args[index + 1..]
+            .iter()
+            .any(|arg| is_watch_arg(arg) || is_informational_arg(arg))
+        {
+            return None;
+        }
+        return Some(BuildMatch {
+            profile: Profile::Vitest,
+            direct_node,
+            wrapper: true,
+        });
+    }
+    if value == b"compile" || value == b"bundle" {
+        if args[index + 1..]
+            .iter()
+            .any(|arg| is_watch_arg(arg) || is_hot_arg(arg) || is_informational_arg(arg))
+        {
+            return None;
+        }
+        return Some(BuildMatch {
+            profile: Profile::Build,
+            direct_node,
+            wrapper: true,
+        });
+    }
+    None
+}
+
+fn classify_ts_runner(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            break;
+        }
+        if value == b"watch"
+            || is_watch_arg(arg)
+            || is_hot_arg(arg)
+            || is_informational_arg(arg)
+            || is_eval_node_arg(arg)
+            || flag_is(value, "--test")
+            || value.starts_with(b"--test-")
+            || flag_is(value, "--check")
+            || flag_is(value, "-c")
+            || flag_is(value, "-i")
+            || flag_is(value, "--interactive")
+        {
+            return None;
+        }
+        if let Some(step) = skip_value_option(args, index, TS_RUNNER_VALUE_OPTIONS) {
+            index += step;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let mut matched = classify_js_entry(args.get(index..)?, direct_node, true, true, depth + 1)?;
+    matched.direct_node |= direct_node;
+    matched.wrapper = true;
+    Some(matched)
+}
+
+fn classify_tsx(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    classify_ts_runner(args, direct_node, depth)
+}
+
+fn classify_ts_node(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    classify_ts_runner(args, direct_node, depth)
+}
+
+fn classify_corepack(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            break;
+        }
+        if is_informational_arg(arg) {
+            return None;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let command = args.get(index)?;
+    let name = arg_bytes(command);
+    let base_name = name.split(|byte| *byte == b'@').next().unwrap_or(name);
+    let mut matched = match base_name {
+        b"pnpm" => classify_pnpm(&args[index + 1..], direct_node, true, depth + 1)?,
+        b"pnpx" => classify_package_runner(&args[index + 1..], direct_node, depth + 1)?,
+        b"npm" => classify_npm(&args[index + 1..], direct_node, depth + 1)?,
+        b"npx" => classify_package_runner(&args[index + 1..], direct_node, depth + 1)?,
+        b"yarn" => classify_yarn(&args[index + 1..], direct_node, depth + 1)?,
+        _ => return None,
+    };
+    matched.direct_node |= direct_node;
+    matched.wrapper = true;
+    Some(matched)
+}
+
+fn classify_wrapped(
+    args: &[OsString],
+    direct_node: bool,
+    depth: u8,
+    value_options: &[&str],
+) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            break;
+        }
+        if is_watch_arg(arg) || is_informational_arg(arg) {
+            return None;
+        }
+        if let Some(step) = skip_value_option(args, index, value_options) {
+            index += step;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let mut matched = classify_invocation(args.get(index..)?, depth + 1)?;
+    matched.direct_node |= direct_node;
+    matched.wrapper = true;
+    Some(matched)
+}
+
+fn classify_env(args: &[OsString], depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = arg_bytes(arg);
+        if value == b"--" {
+            index += 1;
+            break;
+        }
+        if value == b"-i"
+            || value == b"--ignore-environment"
+            || value == b"-0"
+            || value == b"--null"
+            || value == b"-v"
+            || value == b"--debug"
+        {
+            index += 1;
+            continue;
+        }
+        if value == b"-u" || value == b"--unset" || value == b"-C" || value == b"--chdir" {
+            index += 2;
+            continue;
+        }
+        if value.starts_with(b"--unset=")
+            || value.starts_with(b"--chdir=")
+            || (value.starts_with(b"-u") && value.len() > 2)
+            || (value.starts_with(b"-C") && value.len() > 2)
+        {
+            index += 1;
+            continue;
+        }
+        if value == b"-S"
+            || value.starts_with(b"-S")
+            || value == b"--split-string"
+            || value.starts_with(b"--split-string=")
+        {
+            return None;
+        }
+        if value.contains(&b'=') {
+            index += 1;
+            continue;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    classify_invocation(args.get(index..)?, depth + 1)
+}
+
+fn classify_volta(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let value = arg_bytes(&args[index]);
+        if value == b"--" {
+            break;
+        }
+        if value == b"run" {
+            return classify_wrapped(&args[index + 1..], direct_node, depth, VOLTA_VALUE_OPTIONS);
+        }
+        if is_informational_arg(&args[index]) {
+            return None;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn classify_mise(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let value = arg_bytes(&args[index]);
+        if value == b"exec" || value == b"x" {
+            return classify_wrapped(&args[index + 1..], direct_node, depth, MISE_VALUE_OPTIONS);
+        }
+        if is_informational_arg(&args[index]) {
+            return None;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn classify_asdf(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let value = arg_bytes(&args[index]);
+        if value == b"exec" {
+            return classify_wrapped(&args[index + 1..], direct_node, depth, ASDF_VALUE_OPTIONS);
+        }
+        if is_informational_arg(&args[index]) {
+            return None;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn classify_fnm(args: &[OsString], direct_node: bool, depth: u8) -> Option<BuildMatch> {
+    let mut index = 0;
+    while index < args.len() {
+        let value = arg_bytes(&args[index]);
+        if value == b"exec" {
+            return classify_wrapped(&args[index + 1..], direct_node, depth, FNM_VALUE_OPTIONS);
+        }
+        if is_informational_arg(&args[index]) {
+            return None;
+        }
+        if value.starts_with(b"-") {
+            index += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn classify_invocation(argv: &[OsString], depth: u8) -> Option<BuildMatch> {
+    if depth >= MAX_CLASSIFY_DEPTH {
+        return None;
+    }
+    let (tool, args) = argv.split_first()?;
+    let name = base(tool);
+    match name {
+        "node" | "nodejs" => classify_node(args, true, depth),
+        "pnpm" => classify_pnpm(args, false, false, depth),
+        "npx" | "pnpx" | "bunx" => classify_package_runner(args, false, depth),
+        "npm" => classify_npm(args, false, depth),
+        "yarn" => classify_yarn(args, false, depth),
+        "bun" => classify_bun(args, false, depth),
+        "deno" => classify_deno(args, false, depth),
+        "tsx" | "tsx-esm" => classify_tsx(args, false, depth),
+        "ts-node" | "ts-node-esm" => classify_ts_node(args, false, depth),
+        "corepack" => classify_corepack(args, false, depth),
+        "env" => classify_env(args, depth),
+        "volta" => classify_volta(args, false, depth),
+        "mise" | "rtx" => classify_mise(args, false, depth),
+        "asdf" => classify_asdf(args, false, depth),
+        "fnm" => classify_fnm(args, false, depth),
+        "nodemon" | "tsc-watch" | "ts-node-dev" | "chokidar" | "onchange" | "watch" => None,
+        _ => {
+            if matches!(name, "tsc" | "vite" | "vitest") && args.iter().any(is_watch_arg) {
+                return None;
+            }
+            adapters::profile(name, args).map(|profile| BuildMatch {
+                profile,
+                direct_node: false,
+                wrapper: false,
+            })
+        }
+    }
+}
+
+fn build_profile(argv: &[OsString]) -> Option<BuildMatch> {
+    classify_invocation(argv, 0)
 }
 fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[u8]>) -> Process {
     let agent = agent_name(argv);
@@ -186,6 +1510,92 @@ impl Scan {
         (id, covered)
     }
 }
+struct AgentCoverage {
+    path: &'static str,
+    herdr: &'static str,
+    processes: u32,
+}
+
+fn path_rank(path: &str) -> u8 {
+    match path {
+        "broken" => 5,
+        "missing" => 4,
+        "unknown" => 3,
+        "partial" => 2,
+        "covered" => 1,
+        _ => 3,
+    }
+}
+
+fn worse_path(current: &'static str, next: &'static str) -> &'static str {
+    if path_rank(next) > path_rank(current) {
+        next
+    } else {
+        current
+    }
+}
+
+fn combine_herdr(current: &'static str, next: &'static str) -> &'static str {
+    if current == "yes" || next == "yes" {
+        "yes"
+    } else if current == "no" || next == "no" {
+        "no"
+    } else {
+        "unknown"
+    }
+}
+
+fn is_path_gap(path: &str) -> bool {
+    path != "covered"
+}
+
+fn path_gap_action(agent: &str, path: &str) -> String {
+    match path {
+        "broken" => format!(
+            "Repair managed shims with puffkip shims enable standard --yes, then start new {agent} sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent}."
+        ),
+        "missing" => format!(
+            "Enable standard shims with puffkip shims enable standard --yes, then start new {agent} sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent} and verify command -v pnpm in the child shell."
+        ),
+        _ => format!(
+            "Verify pnpm coverage in a new {agent} child with command -v pnpm, then start sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent} after enabling standard shims."
+        ),
+    }
+}
+
+const DIRECT_NODE_ACTION: [&str; 2] = [
+    "Direct Node build observed outside Standard shims.",
+    "Use puffkip shims enable extended --yes to add the node shim, or wrap the build with puffkip run -- node ...; verify command -v node and command -v pnpm in the child shell.",
+];
+
+const WRAPPER_ACTION: &str = "JS runtime wrapper build observed outside Standard shims. Launch new agents with puffkip agent or puffkip herdr run and enable standard shims, or wrap the build explicitly with puffkip run.";
+const UNATTRIBUTED_ACTION: &str = "External build has no observed agent ancestor. Start agent sessions with puffkip agent or puffkip herdr run so children inherit verified PATH coverage, or wrap the build with puffkip run.";
+const SCAN_ACTION: &str = "Process scan is incomplete; some builds may be outside observed coverage. Rerun puffkip doctor, let existing work finish, and wrap new builds with puffkip run.";
+
+fn direct_node_action() -> String {
+    format!("{} {}", DIRECT_NODE_ACTION[0], DIRECT_NODE_ACTION[1])
+}
+
+fn agent_remediation(agent: &str, path: &str, direct: bool, wrapper: bool) -> String {
+    let mut action = if is_path_gap(path) {
+        path_gap_action(agent, path)
+    } else {
+        format!(
+            "No path gap observed for {agent}; keep starting new sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent}."
+        )
+    };
+    if direct {
+        action.push(' ');
+        action.push_str(DIRECT_NODE_ACTION[0]);
+        action.push(' ');
+        action.push_str(DIRECT_NODE_ACTION[1]);
+    }
+    if wrapper {
+        action.push_str(" Launch JS runtime wrappers through puffkip agent or puffkip herdr run so child tools use verified shims.");
+    }
+    action
+}
+
 fn analyze(
     rows: Vec<Process>,
     managed: &[Identity],
@@ -195,7 +1605,8 @@ fn analyze(
     let mut agents = Vec::new();
     let mut builds = BTreeMap::new();
     let mut uncertain = 0usize;
-    let mut lost = std::collections::BTreeSet::new();
+    let mut lost = BTreeSet::new();
+    let mut tree_gaps: BTreeMap<(u32, &'static str), (bool, bool)> = BTreeMap::new();
     'row: for p in rows.values() {
         if p.agent.is_none() && p.build.is_none() {
             continue;
@@ -256,11 +1667,16 @@ fn analyze(
             }
             // Sum RSS only for matched processes in the same build tree.
             let (_, _, rss) = builds.entry(top.id.pid).or_insert((
-                top.build.unwrap_or(profile),
+                top.build.unwrap_or(profile).profile,
                 owner,
                 Some(0u64),
             ));
             *rss = rss.and_then(|total| total.checked_add(p.rss?));
+            let gap = tree_gaps
+                .entry((top.id.pid, owner))
+                .or_insert((false, false));
+            gap.0 |= profile.direct_node;
+            gap.1 |= profile.wrapper;
         }
     }
     partial |= builds.len() > 64 || agents.len() > 64;
@@ -269,6 +1685,38 @@ fn analyze(
     } else {
         builds.len().to_string()
     };
+    let mut summaries: BTreeMap<&'static str, AgentCoverage> = BTreeMap::new();
+    for (_, agent, path, herdr) in &agents {
+        let agent = *agent;
+        let path = *path;
+        let herdr = *herdr;
+        summaries
+            .entry(agent)
+            .and_modify(|coverage| {
+                coverage.path = worse_path(coverage.path, path);
+                coverage.herdr = combine_herdr(coverage.herdr, herdr);
+                coverage.processes = coverage.processes.saturating_add(1);
+            })
+            .or_insert(AgentCoverage {
+                path,
+                herdr,
+                processes: 1,
+            });
+    }
+    let mut direct_gaps: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut wrapper_gaps: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for (key, (direct, wrapper)) in &tree_gaps {
+        let owner = key.1;
+        if *direct {
+            *direct_gaps.entry(owner).or_default() += 1;
+        }
+        if *wrapper {
+            *wrapper_gaps.entry(owner).or_default() += 1;
+        }
+    }
+    let unattributed = builds.values().filter(|build| build.1 == "unknown").count();
+    let direct_total: usize = direct_gaps.values().sum();
+    let wrapper_total: usize = wrapper_gaps.values().sum();
     let mut out = vec![
         format!(
             "process_scan={}",
@@ -285,8 +1733,8 @@ fn analyze(
             agent
         )
     }));
-    for (pid, agent, path, herdr) in agents.into_iter().take(64) {
-        if lost.contains(&pid) && path == "covered" {
+    for (pid, agent, path, herdr) in agents.iter().take(64) {
+        if lost.contains(pid) && *path == "covered" {
             out.push(format!("warning=child_path_lost agent={agent}"));
             out.push(format!(
                 "agent={agent} path=broken herdr={herdr} launch_path=covered"
@@ -303,6 +1751,108 @@ fn analyze(
     if !builds.is_empty() {
         out.push("external_action=Check child PATH and start new agents with puffkip agent or puffkip herdr run. Let existing work finish.".into());
     }
+    let mut gap_lines = 0usize;
+    for (agent, coverage) in &summaries {
+        let has_path_gap = is_path_gap(coverage.path);
+        let direct = direct_gaps.get(agent).copied().unwrap_or(0);
+        let wrapper = wrapper_gaps.get(agent).copied().unwrap_or(0);
+        let mut names = Vec::new();
+        if has_path_gap {
+            names.push("agent_path");
+        }
+        if direct > 0 {
+            names.push("direct_node");
+        }
+        if wrapper > 0 {
+            names.push("runtime_wrapper");
+        }
+        let gaps = if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(",")
+        };
+        out.push(format!(
+            "agent_action={agent} path={} herdr={} processes={} gaps={} action={}",
+            coverage.path,
+            coverage.herdr,
+            coverage.processes,
+            gaps,
+            agent_remediation(agent, coverage.path, direct > 0, wrapper > 0)
+        ));
+        if has_path_gap {
+            gap_lines += 1;
+            out.push(format!(
+                "coverage_gap=agent_path agent={agent} path={} herdr={} action={}",
+                coverage.path,
+                coverage.herdr,
+                path_gap_action(agent, coverage.path)
+            ));
+        }
+        if direct > 0 {
+            gap_lines += 1;
+            out.push(format!(
+                "coverage_gap=direct_node agent={agent} trees={direct} action={}",
+                direct_node_action()
+            ));
+        }
+        if wrapper > 0 {
+            gap_lines += 1;
+            out.push(format!(
+                "coverage_gap=runtime_wrapper agent={agent} trees={wrapper} action={WRAPPER_ACTION}"
+            ));
+        }
+    }
+    for (agent, direct) in &direct_gaps {
+        if summaries.contains_key(agent) {
+            continue;
+        }
+        gap_lines += 1;
+        out.push(format!(
+            "coverage_gap=direct_node agent={agent} trees={direct} action={}",
+            direct_node_action()
+        ));
+    }
+    for (agent, wrapper) in &wrapper_gaps {
+        if summaries.contains_key(agent) {
+            continue;
+        }
+        gap_lines += 1;
+        out.push(format!(
+            "coverage_gap=runtime_wrapper agent={agent} trees={wrapper} action={WRAPPER_ACTION}"
+        ));
+    }
+    if unattributed > 0 {
+        gap_lines += 1;
+        out.push(format!(
+            "coverage_gap=unattributed_build processes={unattributed} action={UNATTRIBUTED_ACTION}"
+        ));
+    }
+    if partial {
+        gap_lines += 1;
+        out.push(format!(
+            "coverage_gap=process_scan status=partial action={SCAN_ACTION}"
+        ));
+    }
+    if gap_lines == 0 {
+        out.push("coverage_gap=none".into());
+    }
+    let covered = summaries
+        .values()
+        .filter(|coverage| coverage.path == "covered")
+        .count();
+    let missing = summaries
+        .values()
+        .filter(|coverage| coverage.path == "missing")
+        .count();
+    let broken = summaries
+        .values()
+        .filter(|coverage| coverage.path == "broken")
+        .count();
+    let unknown = summaries.len().saturating_sub(covered + missing + broken);
+    out.push(format!(
+        "coverage_summary=agents={} covered={covered} missing={missing} broken={broken} unknown={unknown} direct_node={direct_total} runtime_wrapper={wrapper_total} unattributed={unattributed} gap_lines={gap_lines}",
+        summaries.len()
+    ));
     (out, root)
 }
 
@@ -374,7 +1924,11 @@ mod tests {
             },
             rss: Some(50),
             agent: None,
-            build: Some(crate::calibration::Profile::Tsc),
+            build: Some(BuildMatch {
+                profile: Profile::Tsc,
+                direct_node: false,
+                wrapper: false,
+            }),
             path: "unknown",
             herdr: "unknown",
         };
@@ -401,5 +1955,458 @@ mod tests {
     fn old_daemon_and_incomplete_scan_are_not_zero() {
         assert_eq!(report(|| None), unknown());
         assert!(summarize(vec![], &[], true).contains(&"external_builds=unknown".to_owned()));
+    }
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    fn classified(items: &[&str]) -> Option<(Profile, bool, bool)> {
+        build_profile(&os_args(items))
+            .map(|matched| (matched.profile, matched.direct_node, matched.wrapper))
+    }
+
+    #[test]
+    fn classifies_explicit_node_pnpm_and_js_runtime_wrappers() {
+        use Profile::{Build, Tsc, Vite, Vitest};
+        let cases: &[(&[&str], Profile, bool, bool)] = &[
+            (
+                &[
+                    "node",
+                    "--require",
+                    "./hook.js",
+                    "/opt/pnpm/bin/pnpm.cjs",
+                    "--filter",
+                    "web",
+                    "build",
+                ],
+                Build,
+                true,
+                false,
+            ),
+            (
+                &["node", "/opt/pnpm/bin/pnpm.cjs", "exec", "tsc", "-b"],
+                Tsc,
+                true,
+                false,
+            ),
+            (
+                &["node", "/opt/npm/bin/npm-cli.js", "run", "typecheck"],
+                Tsc,
+                true,
+                true,
+            ),
+            (
+                &[
+                    "node",
+                    "/opt/npm/bin/npx-cli.js",
+                    "--yes",
+                    "--package",
+                    "typescript",
+                    "tsc",
+                    "-b",
+                ],
+                Tsc,
+                true,
+                true,
+            ),
+            (
+                &["node", "/opt/yarn/bin/yarn.js", "vitest", "run"],
+                Vitest,
+                true,
+                true,
+            ),
+            (
+                &["node", "/opt/corepack/dist/corepack.js", "pnpm", "build"],
+                Build,
+                true,
+                true,
+            ),
+            (
+                &["node", "/opt/tsx/dist/cli.mjs", "scripts/build.ts"],
+                Build,
+                true,
+                true,
+            ),
+            (&["node", "--run", "build"], Build, true, false),
+            (&["node", "--run=typecheck"], Tsc, true, false),
+            (
+                &["node", "--experimental-strip-types", "scripts/build.ts"],
+                Build,
+                true,
+                false,
+            ),
+            (
+                &["node", "--import", "tsx", "scripts/build.ts"],
+                Build,
+                true,
+                false,
+            ),
+            (
+                &["npx", "--yes", "--package=typescript", "tsc", "-b"],
+                Tsc,
+                false,
+                true,
+            ),
+            (&["npm", "exec", "--", "vite", "build"], Vite, false, true),
+            (&["npm", "run", "test"], Vitest, false, true),
+            (&["yarn", "build"], Build, false, true),
+            (&["yarn", "dlx", "vitest", "--run"], Vitest, false, true),
+            (&["pnpm", "dlx", "tsc", "-b"], Tsc, false, true),
+            (
+                &["pnpm", "exec", "tsx", "scripts/build.ts"],
+                Build,
+                false,
+                true,
+            ),
+            (
+                &["pnpm", "exec", "--", "ts-node", "scripts/build.ts"],
+                Build,
+                false,
+                true,
+            ),
+            (
+                &["pnpm", "exec", "node", "--run", "build"],
+                Build,
+                true,
+                false,
+            ),
+            (&["corepack", "pnpm", "typecheck"], Tsc, false, true),
+            (&["bun", "run", "build"], Build, false, true),
+            (&["bun", "scripts/build.ts"], Build, false, true),
+            (&["deno", "task", "test"], Vitest, false, true),
+            (
+                &["deno", "run", "-A", "scripts/build.js"],
+                Build,
+                false,
+                true,
+            ),
+            (&["tsx", "scripts/build.ts"], Build, false, true),
+            (&["ts-node", "-T", "scripts/typecheck.ts"], Tsc, false, true),
+            (
+                &[
+                    "/usr/bin/env",
+                    "-i",
+                    "PATH=/bin",
+                    "node",
+                    "scripts/build.js",
+                ],
+                Build,
+                true,
+                false,
+            ),
+            (
+                &["volta", "run", "--node", "22", "node", "scripts/build.js"],
+                Build,
+                true,
+                true,
+            ),
+            (&["pnpm", "build"], Build, false, false),
+            (&["pnpm", "-w", "build"], Build, false, false),
+            (&["tsc", "-b"], Tsc, false, false),
+        ];
+        for (items, profile, direct_node, wrapper) in cases {
+            assert_eq!(
+                classified(items),
+                Some((*profile, *direct_node, *wrapper)),
+                "{items:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_js_watchers_and_non_build_wrapper_commands() {
+        for items in [
+            &["node", "--watch", "scripts/build.js"][..],
+            &["node", "--run", "build", "--watch"],
+            &["node", "--watch", "/opt/pnpm/bin/pnpm.cjs", "build"],
+            &["node", "scripts/build.js", "--watchAll"],
+            &["node", "scripts/build.js", "--watch-path", "src"],
+            &["npx", "vite", "build", "--watch"],
+            &["npx", "--watch", "tsc"],
+            &["npm", "run", "build", "--watch"],
+            &["npm", "run", "--watch", "build"],
+            &["npm", "run", "build", "--watchAll"],
+            &["pnpm", "build", "--watch"],
+            &["pnpm", "--watchAll", "build"],
+            &["pnpm", "dlx", "vitest", "--run", "--watch"],
+            &["yarn", "build", "--watch"],
+            &["yarn", "build", "--watch-all"],
+            &["yarn", "tsc", "-b", "--watch"],
+            &["tsc", "-b", "--watchAll"],
+            &["bun", "--watch", "build"],
+            &["bun", "run", "build", "--watch"],
+            &["bun", "build", "--watch"],
+            &["deno", "run", "--watch", "scripts/build.js"],
+            &["deno", "task", "build", "--watch"],
+            &["tsx", "watch", "scripts/build.ts"],
+            &["tsx", "--watch", "scripts/build.ts"],
+            &["ts-node", "--watch", "scripts/build.ts"],
+            &["nodemon", "scripts/build.js"],
+            &["ts-node-dev", "scripts/build.ts"],
+            &["vitest", "--run", "--watch"],
+            &["node", "--test", "scripts/build.js"],
+            &["node", "-e", "require('typescript')"],
+            &["node", "--version"],
+            &["npx", "tsc", "--version"],
+            &["npm", "install"],
+            &["pnpm", "install"],
+            &["bun", "--version"],
+            &["bun", "install"],
+            &["deno", "eval", "x"],
+            &["tsx", "-e", "x"],
+            &["tsx", "--help"],
+            &["node", "--run", "dev"],
+            &["tsx", "scripts/deploy.ts"],
+        ] {
+            assert_eq!(classified(items), None, "{items:?}");
+        }
+    }
+
+    fn synthetic_row(
+        pid: u32,
+        parent: u32,
+        started: u64,
+        agent: Option<&'static str>,
+        path: &'static str,
+        herdr: &'static str,
+        build: Option<BuildMatch>,
+    ) -> Process {
+        Process {
+            id: Identity {
+                pid,
+                parent,
+                started,
+                boot: "example".into(),
+                group: pid,
+            },
+            build,
+            agent,
+            path,
+            herdr,
+            rss: Some(128),
+        }
+    }
+
+    fn tool_build(profile: Profile) -> BuildMatch {
+        BuildMatch {
+            profile,
+            direct_node: false,
+            wrapper: false,
+        }
+    }
+
+    fn node_build(profile: Profile) -> BuildMatch {
+        BuildMatch {
+            profile,
+            direct_node: true,
+            wrapper: false,
+        }
+    }
+
+    fn wrapper_build(profile: Profile) -> BuildMatch {
+        BuildMatch {
+            profile,
+            direct_node: false,
+            wrapper: true,
+        }
+    }
+
+    #[test]
+    fn doctor_reports_per_agent_actions_and_privacy_safe_gap_summary() {
+        let rows = vec![
+            synthetic_row(10, 1, 1, Some("claude"), "covered", "yes", None),
+            synthetic_row(
+                11,
+                10,
+                2,
+                None,
+                "covered",
+                "unknown",
+                Some(node_build(Profile::Build)),
+            ),
+            synthetic_row(12, 1, 1, Some("codex"), "missing", "no", None),
+            synthetic_row(
+                13,
+                12,
+                2,
+                None,
+                "missing",
+                "unknown",
+                Some(wrapper_build(Profile::Vitest)),
+            ),
+            synthetic_row(14, 1, 1, Some("agy"), "broken", "unknown", None),
+            synthetic_row(
+                15,
+                1,
+                1,
+                None,
+                "unknown",
+                "unknown",
+                Some(tool_build(Profile::Tsc)),
+            ),
+        ];
+        let lines = summarize(rows, &[], false);
+        assert!(lines.contains(&"external_builds=3".to_owned()));
+        assert!(lines.contains(&"agent=claude path=covered herdr=yes".to_owned()));
+        assert!(lines.contains(&"agent=codex path=missing herdr=no".to_owned()));
+        assert!(lines.contains(&"agent=agy path=broken herdr=unknown".to_owned()));
+        assert!(lines.iter().any(|line| {
+            line.starts_with(
+                "agent_action=agy path=broken herdr=unknown processes=1 gaps=agent_path action=",
+            ) && line.contains("Repair managed shims")
+        }));
+        assert!(lines.iter().any(|line| {
+            line.starts_with(
+                "agent_action=claude path=covered herdr=yes processes=1 gaps=direct_node action=",
+            ) && line.contains("No path gap observed for claude")
+                && line.contains("extended --yes")
+        }));
+        assert!(lines.iter().any(|line| {
+            line.starts_with("agent_action=codex path=missing herdr=no processes=1 gaps=agent_path,runtime_wrapper action=")
+                && line.contains("Enable standard shims")
+                && line.contains("Launch JS runtime wrappers")
+        }));
+        let direct = lines
+            .iter()
+            .find(|line| line.starts_with("coverage_gap=direct_node agent=claude trees=1"))
+            .expect("direct node gap");
+        assert!(direct.contains("Standard shims"));
+        assert!(direct.contains("puffkip shims enable extended --yes"));
+        assert!(direct.contains("puffkip run -- node ..."));
+        assert!(direct.contains("command -v node and command -v pnpm"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("coverage_gap=agent_path agent=agy path=broken"))
+        );
+        assert!(
+            lines.iter().any(|line| {
+                line.starts_with("coverage_gap=agent_path agent=codex path=missing")
+            })
+        );
+        assert!(lines.iter().any(|line| {
+            line.starts_with("coverage_gap=runtime_wrapper agent=codex trees=1")
+                && line.contains("wrap the build explicitly with puffkip run")
+        }));
+        assert!(lines.iter().any(|line| {
+            line.starts_with("coverage_gap=unattributed_build processes=1")
+                && line.contains("puffkip agent or puffkip herdr run")
+        }));
+        assert!(lines.contains(
+            &"coverage_summary=agents=3 covered=1 missing=1 broken=1 unknown=0 direct_node=1 runtime_wrapper=1 unattributed=1 gap_lines=5".to_owned()
+        ));
+        for line in lines.iter().filter(|line| {
+            line.starts_with("agent_action=")
+                || line.starts_with("coverage_gap=")
+                || line.starts_with("coverage_summary=")
+        }) {
+            assert!(!line.contains('/'), "raw path leaked: {line}");
+            assert!(!line.contains("secret"), "argv leaked: {line}");
+        }
+    }
+
+    #[test]
+    fn clean_agent_path_and_managed_wrapper_descendants_are_not_external_gaps() {
+        let clean = vec![
+            synthetic_row(10, 1, 1, Some("claude"), "covered", "yes", None),
+            synthetic_row(
+                11,
+                10,
+                2,
+                None,
+                "covered",
+                "unknown",
+                Some(tool_build(Profile::Tsc)),
+            ),
+        ];
+        let lines = summarize(clean, &[], false);
+        assert!(lines.contains(&"external_builds=1".to_owned()));
+        assert!(lines.contains(&"coverage_gap=none".to_owned()));
+        assert!(lines.iter().any(|line| {
+            line.starts_with(
+                "agent_action=claude path=covered herdr=yes processes=1 gaps=none action=",
+            )
+        }));
+        assert!(lines.contains(
+            &"coverage_summary=agents=1 covered=1 missing=0 broken=0 unknown=0 direct_node=0 runtime_wrapper=0 unattributed=0 gap_lines=0".to_owned()
+        ));
+
+        let managed_root = Identity {
+            pid: 2,
+            parent: 1,
+            started: 1,
+            boot: "example".into(),
+            group: 2,
+        };
+        let reused_root = Identity {
+            pid: 4,
+            parent: 1,
+            started: 5,
+            boot: "example".into(),
+            group: 4,
+        };
+        let mut reused_child = synthetic_row(
+            5,
+            1,
+            6,
+            None,
+            "missing",
+            "unknown",
+            Some(node_build(Profile::Tsc)),
+        );
+        reused_child.id.group = 4;
+        let rows = vec![
+            synthetic_row(2, 1, 1, Some("opencode"), "covered", "yes", None),
+            synthetic_row(
+                3,
+                2,
+                2,
+                None,
+                "covered",
+                "unknown",
+                Some(node_build(Profile::Build)),
+            ),
+            reused_child,
+            synthetic_row(
+                7,
+                1,
+                7,
+                None,
+                "covered",
+                "unknown",
+                Some(node_build(Profile::Build)),
+            ),
+        ];
+        let managed = [managed_root, reused_root];
+        let lines = summarize(rows, &managed, false);
+        assert!(lines.contains(&"external_builds=1".to_owned()));
+        assert!(!lines.iter().any(|line| line.contains("agent=opencode")));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("agent_action=opencode"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| { line.starts_with("coverage_gap=direct_node agent=unknown trees=1") })
+        );
+        assert!(lines.iter().any(|line| {
+            line.starts_with("coverage_gap=unattributed_build processes=1 action=")
+        }));
+    }
+
+    #[test]
+    fn partial_scan_adds_an_explicit_coverage_gap() {
+        let lines = summarize(vec![], &[], true);
+        assert!(lines.contains(&"external_builds=unknown".to_owned()));
+        assert!(lines.iter().any(|line| {
+            line.starts_with("coverage_gap=process_scan status=partial")
+                && line.contains("Rerun puffkip doctor")
+        }));
+        assert!(lines.contains(
+            &"coverage_summary=agents=0 covered=0 missing=0 broken=0 unknown=0 direct_node=0 runtime_wrapper=0 unattributed=0 gap_lines=1".to_owned()
+        ));
     }
 }

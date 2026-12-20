@@ -94,6 +94,17 @@ Show submission evidence on the main dashboard. Support preview, naming
 and removal by ticket with [local names](INTEGRATIONS.md#local-names).
 Keep names out of machine output and admission logic.
 
+## R30–R34 · Adaptive sizing and visibility
+
+* R30 sets the initial reservation using static hardware and slot limits.
+* R31 uses early evidence from this project and host in Reduce mode.
+  See [project reductions](CALIBRATION.md#project-reductions).
+* R32 identifies external JavaScript builds and per-agent coverage gaps.
+* R33 records queue, grant and completion times, cancellation reasons and
+  bounded blocker history for each retained ticket.
+* R34 shows wait percentiles and measured concurrency in the CLI and TUI.
+  See [history and coverage](OPERATIONS.md#history-and-coverage).
+
 # Implementation ledger
 
 Start each round from the previous accepted milestone. Record tests, platform, evidence and unresolved limitations for each. Check off only verified behavior.
@@ -378,3 +389,25 @@ The test checks the corresponding confidence and unchanged submission record.
 The grouped PTY suite and detached server regression also passed on both hosts.
 Local Rust checks passed 597 unit and 52 integration tests, formatting and
 Clippy with warnings denied. Tests used synthetic origins and temporary homes.
+
+## R28–R29 release verification
+
+The detached Vite fixture exposed a race in macOS CI when an exit message
+arrived before a child group stopped. Retain the reservation and recheck
+for up to three seconds, then return an explicit error and keep uncertain
+ownership. [Both CI platforms](https://github.com/scastanoh21/puffkip/actions/runs/50573815392)
+passed, including a parent-first exit fixture. Verified the three native
+archives and the [0.12.0 release](https://github.com/scastanoh21/puffkip/releases/tag/v0.12.0).
+Local upgrades on Apple Silicon and Linux x86_64 retained policy, integration
+settings, existing tickets and events. SQLite integrity checks passed.
+
+## R30–R34 verification
+
+Use `cargo test --locked --workspace` for reservation floors, early history,
+wrapper classification, managed exclusions, cancellation, legacy migration
+and clipped concurrency. The local protocol suite checks a disconnected
+waiter and a requested cancellation independently. Run
+`python3 -B scripts/test_performance.py target/debug/puffkip` for the
+isolated adaptive plan, explicit override, learning off, terminal toggle
+and SQLite fixtures with two overlapping jobs. The history starts on
+upgrade. Earlier tickets do not contribute invented timing data.

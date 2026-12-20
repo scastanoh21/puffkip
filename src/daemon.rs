@@ -145,6 +145,13 @@ impl Queue {
     }
 
     fn handle(&mut self, mut socket: UnixStream, peer: u32, request: Request) -> io::Result<()> {
+        let capacity = self
+            .reading
+            .sample
+            .filter(|_| self.config.adaptive && !self.reading.degraded)
+            .map(|s| s.total);
+        self.book
+            .capacity(capacity, self.margin, self.config.max_active);
         let jobs = &self.state.jobs;
         let reply = match request {
             Request::Settings(command) => match self.settings(command) {
@@ -264,7 +271,7 @@ impl Queue {
                     ) {
                         self.streams.insert(i, socket);
                     } else {
-                        self.state.transition(i, Phase::Cancelled)?;
+                        self.state.cancel(i,"disconnected")?;
                     }
                     return Ok(());
                 }
@@ -306,7 +313,7 @@ impl Queue {
                     })
                 {
                     self.state.recovered.push(ticket);
-                    self.state.transition(i, Phase::Cancelled)?;
+                    self.state.cancel(i,"recovered")?;
                     Reply::Ok
                 } else {
                     Reply::Error("recovery requires matching uncertain ticket, verified stop and absent group".into())
@@ -429,7 +436,7 @@ impl Queue {
                     .iter()
                     .position(|j| j.id == id && j.phase == Phase::Queued)
                 {
-                    self.state.transition(i, Phase::Cancelled)?;
+                    self.state.cancel(i,"requested")?;
                     if let Some(mut waiter) = self.streams.remove(&i) {
                         respond(&mut waiter, &self.state.host, self.view(i));
                     }
@@ -697,7 +704,7 @@ impl Queue {
                 self.issued.remove(&i);
                 self.observations.remove(&i);
             } else if !ipc::connected(stream).unwrap_or(false) {
-                self.state.transition(i, Phase::Cancelled)?;
+                self.state.cancel(i, "disconnected")?;
                 self.streams.remove(&i);
             } else if head.is_none() {
                 head = Some(i);
@@ -707,6 +714,12 @@ impl Queue {
             self.overtakes.clear();
             return Ok(());
         };
+        for &idx in self.streams.keys() {
+            let j = &self.state.jobs[idx];
+            if j.phase == Phase::Queued && !self.eligible(j) {
+                self.state.blocked(j.ticket, "cooldown")?;
+            }
+        }
         let Some(first) = self.state.jobs.iter().position(|j| self.eligible(j)) else {
             return Ok(());
         };
@@ -718,6 +731,29 @@ impl Queue {
         let job = self.state.jobs[i].clone();
         let decision = self.decision(job.bytes, job.ticket);
         if decision.outcome == Outcome::Wait {
+            use crate::policy::Reason;
+            let evidence = decision.evidence.as_ref();
+            let code = match evidence.and_then(|e| e.prevention.as_deref()) {
+                Some(v) if v.contains("external") => "external",
+                Some(v) if v.contains("cooldown") => "cooldown",
+                _ if evidence.is_some_and(|e| e.cpu_blocked) => "cpu",
+                _ => match decision.reasons.first() {
+                    Some(Reason::Pressure) => "pressure",
+                    Some(Reason::AtCapacity) => "capacity",
+                    Some(Reason::InsufficientMemory) => "memory",
+                    Some(Reason::Draining) => "draining",
+                    Some(Reason::BehindHead) => "queue",
+                    Some(Reason::MissingSample | Reason::StaleSample) => "sample",
+                    _ => "unknown",
+                },
+            };
+            self.state.blocked(job.ticket, code)?;
+            for &idx in self.streams.keys() {
+                let j = &self.state.jobs[idx];
+                if j.ticket != job.ticket && self.eligible(j) {
+                    self.state.blocked(j.ticket, "queue")?;
+                }
+            }
             return Ok(());
         }
         let mut socket = self.streams.remove(&i).expect("live head");
@@ -733,9 +769,10 @@ impl Queue {
             );
             return Ok(());
         }
-        if !respond(&mut socket, &self.state.host, Reply::Offer(job.clone()))
+        let failed = !respond(&mut socket, &self.state.host, Reply::Offer(job.clone()))
             || !matches!(ipc::receive::<Request>(&mut socket),Ok(Request::Confirm{id,ticket}) if id==job.id && ticket==job.ticket)
-            || !ipc::connected(&socket).unwrap_or(false)
+            || !ipc::connected(&socket).unwrap_or(false);
+        if failed
             // The synchronous offer fixes ordering. Recheck all resource gates
             // without cancelling an offered job if an age boundary elapsed.
             || (if self.config.fairness.is_some() {
@@ -744,7 +781,8 @@ impl Queue {
                 self.decision(job.bytes,job.ticket)
             }).outcome != Outcome::Grant
         {
-            self.state.transition(i, Phase::Cancelled)?;
+            self.state
+                .cancel(i, if failed { "offer_failed" } else { "recheck" })?;
             respond(&mut socket, &self.state.host, self.view(i));
             return Ok(());
         }

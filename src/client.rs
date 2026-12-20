@@ -802,13 +802,15 @@ where
     let attribution = env.attribution();
     let mut connection = Connection::open(path)?;
     let hint = hint(argv, env.mode(), env.explicit());
-    // Only a project-aware automatic request can accept up to 20% less.
-    let minimum = if hint.is_some_and(|h| {
-        h.project.is_some() && !h.explicit && h.work != crate::learning::Work::Docker
-    }) {
-        bytes - bytes / 5
-    } else {
-        bytes
+    // Validate the daemon's grant against the class-specific hard floor.
+    use crate::learning::Work;
+    let minimum = match hint
+        .filter(|h| h.project.is_some() && !h.explicit && !h.unclassified)
+        .map(|h| h.work)
+    {
+        Some(Work::Vitest | Work::Test | Work::Lint) => bytes - (u128::from(bytes) * 2 / 5) as u64,
+        None | Some(Work::Docker) => bytes,
+        _ => bytes - bytes / 5,
     };
     let warn_duplicates = std::env::var_os("PUFFKIP_DUPLICATE_WARNINGS").as_deref()
         != Some(std::ffi::OsStr::new("0"))
@@ -1077,6 +1079,14 @@ fn write_response(out: &mut impl Write, response: &Response, json: bool) -> io::
                 mib(&v["automatic_bytes"])
             )?;
             if let Some(reason) = v["reason"].as_str() {
+                if v["bootstrap"] == true {
+                    writeln!(
+                        out,
+                        "Cold start · hardware baseline {} · effective {}",
+                        mib(&v["hardware_bytes"]),
+                        mib(&v["automatic_bytes"])
+                    )?;
+                }
                 writeln!(
                     out,
                     "Scope {} · {} · clean streak {} · project candidate {}",

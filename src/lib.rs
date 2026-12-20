@@ -57,3 +57,7 @@ mod wrappers;
 
 mod groups_ui;
 pub mod views;
+
+pub mod performance;
+mod timeline;
+pub use timeline::show as show_timeline;

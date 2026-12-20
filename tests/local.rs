@@ -1058,6 +1058,16 @@ fn disconnected_and_cancelled_waiters_never_receive_permission() {
     assert!(
         matches!(h.call(Request::Why{id:"2".into()}).result,Reply::Job{job,..} if job.phase==Phase::Cancelled)
     );
+    for (ticket, reason) in [("2", "disconnected"), ("3", "requested")] {
+        let out = h.cli(&["timeline", ticket, "--json"]);
+        let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["cancel"], reason);
+        assert!(row["wait_ms"].is_u64() && row["run_ms"].is_null());
+    }
+    let report = h.cli(&["performance", "--json"]);
+    let stats: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(stats["cancellations"]["total"], 2);
+    assert_eq!(stats["wait_ms"]["count"], 1);
 }
 
 #[test]

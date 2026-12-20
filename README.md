@@ -36,7 +36,7 @@ Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live read
 
 ## Install the latest stable release without Rust
 
-The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.12.0 in development. Check the installed version before using features described here.
+The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.13.0 in development. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -80,7 +80,9 @@ puffkip learning explain typecheck
 puffkip plan -- pnpm typecheck
 ```
 
-These commands inspect local evidence. To permit gradual reductions, review [the sample requirements and limits](docs/CALIBRATION.md#project-reductions) and explicitly select `puffkip learning set reduce --yes`. Switch back with `puffkip learning set observe --yes`. The default only observes.
+Press **p** in `puffkip top` for a 24-hour snapshot of waits, cancellations and simultaneous jobs. Press **p** again to return. For a different window use `puffkip performance --hours 6`. Inspect an individual ticket with `puffkip timeline 42` and `puffkip origin 42`. Each command reads only the current machine. Earlier jobs have no recorded timing. See [history and coverage](docs/OPERATIONS.md#history-and-coverage).
+
+These commands inspect local evidence. To enable hardware-aware initial sizing and later project reductions, review [the sample requirements and limits](docs/CALIBRATION.md#project-reductions) and explicitly select `puffkip learning set reduce --yes`. Switch back with `puffkip learning set observe --yes`. The default only observes.
 
 ## Prevention in 0.8.0
 
