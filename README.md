@@ -36,7 +36,7 @@ Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live read
 
 ## Install the latest stable release without Rust
 
-The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.11.0 in development. Check the installed version before using features described here.
+The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.12.0 in development. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
