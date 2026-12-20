@@ -1,4 +1,7 @@
 name: Rust
+# Every action is pinned to a full commit SHA. The trailing comment names the
+# tag that commit carried when pinned. Re-resolve with
+# git ls-remote https://github.com/OWNER/REPO 'refs/tags/TAG*' before bumping.
 on: [push, pull_request]
 permissions:
   contents: read
@@ -13,13 +16,15 @@ jobs:
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - run: rustup show active-toolchain
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Exercise usage tracking under process churn
+        run: cargo test --locked --test usage_churn
       - name: Exercise bounded CLI queue with synthetic readings
         run: cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture
       - name: Build and verify native archive without publishing
@@ -34,6 +39,7 @@ jobs:
           python3 -B scripts/test_groups.py
           python3 -B scripts/test_duplicates.py target/debug/puffkip
           python3 -B scripts/test_fairness.py target/debug/puffkip
+          python3 -B scripts/test_vitals.py target/debug/puffkip
           python3 -B scripts/test_job_labels.py target/debug/puffkip
           python3 -B scripts/test_performance.py target/debug/puffkip
           python3 scripts/test_integrations.py

@@ -42,7 +42,7 @@ puffkip shims enable extended --yes
 puffkip shims disable --yes
 ```
 
-Standard covers pnpm, cargo, tsc, vite, vitest, docker and docker-compose. Extended adds node and rustc. Omit `--shell` to leave startup files unchanged. Set `--shell bash` or `--shell zsh` for a managed PATH block. Open a new shell after changes. In CI and SSH sessions use `shims exec` on the execution host after enabling a profile. It prepends `~/.local/share/puffkip/shims` for that command. PATH order after the shims selects the real tool, including mise. Absolute tool paths and clients that reset PATH can bypass shims. Use explicit `puffkip run` where needed. Nested commands still require the daemon's identity checks.
+Standard covers pnpm, cargo, tsc, vite, vitest, docker and docker-compose. Extended adds node and rustc, plus optional links for npm, yarn, bun and go. Those four are never required for launcher validation. Omit `--shell` to leave startup files unchanged. Set `--shell bash` or `--shell zsh` for a managed PATH block. Open a new shell after changes. In CI and SSH sessions use `shims exec` on the execution host after enabling a profile. It prepends `~/.local/share/puffkip/shims` for that command. PATH order after the shims selects the real tool, including mise. Absolute tool paths and clients that reset PATH can bypass shims. Use explicit `puffkip run` where needed. Nested commands still require the daemon's identity checks.
 
 ## Antigravity CLI
 
@@ -57,20 +57,23 @@ puffkip integrations disable agy --yes
 
 [Antigravity's global MCP configuration](https://antigravity.google/docs/mcp/) is shared with other Google clients. Puffkip manages only `mcpServers.puffkip` in `~/.gemini/config/mcp_config.json`. It uses local stdio, an absolute executable and the selected daemon's host ID. Inspect it with `agy mcp list`. Automatic setup and bulk enable skip this shared Google registration. No global instruction file is created. Disable removes the owned registration and releases a managed skill when no other managed client needs it. Local edits and foreign entries are protected. Uninstall also checks ownership.
 
-After enabling Standard shims, run `puffkip agent -- agy` directly or `puffkip herdr run -- agy` through Core. Both validate the executable and real pnpm and put shims first without booking the agent. A recognized external child with missing pnpm coverage under a covered launcher triggers `warning=child_path_lost`. This is sampled evidence, so a short command or unreadable child environment may go unnoticed. Verify PATH inside the actual build shell.
+After enabling Standard shims, run `puffkip agent -- agy` directly or `puffkip herdr run -- agy` through Core. Both validate the executable and put shims first without booking the agent. They measure every installed shim that has a real tool behind it and no longer require pnpm specifically. A recognized external child whose tool lost coverage under a covered launcher triggers `warning=child_path_lost`. This is sampled evidence, so a short command or unreadable child environment may go unnoticed. Verify PATH inside the actual build shell.
 
 ## Herdr Core launch
 
-A running Core may have inherited PATH before shims were enabled. New interactive shell settings do not repair that environment. On the execution machine, enable Standard once and check the local agent and pnpm toolchain.
+A running Core may have inherited PATH before shims were enabled. New interactive shell settings do not repair that environment. On the execution machine, enable Standard once and check the local agent and its toolchain with `--tools`.
 
 ```sh
 puffkip shims enable standard --yes
 puffkip herdr check -- claude
+puffkip herdr check --tools --json -- omp
 puffkip herdr run -- claude
 puffkip herdr run --bg --name builder -- opencode
 ```
 
-The check describes the calling environment. The actual launch passes an absolute Puffkip executable to local `hc run` as an argument vector. Inside the new terminal, `herdr exec` repeats validation and prepends the managed shim directory before executing the agent. Standard or Extended links must resolve to this Puffkip executable. The agent and a real pnpm must already be reachable in the Core environment. If Core lacks the toolchain itself, supply its bin directory in the template PATH. A wrapper cannot recover a missing runtime.
+The check describes the calling environment. The actual launch passes an absolute Puffkip executable to local `hc run` as an argument vector. Inside the new terminal, `herdr exec` repeats validation and prepends the managed shim directory before executing the agent. Standard or Extended links must resolve to this Puffkip executable. The agent and the real tools it will use must already be reachable in the Core environment.
+
+`herdr check --tools` appends the per-tool picture. For every installed shim it reports whether a real tool exists behind it and whether the shim wins on the inherited PATH and on the effective PATH the launcher would build. JSON adds `shims`, `real`, `tools` (`tool`, `real`, `inherited`, `effective`) and `coverage.inherited` and `coverage.effective` with `covered`, `total` and `status`. Coverage counts only shims with a real tool behind them, so a host without Docker is not penalized for an uncovered `docker`. Without the flag the output keeps its original shape, including the `pnpm` field. If Core lacks the toolchain itself, supply its bin directory in the template PATH. A wrapper cannot recover a missing runtime.
 
 ### Herdr app agent template
 
@@ -80,13 +83,13 @@ To cover every launch from a template, replace its program with the **absolute**
 /home/developer/.local/bin/puffkip herdr exec -- opencode
 ```
 
-On macOS use the actual absolute install path under the user's home. Use `claude`, `codex`, `opencode`, `pi` or `agy`, or an absolute executable of the same name. Avoid tilde and shell variable expansion in an argv editor. Save the original template to reverse this change. Restore it before disabling shims with `puffkip shims disable --yes`. No template, session or startup file is edited by the launcher.
+On macOS use the actual absolute install path under the user's home. Use any agent executable name, or an absolute path to it. The catalog knows `claude`, `codex`, `opencode`, `pi`, `agy` and `omp`. See [the open agent catalog](#open-agent-catalog). Avoid tilde and shell variable expansion in an argv editor. Save the original template to reverse this change. Restore it before disabling shims with `puffkip shims disable --yes`. No template, session or startup file is edited by the launcher.
 
 Only new descendants inheriting PATH receive this coverage. The agent itself holds no reservation. From its command environment check `command -v pnpm` and `puffkip herdr check -- opencode`. A tool launched by absolute path, an existing session, a sandbox, an SSH hop or a login shell that rebuilds PATH can bypass this. Use the launcher again at the actual execution boundary, or wrap the individual build explicitly. Core wait timeouts do not prove an agent has exited.
 
 ## Observing escaped builds
 
-Use `puffkip doctor` or press `e` in `puffkip top`. The client checks same-user processes locally on Linux via procfs and on macOS via libproc and kernel argument records. It compares process start identity, ancestry and group with the daemon's active and uncertain launches before and after the scan. Agent rows describe observed launch PATH coverage for pnpm. The Herdr flag indicates an environment hint, not authenticated attribution. A child can replace PATH later.
+Use `puffkip doctor` or press `e` in `puffkip top`. The client checks same-user processes locally on Linux via procfs and on macOS via libproc and kernel argument records. It compares process start identity, ancestry and group with the daemon's active and uncertain launches before and after the scan. Agent rows describe observed launch PATH coverage across every installed shim that has a real tool behind it. The Herdr flag indicates an environment hint, not authenticated attribution. A child can replace PATH later.
 
 A recognized pnpm wrapper and its compiler descendants form one external tree. Reported RSS sums matched processes only and may include shared pages more than once. Available memory already reflects resident pages. The scan never subtracts RSS again, reserves memory or signals processes. A managed Docker reservation for an external builder is distinct from an observed unreserved build.
 
@@ -216,7 +219,7 @@ groups. For a stable reference use the full identifier from
 
 In 0.11 the submitting client captures an optional versioned record before sending a reservation. The daemon stores it with the original ticket. Repeating the request cannot replace its evidence. Use `puffkip origin` for a local preview after the first daemon startup and `puffkip origin 42` for a retained ticket. Append `--json` for each field's value, source and confidence. Unknown or conflicting evidence never grants permission. Legacy clients have no new record.
 
-* Launching through `puffkip agent` or `herdr exec` passes an agent label to children. A shell may declare `PUFFKIP_AGENT` as `claude`, `codex`, `opencode`, `pi` or `agy` and `PUFFKIP_SESSION` as a stable session token. Scope declarations to one agent session. Do not set a shared session in a shell profile.
+* Launching through `puffkip agent` or `herdr exec` passes an agent label to children. A shell may declare `PUFFKIP_AGENT` as any [safe agent name](#open-agent-catalog) and `PUFFKIP_SESSION` as a stable session token. Scope declarations to one agent session. Do not set a shared session in a shell profile.
 * The client can read `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, `PI_SESSION_ID` and `AGY_SESSION_ID` when supplied. Agents and versions differ in what they export. Conflicting declarations give no reliable match. A provider ID takes precedence over the separate `ORCA_AGENT_SESSION_ID` fallback. `ORCA_STRUCTURED_SESSION` alone indicates a launcher, never a session. Orca terminal handles do not establish session identity.
 * Herdr Core handles use a lowercase `t` plus 1–15 lowercase hexadecimal digits. Local enrichment verifies identity, parent, stale state and host when supplied. A failed lookup downgrades the terminal declaration. Git alone establishes no launcher. Validated Git markers distinguish the common repository, checkout and branch at submission. Detached HEAD is explicit. Without Git evidence a local project root may still be inferred.
 * Each new identifier uses a host-local salt and a distinct domain. Machine output contains opaque references. Optional private `aliases.json` in the queue directory maps keys such as `S-<full session digest>` to local nicknames. Use mode 0600. Prefixes are S for session, T for terminal or parent, P for project, W for worktree and B for branch. Labels are limited to 16 terminal cells. Never put paths, raw IDs or secrets in this file. Aliases do not determine identity or travel over MCP.
@@ -285,7 +288,60 @@ and keep the agent arguments after the executable name. Replace `codex`
 with the actual client. For launchers with environment settings, prepend
 the directory printed by `puffkip shims path` to the launcher's existing
 PATH. This checks the standard links before printing a directory. The
-agent and Herdr launchers also check the underlying pnpm executable.
+agent and Herdr launchers also check that a real tool sits behind the shims.
+
+## Open agent catalog
+
+Since R40 one catalog names the known agents: `claude` (Claude Code), `codex`
+(Codex), `opencode` (OpenCode), `pi` (Pi), `agy` (Antigravity) and `omp`
+(Oh My Pi). It is open. `puffkip agent -- NAME`, `puffkip herdr run -- NAME`
+and `PUFFKIP_AGENT=NAME` accept any plain executable name of at most 32
+characters that starts with a letter or digit and otherwise uses letters,
+digits, dot, underscore and dash. An unknown agent launches, is attributed and
+groups under its own name. `unknown` and `conflict` are reserved. Path
+separators and leading dots or dashes are refused.
+
+Known agents differ in session evidence. `omp` exports no session variable
+Puffkip reads, so its jobs group by agent and by `PUFFKIP_SESSION` when you
+set one. The same holds for every agent outside the catalog. Managed MCP and
+instruction files exist only for the clients listed under
+[Optional installation](#optional-installation). Attribution outside Herdr
+and Orca no longer runs Git.
+
+## Command classification after R40
+
+Package scripts and their value options share one table-driven classifier
+across pnpm, npm, yarn and bun, so the same script is heavy or light for the
+same reason under each package manager.
+
+| Tool | Scheduled | Left alone |
+| --- | --- | --- |
+| npm, yarn, bun | The same script names and value options as pnpm: `build`, `typecheck`, `lint`, `test`, through `run`, workspace and filter forms | install, dev servers, watch flags, help and dry runs |
+| Cargo | Built-in short aliases such as `b`, `c`, `t` and `r`, and `cargo nextest run`, `list` and `archive`, with global options before the subcommand | `nextest --help`, `--version`, `show-config`, `self update` |
+| Go | Compiling subcommands | Everything that does not compile |
+| Docker | `docker build`, `docker buildx build` and `bake`, and Compose builds | up without build, watch, config, dry runs |
+
+Aliases defined in a project or user Cargo configuration are not expanded.
+A script named `build` that only prints is still scheduled, and a heavy
+script under an unusual name is not. Use explicit `puffkip run --` for
+anything the table misses, and check `coverage_gap` in `puffkip doctor`.
+
+## Uncertain jobs and unattended updates
+
+Two behaviours changed for agents that drive Puffkip without a person
+watching. An interrupted local launch now usually resolves by itself, and an
+external build is held for 90 seconds first. Agents should keep the original
+request ID and wait instead of resubmitting. See
+[automatic reconciliation](OPERATIONS.md#automatic-reconciliation).
+
+`puffkip updates enable --mode apply` installs only releases with a verified
+signature or build provenance. An agent must not work around a refusal by
+exporting `PUFFKIP_REPO` or installing an archive by hand. Report the refusal
+to the operator. See [release signatures](OPERATIONS.md#release-signatures).
+`puffkip performance --json` gained `censored_wait_ms`, `active_ms`,
+`active_concurrency` and `blocker_ms`. Existing fields kept their meaning, so
+consumers that ignore unknown fields need no change. See
+[history and coverage](OPERATIONS.md#history-and-coverage).
 
 Managed Bash and Zsh blocks now put the shim directory first if a tool
 manager moved it later. Reapply the same profile and shell to upgrade a

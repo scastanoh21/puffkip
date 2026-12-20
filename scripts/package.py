@@ -18,6 +18,7 @@ from release_assets import check_version
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "target/dist"
 FILES = (
+    "CHANGELOG.md",
     "README.md",
     "assets/puffkip.svg",
     "docs/CALIBRATION.md",

@@ -1,6 +1,7 @@
 //! The shell bootstrap streams one verified binary. All changes to the
 //! installation are serialized here, including offline rollback.
 mod maintenance;
+mod signature;
 use crate::{
     brand::{SLUG, VERSION},
     protocol::Phase,
@@ -353,15 +354,21 @@ pub struct Update {
     wait_seconds: u64,
 }
 
-fn fetch(opts: &Update, dir: &Path) -> io::Result<String> {
-    // Keep platform selection, checksum sidecar validation and binary probing
-    // identical to bootstrap. The updater alone activates the staged file.
+fn fetch(
+    opts: &Update,
+    dir: &Path,
+    trust: &signature::Trust,
+) -> io::Result<(String, signature::Evidence)> {
+    // Keep platform selection, checksum sidecar validation, publisher
+    // authentication and binary probing identical to bootstrap. The updater
+    // alone activates the staged file.
     let (verify, _) = include_str!("../install.sh")
         .split_once(r#""$tmp/puffkip" __install "$hash""#)
         .ok_or_else(|| invalid("missing bootstrap verification boundary"))?;
     let script = format!(
         r#"{verify}cp "$tmp/puffkip" "$stage/binary"
 printf '%s' "$selected" > "$stage/version"
+printf '%s' "$signed" > "$stage/signature"
 }}
 {{ main "$@"; }}
 "#
@@ -370,7 +377,18 @@ printf '%s' "$selected" > "$stage/version"
     command
         .args(["-c", &script, "install.sh"])
         .env("stage", dir)
+        .env(
+            "PUFFKIP_REQUIRE_SIGNATURE",
+            if trust.require { "1" } else { "0" },
+        )
+        .env_remove("PUFFKIP_MINISIGN_PUBKEY")
         .env_remove("PUFFKIP_REPO");
+    if let Some(key) = &trust.key {
+        command.env("PUFFKIP_MINISIGN_PUBKEY", key);
+    }
+    if let Some(path) = &trust.path {
+        command.env("PATH", path);
+    }
     if let Some(file) = &opts.from {
         command.arg("--from").arg(file);
     }
@@ -383,10 +401,15 @@ printf '%s' "$selected" > "$stage/version"
     if let Some(version) = &opts.version {
         command.arg("--version").arg(version);
     }
-    if !command.status()?.success() {
+    let status = command.status()?;
+    if status.code() == Some(3) {
+        return Err(signature::unverified(trust.require));
+    }
+    if !status.success() {
         return Err(invalid("could not verify update archive"));
     }
-    fs::read_to_string(dir.join("version"))
+    let evidence = signature::Evidence::parse(&fs::read_to_string(dir.join("signature"))?)?;
+    Ok((fs::read_to_string(dir.join("version"))?, evidence))
 }
 
 pub fn update(mut opts: Update, json: bool, automatic: bool) -> io::Result<i32> {
@@ -427,10 +450,20 @@ pub fn update(mut opts: Update, json: bool, automatic: bool) -> io::Result<i32> 
         }
         opts.version = Some(latest);
     }
+    // A timer has no operator to judge the source. It installs only what a
+    // pinned key or build provenance authenticates. Refuse before downloading
+    // when no verifier is usable, and again on the evidence actually obtained.
+    let trust = if automatic {
+        signature::Trust::unattended(&home()?)?
+    } else {
+        signature::Trust::operator(&home()?)?
+    };
+    trust.preflight()?;
     let dir = tempfile::Builder::new()
         .prefix("puffkip-update-")
         .tempdir()?;
-    let selected = fetch(&opts, dir.path())?;
+    let (selected, evidence) = fetch(&opts, dir.path(), &trust)?;
+    signature::gate(trust.require, evidence)?;
     if crate::latest::compare(&selected, VERSION)?.is_lt() {
         return Err(invalid("refusing a downgrade, use rollback"));
     }

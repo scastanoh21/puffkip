@@ -1,5 +1,41 @@
 # Puffkip roadmap
 
+## Outcome metrics
+
+Rounds are judged by what operators observe on a real host over a week, not by features shipped. Read these five numbers on each execution host before and after a round. A round that moves none of them needs a stated reason.
+
+| Outcome | Target direction | Where to read it today |
+| --- | --- | --- |
+| Weekly `Uncertain` events | Down, and none left for an operator to resolve by hand | `puffkip reports incidents --since 7d --json`, rows with `kind` `uncertain`. Compare with events whose reason is `reconciled_dead` or `quarantine_expired`, which closed without an operator |
+| Per-tool coverage % | Up, per agent and per tool | `puffkip herdr check --tools --json -- AGENT`, `coverage.effective.covered / total`, and the `e` panel of `puffkip top` for observed processes |
+| p95 wait, with censored waits | Down, and never by hiding abandoned tickets | `puffkip performance --hours 168 --json`: `wait_ms.p95` for started jobs beside `censored_wait_ms.p95`, `count` and `waiting` for tickets that never started |
+| `reserved / actual_peak` ratio | Toward 1 from above, never below 1 | Reserved bytes per ticket from `puffkip reports history`, sampled peaks from the learning history. No single command reports the ratio yet |
+| Pressure incidents | Down to zero | `scope_oom` rows in `puffkip reports incidents`, and `blocker_ms.by_reason.pressure` in `puffkip performance` for time admission stayed closed |
+
+Limits of these numbers. They cover retained scheduler records on one host. Work that bypasses a shim is invisible to all five. Trimmed jobs lose their history. The ratio is the open reporting gap: a reservation far above the real peak wastes queue time, and one below it is the failure this product exists to prevent, so it deserves one honest report instead of two joined by hand.
+
+## R36–R43 · Stabilization milestone
+
+No new surface. Eight rounds that make the existing promises true under interruption, churn and unattended operation. Wave 1 (R36, R38, R40, R42 and R43a) is integrated. Wave 2 carries R43b and the remaining rounds.
+
+| Round | Operator question | Outcome | Metric it should move |
+| --- | --- | --- | --- |
+| R36 | Why is a dead job still holding memory? | A local `Uncertain` launch whose process group is verified dead resolves by itself as `reconciled_dead`. An external builder is quarantined for 90 s and released as `quarantine_expired` only on a fresh, unpressured sample | Weekly `Uncertain` events |
+| R38 | Why did sizing jump back up, and why did readings vanish? | Reduce is monotonic from a clean streak toward the evidence target and rebounds only on a real failure. The usage tracker keeps stable jobs measured while short-lived children come and go. Backfill accepts up to 4096 MiB | `reserved / actual_peak`, pressure incidents |
+| R40 | Which of my agents and tools are actually covered? | One open agent catalog including `omp`, any safe executable name as an agent, `herdr check --tools` with per-tool coverage, shims for `npm`, `yarn`, `bun` and `go`, and Cargo alias, nextest and Docker build variants in one classifier | Per-tool coverage % |
+| R42 | Is the queue fast, or do waits just disappear? | `censored_wait_ms`, `active_ms`, `active_concurrency` and `blocker_ms` in `puffkip performance` | p95 and censored wait |
+| R43a | Can I find what changed? | README as product guide, `CHANGELOG.md`, threat model for SQLite, adaptive admission and the update path. CI runs the duplicate and fairness smoke tests | None directly |
+| R43b | Can a timer install something nobody authenticated? | Unattended `apply` refuses a release without a verified minisign signature or build provenance. Every Action is pinned to a commit. A live Linux harness checks `--scope` limits and kernel OOM evidence | Pressure incidents (evidence), supply chain |
+
+Open at the end of this milestone, stated plainly:
+
+* No release signing key is provisioned. `PUFFKIP_PUBKEY` in `install.sh` is empty, so minisign verification is implemented and tested against synthetic tools only. Until a key is pinned, unattended apply depends on `gh` and build provenance.
+* No release has been published by the new workflow. Releases up to 0.14.0 carry neither a signature nor an attestation, so unattended apply refuses them by design.
+* `scripts/verify_live_scope_oom.py` has not run on a Linux host yet. Live OOM evidence stays unverified until its output is recorded in the ledger.
+* The `reserved / actual_peak` ratio has no report.
+
+## R22–R35 · Earlier rounds
+
 **0.11.0 · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24 adds duplicate advisories and R25 adds [opt-in session rotation](OPERATIONS.md#session-fairness). R26 adds read-only [session I/O](INTEGRATIONS.md#live-session-io). R27 adds [installation inventory and handoff](OPERATIONS.md#installation-ownership-and-handoff) with local formula evaluation only. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
 
 | Round | Operator question | Intended outcome |
@@ -433,3 +469,29 @@ isolated candidate binaries. Coverage includes mock Herdr argument forwarding,
 stale PATH priority, an Orca marker with a synthetic process, 80×24 and
 140×40 terminal cells, private output, alias removal and grouped MCP.
 No active launchers, shell profiles or installations changed.
+
+## R36–R43 verification
+
+Wave 1 integrated R36, R38, R40, R42 and R43a on Apple Silicon. Its evidence
+is the workspace suite plus `cargo test --locked --test usage_churn`, which
+holds concurrent stable jobs measured through ephemeral child churn, and the
+isolated `test_performance.py`, `test_duplicates.py` and `test_fairness.py`
+fixtures. CI now also runs `test_vitals.py` and the churn test by name.
+
+R43b on Apple Silicon. `cargo test --lib -- distribution` passes ten
+signature tests. They build a synthetic archive whose binary records its own
+execution, then drive the embedded bootstrap with fake `minisign` and `gh`
+tools on an isolated PATH. A required proof that is missing fails before the
+binary runs. A signature that does not verify fails even for an operator and
+even when an attestation would pass. A verified minisign signature or build
+provenance satisfies the requirement. A checksum-only archive still installs
+for an operator. `scripts/package.py` built and smoke-tested a native archive
+that contains `CHANGELOG.md`. Action commits were resolved with
+`git ls-remote` against the upstream tags named in the workflow comments.
+
+Not verified. No real minisign binary or key was used. `gh attestation verify`
+was not run against a published release because none carries provenance yet.
+The signing and attestation steps of the release job have not executed.
+`scripts/verify_live_scope_oom.py` only reached its macOS `SKIP` path, so the
+128 MiB scope readback and the kernel `oom_kill` evidence remain to be
+recorded from a Linux host.

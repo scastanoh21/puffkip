@@ -1,4 +1,7 @@
 name: Puffkip packages
+# Every action is pinned to a full commit SHA. The trailing comment names the
+# tag that commit carried when pinned. Re-resolve with
+# git ls-remote https://github.com/OWNER/REPO 'refs/tags/TAG*' before bumping.
 on:
   workflow_dispatch:
     inputs:
@@ -24,7 +27,7 @@ jobs:
       CARGO_BUILD_JOBS: "2"
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Require the matching tag for publication
@@ -58,7 +61,7 @@ jobs:
           cd target/dist
           shasum -a 256 -c *-"$TARGET".tar.gz.sha256
           shasum -a 256 -c install.sh.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: puffkip-${{ matrix.target }}
           path: target/dist/
@@ -72,15 +75,51 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Build provenance: an OIDC identity for Sigstore and the attestation store.
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: downloads
       - name: Check installer pin, tag, artifact names and all checksums
         run: python3 scripts/release_assets.py "$GITHUB_REF"
+      - name: Sign release assets when a minisign key is configured
+        # Optional. Without the secret the release carries provenance only.
+        # The secret is an unencrypted minisign secret key file (minisign -G -W)
+        # whose public half is pinned as PUFFKIP_PUBKEY in install.sh.
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^PUFFKIP_PUBKEY=//p' install.sh)
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            # A pinned key promises signatures. Never publish that promise broken.
+            test -z "$pin" || { echo 'install.sh pins a signing key but MINISIGN_SECRET_KEY is not configured' >&2; exit 1; }
+            echo 'No signing key configured. Publishing with build provenance only.'
+            exit 0
+          fi
+          test -n "$pin" || { echo 'MINISIGN_SECRET_KEY is configured but install.sh pins no PUFFKIP_PUBKEY' >&2; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends minisign
+          key=$(mktemp "$RUNNER_TEMP/minisign.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          for asset in assets-out/*.tar.gz assets-out/install.sh; do
+            minisign -S -s "$key" -m "$asset" -x "$asset.minisig" \
+              -t "puffkip $GITHUB_REF_NAME ${asset##*/}" < /dev/null
+            # Signatures must verify against the key users already pin.
+            minisign -Vq -P "$pin" -x "$asset.minisig" -m "$asset"
+          done
+      - name: Attest build provenance for every archive and the installer
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            assets-out/*.tar.gz
+            assets-out/install.sh
       - name: Publish verified public assets
         env:
           GH_TOKEN: ${{ github.token }}

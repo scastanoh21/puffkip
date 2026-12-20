@@ -83,9 +83,9 @@ After successful verification and review, install from that same directory.
 sh install.sh --from ./puffkip-0.8.0-aarch64-apple-darwin.tar.gz
 ```
 
-Fetch checksum files from an independently trusted source or compare them with values you already trust. The release files and the installer are unsigned. Checksums detect corruption but do not authenticate the publisher. There is no signature or notarization to prove who built or published the files.
+Fetch checksum files from an independently trusted source or compare them with values you already trust. Checksums detect corruption but do not authenticate the publisher. Releases through 0.14.0 are unsigned and carry no provenance. Later releases are covered by [release signatures](#release-signatures). There is no notarization.
 
-With a trusted copy of `install.sh`, `--repo OWNER/REPO`, `--run ID` and the `PUFFKIP_REPO` environment variable select downloads through the `gh` CLI and its stored credentials. Use these forms for manual Actions artifacts, other repositories or authenticated downloads. `--from ARCHIVE.tar.gz` stays entirely offline and needs the adjacent `.sha256` file. Choose one. Never pass a token on the command line or enable shell tracing. The `--run` example downloads a manual Actions artifact and does not require a release. The `--repo` and `PUFFKIP_REPO` forms without `--version` resolve the latest release.
+With a trusted copy of `install.sh`, `--repo OWNER/REPO`, `--run ID` and the `PUFFKIP_REPO` environment variable select downloads through the `gh` CLI and its stored credentials. The flag wins over the variable. The installer validates `PUFFKIP_REPO` as one `OWNER/REPO`, prints the repository it will read to stderr and ignores the variable with `--from`. Leave it unset for the public release, and do not export it from a shell profile, because it silently redirects every later install in that environment. It never changes the pinned signing key. Scheduled updates ignore it. Use these forms for manual Actions artifacts, other repositories or authenticated downloads. `--from ARCHIVE.tar.gz` stays entirely offline and needs the adjacent `.sha256` file. Choose one. Never pass a token on the command line or enable shell tracing. The `--run` example downloads a manual Actions artifact and does not require a release. The `--repo` and `PUFFKIP_REPO` forms without `--version` resolve the latest release.
 
 ```sh
 repo=scastanoh21/puffkip
@@ -142,11 +142,33 @@ gh run download "$run" -R "$repo" -n "$artifact" -D package
 cd package
 ```
 
-Artifacts expire after seven days. The **Puffkip packages** workflow runs only on `workflow_dispatch`. Ordinary dispatches upload manual build artifacts only. Publication happens only when a repository operator dispatches with `publish=true` on the version tag matching `Cargo.toml`, such as `v0.8.0`. The release job checks the version tag and all checksums, then creates the GitHub Release with the three archives, their `.sha256` sidecars, `install.sh` and `install.sh.sha256`. Pushing main or creating a tag alone never publishes anything.
+Artifacts expire after seven days. The **Puffkip packages** workflow runs only on `workflow_dispatch`. Ordinary dispatches upload manual build artifacts only. Publication happens only when a repository operator dispatches with `publish=true` on the version tag matching `Cargo.toml`, such as `v0.8.0`. The release job checks the version tag and all checksums, then creates the GitHub Release with the three archives, their `.sha256` sidecars, `install.sh` and `install.sh.sha256`. It attests build provenance for the archives and the installer, and adds `.minisig` files when a signing key is configured. Pushing main or creating a tag alone never publishes anything.
+
+Every action in both workflows is pinned to a full commit SHA with the tag in a trailing comment. To bump one, resolve the new tag with `git ls-remote https://github.com/OWNER/REPO 'refs/tags/TAG*'`, use the peeled `^{}` commit for an annotated tag, and change the SHA and the comment together.
+
+### Release signatures
+
+Two independent proofs can authenticate an archive. Either one satisfies a required check.
+
+* **Build provenance.** The release job records a GitHub attestation that the file was built by `.github/workflows/packages.yml` in this repository. Verify by hand with `gh attestation verify ARCHIVE --repo scastanoh21/puffkip --signer-workflow scastanoh21/puffkip/.github/workflows/packages.yml`. This needs an authenticated `gh` and network access.
+* **Minisign.** When the repository secret `MINISIGN_SECRET_KEY` holds an unencrypted minisign secret key (`minisign -G -W`), the job signs each archive and the installer and verifies every signature against `PUFFKIP_PUBKEY` in `install.sh` before publishing. A configured secret without a pinned key, or a pinned key without the secret, fails the job. Verify by hand with `minisign -Vm ARCHIVE -P KEY`. This works offline.
+
+No signing key is provisioned yet, so `PUFFKIP_PUBKEY` is empty and current releases can carry provenance only. To provision one, generate the key pair offline, store the secret key file as the repository secret, commit the public key as `PUFFKIP_PUBKEY` and release. Rotating the key means a new release whose installer pins the new key. Hosts that update unattended must first be updated by hand to a version that pins it.
+
+The installer checks the signature after the checksum and before it runs anything from the archive.
+
+| Situation | Result |
+| --- | --- |
+| Key pinned, `.minisig` present, `minisign` installed, signature valid | Install, verified by minisign |
+| Same, signature does not verify | Stop. Always, with or without the variable below |
+| No key, no `.minisig` or no `minisign` | Install on the checksum alone, with a note on stderr when a key is pinned |
+| `PUFFKIP_REQUIRE_SIGNATURE=1` and no valid minisign signature | Try build provenance through `gh`. Stop if that fails too |
+
+`PUFFKIP_MINISIGN_PUBKEY=KEY` replaces the pinned key for a fork that signs its own releases. With `--repo` or `PUFFKIP_REPO`, provenance is checked against that repository's own release workflow, so it proves who built the file, not that the repository is one you should trust. A local `--from ARCHIVE` uses an adjacent `ARCHIVE.minisig` when present.
 
 ## Verify and install offline
 
-On macOS use `shasum -a 256 -c ./*.sha256`. On Linux use `sha256sum -c ./*.sha256`. Check the installer as well as the archive. Stop on any failure. A checksum detects corruption. Authenticate the source independently because the files are unsigned.
+On macOS use `shasum -a 256 -c ./*.sha256`. On Linux use `sha256sum -c ./*.sha256`. Check the installer as well as the archive. Stop on any failure. A checksum detects corruption, not a substituted release. Set `PUFFKIP_REQUIRE_SIGNATURE=1` to make the installer refuse anything without a verified [release signature](#release-signatures). Without it, authenticate the source independently.
 
 ```sh
 sh install.sh --from ./*.tar.gz
@@ -308,7 +330,17 @@ Handle every job before stopping the daemon for an upgrade, rollback or uninstal
 4. For each uncertain ID, independently confirm that the process group, descendants, scope and any external builder work have stopped. Then run `puffkip recover ID --ticket N --verified-stopped` with the actual ticket from `status`.
 5. Stop the foreground daemon with Ctrl-C or its normal termination signal, start the replacement binary with the same `PUFFKIP_HOME`, then run `puffkip resume` when admissions should reopen.
 
-Queued jobs do not survive a daemon restart. On open, queued jobs become `cancelled`. Running jobs become `uncertain` unless a recorded main exit and verified dead unscoped non-external group allow `finished`. The drain flag persists across restart. After restart, verify that `doctor` is healthy and that `status --json` reports the same host ID.
+Queued jobs do not survive a daemon restart. On open, queued jobs become `cancelled`. Running jobs become `uncertain` unless a recorded main exit and verified dead unscoped non-external group allow `finished`. Uncertain launches are then [reconciled automatically](#automatic-reconciliation) where the evidence allows. The drain flag persists across restart. After restart, verify that `doctor` is healthy and that `status --json` reports the same host ID.
+
+### Automatic reconciliation
+
+Since R36 the daemon re-examines every uncertain launch at startup and on each scheduling pass. Manual `recover` is the fallback, not the routine.
+
+* **Local launch.** When every recorded process group is verified dead, the ticket closes by itself with reason `reconciled_dead`. It becomes `finished` with the recorded main exit code, or `cancelled` when no exit was recorded. A scoped launch additionally needs its verified cgroup to read as empty. An unreadable scope keeps the ticket uncertain.
+* **External builder.** A Docker or Compose build runs outside the process group, so a dead client proves nothing about the builder. The ticket is held for 90 seconds from the moment it became uncertain, with reason `external_quarantine`. After that it closes as `quarantine_expired` only if the process group is dead and the daemon holds a memory sample at most 1.5 seconds old with admission not closed by pressure. Under pressure or with a stale sample it stays held.
+* **Admission meanwhile.** An uncertain ticket keeps its full reservation. If its process identity can still be verified, other work is admitted around it within the remaining budget. If identity cannot be verified, new grants freeze until it resolves. Start the daemon with `PUFFKIP_STRICT_UNCERTAIN=1` to freeze on any uncertain ticket, as before R36.
+
+The quarantine is a bounded wait, not proof that an external builder stopped. A builder that outlives it keeps consuming memory that the fresh sample then reflects. `puffkip reports incidents` lists each `uncertain` event, and `puffkip timeline N` shows how a ticket closed.
 
 Never resubmit work under a fresh ID to bypass a queue or an uncertain reservation. A lost client connection leaves the outcome unknown. Preserve the original ID with the host ID until the job reaches a terminal phase.
 
@@ -340,7 +372,7 @@ puffkip update --repo "$repo" --version 0.8.0
 PUFFKIP_REPO="$repo" puffkip update
 ```
 
-The embedded verifier checks the platform, exact SHA-256 sidecar, archive member and executable version before service operations. Explicit archives and workflow runs may replace a same-version development build if its bytes differ. Identical binaries are skipped. Checksums are unsigned. Only install artifacts you trust.
+The embedded verifier checks the platform, exact SHA-256 sidecar, [release signature](#release-signatures), archive member and executable version before service operations. Explicit archives and workflow runs may replace a same-version development build if its bytes differ. Identical binaries are skipped. A manual `puffkip update` accepts a checksum-only archive because you chose the source. A signature that is present and fails stops it. Set `PUFFKIP_REQUIRE_SIGNATURE=1` to hold a manual update to the same standard as a scheduled one. Only install artifacts you trust.
 
 Run the active user installation at `~/.local/bin/puffkip`. For a managed daemon the updater compares the exact service definition, manager PID, authenticated socket peer, process identity and executable. It waits up to 45 seconds for running and queued jobs by default. Choose 0 to fail immediately when busy or up to 600 seconds. The limit covers job waiting. Downloads, verification and service operations take additional time. No job is cancelled. Uncertain work, a changed host or an external daemon blocks automatic maintenance. For a foreground or independently supervised daemon, drain and stop it yourself before updating.
 
@@ -362,7 +394,11 @@ puffkip updates enable --mode apply --yes
 puffkip updates disable --yes
 ```
 
-Notify checks the public release metadata and stores a local version notice for `puffkip doctor` in `~/.puffkip/update-notice.json`. Apply also permits automatic installation of newer public releases. Both skip busy queues. Automatic apply checks again before maintenance. Disabling removes managed definitions and the recognized notice. Edited or foreign definitions require manual inspection.
+Notify checks the public release metadata and stores a local version notice for `puffkip doctor` in `~/.puffkip/update-notice.json`. Apply also permits automatic installation of newer public releases. Both skip busy queues. Automatic apply checks again before maintenance.
+
+**Apply installs signed releases only.** A timer has no operator to judge a download, so a scheduled apply requires a verified [release signature](#release-signatures): a minisign signature against the pinned key, or build provenance through `gh`. It ignores `PUFFKIP_REPO`, `PUFFKIP_MINISIGN_PUBKEY` and `PUFFKIP_REQUIRE_SIGNATURE` from the environment. When no key is pinned it reads one minisign public key from `~/.puffkip/release.pub`, which must be a regular file you own that others cannot write. If neither verifier can work on the host it stops before downloading. If the release is unsigned or the check fails, nothing from the archive is executed or installed, the run exits non-zero with `unattended apply refused. Cryptographic signature verification is required`, and the version notice stays so `puffkip doctor` still reports the release. Review it and run `puffkip update` yourself.
+
+In practice a host that should update unattended needs either `minisign` once a release key is pinned, or an authenticated `gh` that the user scheduler can reach on its PATH. Releases published before provenance existed are never applied automatically. Disabling removes managed definitions and the recognized notice. Edited or foreign definitions require manual inspection.
 
 On macOS the user LaunchAgent `~/Library/LaunchAgents/io.puffkip.schedule.plist` runs at 09:00 local time. Linux uses `~/.config/systemd/user/io.puffkip.schedule.service` and the persistent daily `io.puffkip.schedule.timer`. A persistent timer may catch up after a missed run. Neither mechanism updates another host.
 
@@ -517,6 +553,61 @@ overlapping reservation intervals clipped to the window, including idle time
 in the average. An unresolved running reservation counts until resolution.
 These are retained scheduler records. They exclude untracked processes.
 Trimming jobs removes their history. Legacy jobs are counted separately.
+
+R42 adds fields that keep the report honest. Existing fields are unchanged.
+
+| Field | Meaning |
+| --- | --- |
+| `censored_wait_ms` | Wait of tickets that never started: still queued, cancelled, disconnected or rejected. `count`, `p50`, `p95`, `p99`, `max`, and `waiting` for those still queued. Read it beside `wait_ms`, which covers started jobs only and looks better when slow tickets are abandoned |
+| `active_ms` | Time in the window with at least one job running |
+| `active_concurrency` | Average simultaneous jobs over `active_ms` only. `actual_concurrency` keeps the whole-window average with idle time |
+| `blocker_ms` | Time spent behind each blocker, as `total` and `by_reason`, from each ticket's retained blocker history. Each `top_blockers` entry also carries `ms`. Its `count` still counts the final blocker per ticket |
+
+Blocker time uses at most the 16 retained transitions per ticket, so a ticket
+that changed blocker more often undercounts its earliest spans.
+
+## Sizing and usage after R38
+
+Reduce mode no longer oscillates. With fewer than three trusted local samples
+it keeps the hardware-based initial reservation and host-level peaks. From a
+clean streak of five to ten runs it glides in one direction from that start
+to the evidence target, the largest of 1.5 × p90, 1.25 × the highest retained
+peak, the persistent high-water mark and the class floor, rounded up to
+256 MiB. A fast or partially sampled success neither advances nor breaks the
+streak. A real failure returns the reservation to at least the fixed size.
+See [project reductions](CALIBRATION.md#project-reductions).
+
+The usage tracker tolerates process churn. Short-lived children that appear
+and exit between scans no longer discard the reading of stable jobs measured
+in the same pass. `backfill_mib` accepts 0 to 4096.
+
+## Live scope and OOM check
+
+`scripts/verify_live_scope_oom.py` checks the two Linux claims that fixtures
+cannot: that a `--scope` run really carries its limits, and that exceeding
+them is a kernel OOM kill Puffkip records. Run it by hand from a checkout on
+a Linux host with a systemd user manager.
+
+```sh
+python3 -B scripts/verify_live_scope_oom.py target/release/puffkip
+```
+
+It creates one temporary directory for HOME, PUFFKIP_HOME, the socket and the
+database, and starts a private daemon there. An installed or running Puffkip
+is never contacted. It starts `run --scope --mib 128`, reads `memory.high`,
+`memory.max` and `memory.swap.max` from the transient scope and expects
+exactly 134217728 in each. Then a bounded allocator inside a second scope
+writes memory until the kernel kills it, the scope's own `memory.events` must
+count an `oom_kill`, and `puffkip reports incidents` must hold one `scope_oom`
+row for that ticket. The allocator stops by itself at four times the limit.
+
+The last line starts with `PASS`, `SKIP`, `FAIL` or `INCONCLUSIVE`. It exits 0
+on `SKIP`, which covers macOS, root, a missing user bus, cgroup v1, an
+undelegated memory controller and less than eight times the limit available.
+`INCONCLUSIVE` exits 2, for example when a loaded host never admits the job.
+Do not run it in CI or on a host under memory pressure. It has not been
+recorded on a Linux host yet, so the compatibility matrix still describes
+OOM handling as fixture-verified.
 
 `puffkip doctor` reports observed process coverage. Review `agent_action`
 and `coverage_gap` for missing shims or direct Node and runtime invocations.
