@@ -638,7 +638,7 @@ fn wrapper_forwards_term_to_its_own_synthetic_child() {
 }
 
 #[test]
-fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
+fn restart_cancels_unbound_grant_without_reissuing() {
     let mut h = Host::new();
     let mut first = h.submit(1);
     grant(&mut first, 1);
@@ -653,28 +653,12 @@ fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
         bytes: 1 << 20,
     });
     assert_eq!(host, old.host);
-    assert!(matches!(old.result,Reply::Job{job,..} if job.phase==Phase::Uncertain));
-    assert!(
-        matches!(h.call(Request::Plan{key:None,hint:None,bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
-    );
-    for (ticket, verified_stopped) in [(2, true), (1, false)] {
-        assert!(matches!(
-            h.call(Request::Recover {
-                id: "1".into(),
-                ticket,
-                verified_stopped
-            })
-            .result,
-            Reply::Error(_)
-        ));
-    }
-    let out = h.cli(&["recover", "1", "--ticket", "1", "--verified-stopped"]);
-    assert!(out.status.success(), "{out:?}");
+    assert!(matches!(old.result,Reply::Job{job,..} if job.phase==Phase::Cancelled));
     let mut second = h.submit(2);
     grant(&mut second, 2);
     finish(&mut second, 2);
     let snapshot: serde_json::Value = serde_json::from_slice(&snapshot(h.dir.path())).unwrap();
-    assert_eq!(snapshot["recovered"], serde_json::json!([1]));
+    assert_eq!(snapshot["recovered"], serde_json::json!([]));
 }
 
 #[test]
@@ -834,7 +818,12 @@ fn restart_and_recovery_require_detached_groups_to_stop() {
     assert!(matches!(recover(), Reply::Error(_)));
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
-    assert!(matches!(recover(), Reply::Ok));
+    let start = Instant::now();
+    while !matches!(h.call(Request::Why{id:"outer".into()}).result,Reply::Job{job,..} if job.phase==Phase::Finished(0))
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[test]
@@ -862,6 +851,70 @@ fn descendants_hold_reservation_and_completed_id_does_not_repeat() {
 }
 
 #[test]
+fn disconnected_before_bind_is_cancelled_and_retired() {
+    let h = Host::new();
+    let mut stream = h.submit(1);
+    grant(&mut stream, 1);
+    drop(stream);
+    let mut next = h.submit(2);
+    grant(&mut next, 2);
+    finish(&mut next, 2);
+    let data: serde_json::Value = serde_json::from_slice(&snapshot(h.dir.path())).unwrap();
+    assert_eq!(data["jobs"][0]["phase"], "Cancelled");
+    assert!(
+        data["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["ticket"] == 1 && e["reason"] == "never_started")
+    );
+    assert!(
+        matches!(h.call(Request::Why{id:"1".into()}).result, Reply::Job{job,..} if job.ticket == 1 && job.phase == Phase::Cancelled)
+    );
+}
+
+#[test]
+fn external_failure_quarantine_survives_restart_and_preserves_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Host::new();
+    let file = h.dir.path().join("docker");
+    std::fs::write(&file, "#!/bin/sh\nexit 17\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = h.cli(&["run", "--id", "failed", "--", "./docker", "build", "."]);
+    assert_eq!(out.status.code(), Some(17), "{out:?}");
+    let read =
+        |h: &Host| serde_json::from_slice::<serde_json::Value>(&snapshot(h.dir.path())).unwrap();
+    let data = read(&h);
+    assert_eq!(data["jobs"][0]["phase"], "Uncertain");
+    let deadline = data["launches"]["1"]["quarantine_until_ms"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        data["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["ticket"] == 1 && e["reason"] == "external_quarantine")
+    );
+    h.restart();
+    assert!(
+        matches!(h.call(Request::Why{id:"failed".into()}).result,Reply::Job{job,..} if job.phase == Phase::Uncertain)
+    );
+    assert_eq!(read(&h)["launches"]["1"]["quarantine_until_ms"], deadline);
+    h.restart_with(|dir| {
+        let c = rusqlite::Connection::open(dir.join("puffkip.db")).unwrap();
+        c.execute(
+            "UPDATE jobs SET launch=json_set(launch,'$.quarantine_until_ms',1) WHERE ticket=1",
+            [],
+        )
+        .unwrap();
+    });
+    assert!(
+        matches!(h.call(Request::Why{id:"failed".into()}).result,Reply::Job{job,..} if job.phase == Phase::Finished(17))
+    );
+}
+
+#[test]
 fn external_disconnect_retains_live_group_until_verified_recovery() {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
@@ -883,6 +936,7 @@ fn external_disconnect_retains_live_group_until_verified_recovery() {
             pid: child.id(),
             external: true,
             scoped: false,
+            scope_unit: None,
         },
     )
     .unwrap();
@@ -907,7 +961,20 @@ fn external_disconnect_retains_live_group_until_verified_recovery() {
     assert!(
         matches!(h.call(Request::Plan{key:None,hint:None,bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
     );
+    for (ticket, verified_stopped) in [(2, true), (1, false)] {
+        assert!(matches!(
+            h.call(Request::Recover {
+                id: "1".into(),
+                ticket,
+                verified_stopped
+            })
+            .result,
+            Reply::Error(_)
+        ));
+    }
     assert!(matches!(recover(), Reply::Ok));
+    let snapshot: serde_json::Value = serde_json::from_slice(&snapshot(h.dir.path())).unwrap();
+    assert_eq!(snapshot["recovered"], serde_json::json!([1]));
 }
 #[test]
 fn hundred_outstanding_requests_are_exclusive_and_fifo() {
@@ -1867,20 +1934,25 @@ fn live_rotation_preserves_policy_and_restart_fences_outstanding_tickets() {
     finish(&mut c, 4);
     grant(&mut a, 2);
     h.restart();
-    for (id, phase) in [("2", Phase::Uncertain), ("5", Phase::Cancelled)] {
+    for (id, phase) in [("2", Phase::Cancelled), ("5", Phase::Cancelled)] {
         assert!(
             matches!(h.call(Request::Why{id:id.into()}).result,Reply::Job{job,..} if job.phase==phase)
         );
     }
-    let _new = h.submit(6);
+    let mut new = h.submit(6);
+    grant(&mut new, 6);
+    let mut waiting = h.submit(7);
     let Reply::Job {
         decision: Some(d), ..
-    } = h.call(Request::Why { id: "6".into() }).result
+    } = h.call(Request::Why { id: "7".into() }).result
     else {
         panic!()
     };
     assert_eq!(d.outcome, puffkip::policy::Outcome::Wait);
     let e = d.evidence.unwrap();
-    assert!(e.uncertain);
+    assert!(!e.uncertain);
     assert_eq!(e.fairness.unwrap().passes, 0);
+    finish(&mut new, 6);
+    grant(&mut waiting, 7);
+    finish(&mut waiting, 7);
 }

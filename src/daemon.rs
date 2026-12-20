@@ -21,6 +21,7 @@ mod admission;
 mod fair;
 mod settings;
 struct Queue {
+    strict_uncertain: bool,
     epoch: String,
     turns: fair::Turns,
     duplicates: crate::duplicates::Index,
@@ -478,6 +479,16 @@ impl Queue {
         Ok(())
     }
 
+    fn reconcile(&mut self) -> io::Result<()> {
+        let now = self.now();
+        let healthy = self.reading.sample.is_some_and(|s| {
+            now.checked_sub(s.measured_ms)
+                .is_some_and(|age| age <= 1500)
+                && !s.pressure_closed
+        });
+        self.state.reconcile(crate::store::unix_ms(), healthy)
+    }
+
     fn advance(&mut self) -> io::Result<()> {
         if self.streams.is_empty() && self.state.trim()? {
             self.ignore_before = 0;
@@ -509,7 +520,7 @@ impl Queue {
                         .get(&i)
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
                 {
-                    self.state.transition(i, Phase::Uncertain)?;
+                    self.state.cancel(i, "bind_expired")?;
                     self.streams.remove(&i);
                     self.issued.remove(&i);
                     continue;
@@ -553,6 +564,7 @@ impl Queue {
                     pid,
                     external,
                     scoped,
+                    scope_unit,
                 }) = finish.as_ref()
                 {
                     let leader = identity::inspect(*pid).ok().flatten();
@@ -584,6 +596,11 @@ impl Queue {
                                 child_groups: Vec::new(),
                                 external: *external,
                                 scoped: *scoped,
+                                scope_path: scope_unit.as_deref().filter(|_| *scoped).and_then(
+                                    |unit| crate::scope::verified_path(*pid, unit, job.bytes),
+                                ),
+                                identity_verified: false,
+                                quarantine_until_ms: None,
                                 main_exit: None,
                                 oom: None,
                             },
@@ -697,6 +714,8 @@ impl Queue {
                     }
                     self.state.transition(i, phase)?;
                     respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
+                } else if !self.state.launches.contains_key(&job.ticket) {
+                    self.state.cancel(i, "never_started")?;
                 } else {
                     self.state.transition(i, Phase::Uncertain)?;
                 }
@@ -796,7 +815,7 @@ impl Queue {
         ) {
             self.streams.insert(i, socket);
         } else {
-            self.state.transition(i, Phase::Uncertain)?;
+            self.state.cancel(i, "never_started")?;
             self.issued.remove(&i);
         }
         Ok(())
@@ -912,6 +931,7 @@ fn serve_inner(
     }
     let state = State::open(dir)?;
     let mut queue = Queue {
+        strict_uncertain: std::env::var("PUFFKIP_STRICT_UNCERTAIN").as_deref() == Ok("1"),
         turns: Default::default(),
         duplicates: Default::default(),
         epoch: crate::client::random_job_id()?,
@@ -936,6 +956,7 @@ fn serve_inner(
         margin,
     };
     queue.update_cpu(0);
+    queue.reconcile()?;
     let mut last = 0;
     while !stop.load(Ordering::Acquire) {
         let now = start.elapsed().as_millis() as u64;
@@ -964,6 +985,7 @@ fn serve_inner(
                 queue.reading.diagnostics.extend(metrics.read(now));
             }
             queue.update_cpu(now);
+            queue.reconcile()?;
             if queue.protection.enabled()
                 && monitor.native()
                 && std::env::var_os("PUFFKIP_NO_PROCESS_SCAN").is_none()
@@ -1006,6 +1028,7 @@ mod tests {
         state.transition(index, Phase::Running)?;
         let (server, mut client) = UnixStream::pair()?;
         let mut queue = Queue {
+            strict_uncertain: false,
             turns: Default::default(),
             duplicates: Default::default(),
             epoch: String::new(),
@@ -1041,11 +1064,12 @@ mod tests {
                 pid: 1,
                 external: false,
                 scoped: false,
+                scope_unit: None,
             },
         )?;
         queue.advance()?;
         assert!(queue.state.launches.is_empty());
-        assert_eq!(queue.state.jobs[index].phase, Phase::Uncertain);
+        assert_eq!(queue.state.jobs[index].phase, Phase::Cancelled);
         assert!(ipc::receive::<Response>(&mut client).is_err());
         Ok(())
     }

@@ -13,15 +13,69 @@ pub struct Launch {
     pub child_groups: Vec<crate::identity::Identity>,
     pub external: bool,
     pub scoped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_until_ms: Option<u64>,
+    #[serde(skip)]
+    pub identity_verified: bool,
     pub main_exit: Option<i32>,
     pub oom: Option<bool>,
 }
 
+const QUARANTINE_MS: u64 = 90_000;
+
+pub(crate) fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 impl Launch {
+    fn groups_stopped(&self) -> io::Result<bool> {
+        // Check every group even if an earlier group is live. A later identity
+        // contradiction still has to close admission.
+        let mut stopped = true;
+        for leader in std::iter::once(&self.leader).chain(&self.child_groups) {
+            if leader.boot != self.leader.boot
+                || leader.boot.is_empty()
+                || leader.pid == 0
+                || leader.group != leader.pid
+            {
+                return Err(io::Error::other("inconsistent launch identity"));
+            }
+            stopped &= !crate::identity::group_alive(leader)?;
+        }
+        Ok(stopped)
+    }
+
     pub fn stopped(&self) -> bool {
-        std::iter::once(&self.leader)
-            .chain(&self.child_groups)
-            .all(|leader| matches!(crate::identity::group_alive(leader), Ok(false)))
+        self.groups_stopped().unwrap_or(false)
+    }
+
+    fn resolved(&mut self, now: u64, healthy: bool) -> bool {
+        self.check(now, healthy, crate::scope::populated)
+    }
+
+    fn check(
+        &mut self,
+        now: u64,
+        healthy: bool,
+        populated: impl FnOnce(&Path) -> io::Result<bool>,
+    ) -> bool {
+        let stopped = self.groups_stopped();
+        self.identity_verified = stopped.is_ok();
+        if self.scoped {
+            let population = self.scope_path.as_deref().map(populated);
+            self.identity_verified &= matches!(population, Some(Ok(_)));
+            if !matches!(population, Some(Ok(false))) {
+                return false;
+            }
+        }
+        matches!(stopped, Ok(true))
+            && (!self.external
+                || (healthy && self.quarantine_until_ms.is_some_and(|until| now >= until)))
     }
 }
 use std::{
@@ -32,6 +86,8 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 pub struct Event {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub seq: u64,
     pub ticket: u64,
     pub phase: Phase,
@@ -60,8 +116,6 @@ pub struct State {
     db: Option<Connection>,
     #[serde(skip)]
     blockers: BTreeMap<u64, &'static str>,
-    #[serde(skip)]
-    cancel_reason: Option<&'static str>,
 }
 
 impl State {
@@ -111,7 +165,6 @@ impl State {
                         dir: PathBuf::new(),
                         db: None,
                         blockers: BTreeMap::new(),
-                        cancel_reason: None,
                     }
                 }
                 Err(e) => return Err(e),
@@ -140,7 +193,6 @@ impl State {
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('project_salt',lower(hex(randomblob(16))))",[]).map_err(err)?;
         crate::origin::migrate(&db)?;
         crate::timeline::migrate(&db)?;
-        state.cancel_reason = Some("restart");
         state.db = Some(db);
         for name in ["learning.json", "export.next"] {
             match fs::remove_file(dir.join(name)) {
@@ -150,29 +202,30 @@ impl State {
             }
         }
         state.dir = dir.into();
+        let now = unix_ms();
         for index in 0..state.jobs.len() {
-            let phase = match state.jobs[index].phase {
-                Phase::Queued => Phase::Cancelled,
-                Phase::Running => {
-                    let ticket = state.jobs[index].ticket;
-                    match state.launches.get(&ticket) {
-                        Some(
-                            launch @ Launch {
-                                main_exit: Some(code),
-                                ..
-                            },
-                        ) if !launch.external && !launch.scoped && launch.stopped() => {
-                            Phase::Finished(*code)
-                        }
-                        _ => Phase::Uncertain,
+            let ticket = state.jobs[index].ticket;
+            match state.jobs[index].phase {
+                Phase::Queued => state.record(index, Phase::Cancelled, Some("restart")),
+                Phase::Running if !state.launches.contains_key(&ticket) => {
+                    state.record(index, Phase::Cancelled, Some("never_started"));
+                }
+                Phase::Running | Phase::Uncertain => {
+                    if !state.reconcile_one(index, now, false)
+                        && (state.jobs[index].phase == Phase::Running
+                            || state
+                                .launches
+                                .get(&ticket)
+                                .is_some_and(|l| l.external && l.quarantine_until_ms.is_none()))
+                    {
+                        // Start a hold once for interrupted or legacy external launches.
+                        state.record(index, Phase::Uncertain, None);
                     }
                 }
-                _ => continue,
-            };
-            state.record(index, phase);
+                _ => {}
+            }
         }
         state.save()?;
-        state.cancel_reason = None;
         state.trim()?;
         Ok(state)
     }
@@ -230,7 +283,6 @@ impl State {
             dir: dir.into(),
             db: None,
             blockers: BTreeMap::new(),
-            cancel_reason: None,
         };
         let mut stmt=c.prepare("SELECT ticket,data,launch,attribution,recovered,phase,bytes FROM jobs ORDER BY ticket").map_err(err)?;
         let mut rows = stmt.query([]).map_err(err)?;
@@ -325,7 +377,15 @@ impl State {
         for e in &self.events[self.events.partition_point(|e| e.seq <= last)..] {
             changed.insert(e.ticket);
             if !legacy {
-                crate::timeline::event(c, e.ticket, &e.phase, self.cancel_reason)?;
+                // Keep the legacy timeline vocabulary. Event JSON retains the exact cause.
+                let cancel = match e.reason.as_deref() {
+                    Some(
+                        "never_started" | "bind_expired" | "quarantine_expired" | "reconciled_dead",
+                    ) => Some("unknown"),
+                    _ if e.phase == Phase::Cancelled => e.reason.as_deref(),
+                    _ => None,
+                };
+                crate::timeline::event(c, e.ticket, &e.phase, cancel)?;
             }
             c.execute(
                 "INSERT INTO events VALUES(?,?,?)",
@@ -489,11 +549,52 @@ impl State {
         c.commit().map_err(err)?;
         Ok(true)
     }
-    fn record(&mut self, index: usize, phase: Phase) {
+    fn reconcile_one(&mut self, index: usize, now: u64, healthy: bool) -> bool {
+        let Some(launch) = self.launches.get_mut(&self.jobs[index].ticket) else {
+            return false;
+        };
+        if !launch.resolved(now, healthy) {
+            return false;
+        }
+        let phase = launch.main_exit.map_or(Phase::Cancelled, Phase::Finished);
+        let reason = if launch.external {
+            "quarantine_expired"
+        } else {
+            "reconciled_dead"
+        };
+        self.record(index, phase, Some(reason));
+        true
+    }
+
+    pub(crate) fn reconcile(&mut self, now: u64, healthy: bool) -> io::Result<()> {
+        let mut changed = false;
+        for index in 0..self.jobs.len() {
+            if self.jobs[index].phase == Phase::Uncertain {
+                changed |= self.reconcile_one(index, now, healthy);
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, index: usize, phase: Phase, mut reason: Option<&str>) {
         let seq = self.next_seq();
         let job = &mut self.jobs[index];
+        if phase == Phase::Uncertain
+            && let Some(l) = self.launches.get_mut(&job.ticket)
+        {
+            if l.external {
+                l.quarantine_until_ms
+                    .get_or_insert_with(|| unix_ms().saturating_add(QUARANTINE_MS));
+                reason = Some("external_quarantine");
+            }
+            l.resolved(unix_ms(), false);
+        }
         job.phase = phase.clone();
         self.events.push(Event {
+            reason: reason.map(str::to_owned),
             seq,
             ticket: job.ticket,
             phase,
@@ -501,10 +602,9 @@ impl State {
     }
 
     pub fn cancel(&mut self, index: usize, code: &'static str) -> io::Result<()> {
-        self.cancel_reason = Some(code);
-        let result = self.transition(index, Phase::Cancelled);
-        self.cancel_reason = None;
-        result
+        self.blockers.remove(&self.jobs[index].ticket);
+        self.record(index, Phase::Cancelled, Some(code));
+        self.save()
     }
     pub fn blocked(&mut self, ticket: u64, code: &'static str) -> io::Result<()> {
         if self.blockers.get(&ticket) == Some(&code) {
@@ -518,7 +618,7 @@ impl State {
     }
     pub fn transition(&mut self, index: usize, phase: Phase) -> io::Result<()> {
         self.blockers.remove(&self.jobs[index].ticket);
-        self.record(index, phase);
+        self.record(index, phase, None);
         self.save()
     }
 
@@ -540,7 +640,7 @@ impl State {
             bytes,
             phase: Phase::Queued,
         });
-        self.record(index, Phase::Queued);
+        self.record(index, Phase::Queued, None);
         self.save_work(work)?;
         Ok(index)
     }
@@ -566,6 +666,49 @@ fn phase(p: &Phase) -> &'static str {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_scope_and_identity_errors_fail_closed_until_verified() {
+        let mut launch: Launch = serde_json::from_value(serde_json::json!({
+            "leader":{"boot":"prior-boot","pid":77,"group":77,"parent":1,"started":5},
+            "scoped":true,"external":false,"oom":null,"main_exit":null
+        }))
+        .unwrap();
+        assert!(!launch.resolved(0, false));
+        assert!(!launch.identity_verified);
+        launch.scope_path = Some("fixture.scope".into());
+        assert!(!launch.check(0, false, |_| Ok(true)));
+        assert!(launch.identity_verified);
+        assert!(!launch.check(0, false, |_| Err(io::Error::other("missing"))));
+        assert!(!launch.identity_verified);
+        assert!(launch.check(0, false, |_| Ok(false)));
+        launch.leader.group += 1;
+        assert!(!launch.check(0, false, |_| Ok(false)));
+        assert!(!launch.identity_verified);
+    }
+
+    #[test]
+    fn prior_boot_retires_local_uncertainty_without_an_exit() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut state = State::open(tmp.path())?;
+        let i = state.enqueue("prior".into(), 10)?;
+        state.launches.insert(
+            1,
+            serde_json::from_value(serde_json::json!({
+                "leader":{"boot":"prior-boot","pid":77,"group":77,"parent":1,"started":5},
+                "scoped":false,"external":false,"oom":null,"main_exit":null
+            }))?,
+        );
+        state.transition(i, Phase::Uncertain)?;
+        drop(state);
+        let next = State::open(tmp.path())?;
+        assert_eq!(next.jobs[i].phase, Phase::Cancelled);
+        assert_eq!(
+            next.events.last().unwrap().reason.as_deref(),
+            Some("reconciled_dead")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn restart_fences_grants_and_cancels_waiters() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut state = State::open(tmp.path())?;
@@ -574,7 +717,7 @@ mod tests {
         state.enqueue("second".into(), 20)?;
         let next = State::open(tmp.path())?;
         assert_eq!(next.host, state.host);
-        assert_eq!(next.jobs[0].phase, Phase::Uncertain);
+        assert_eq!(next.jobs[0].phase, Phase::Cancelled);
         assert_eq!(next.jobs[1].phase, Phase::Cancelled);
         assert_eq!(next.events.len(), 5);
         assert_eq!(State::open(tmp.path())?.events.len(), 5);

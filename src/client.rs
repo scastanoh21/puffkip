@@ -644,6 +644,7 @@ fn bind_child(
         pid,
         external,
         scoped,
+        scope_unit: scoped.then(|| crate::scope::unit_for(pid)).flatten(),
     }) {
         Ok(response) => {
             connection.stream.set_read_timeout(None)?;
@@ -1326,6 +1327,7 @@ mod tests {
                 pid,
                 external,
                 scoped,
+                ..
             } => {
                 assert_eq!(id, expected_id);
                 assert_eq!(ticket, expected_ticket);

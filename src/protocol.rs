@@ -21,6 +21,8 @@ pub enum Request {
         pid: u32,
         external: bool,
         scoped: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_unit: Option<String>,
     },
     MainExit {
         #[serde(default)]

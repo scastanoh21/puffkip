@@ -47,6 +47,48 @@ pub struct Scope {
     oom_kill_baseline: u64,
 }
 
+pub(crate) fn unit_for(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = linux_attach::check_pid_cgroup_v2(&linux_attach::RealHost, pid).ok()?;
+        let name = path.file_name()?.to_str()?;
+        (name.starts_with(&format!("puffkip-{pid}-")) && name.ends_with(".scope"))
+            .then(|| name.to_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+// Persist only a kernel-derived relative path after independent limit and membership readback.
+pub(crate) fn verified_path(pid: u32, unit: &str, bytes: u64) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        if unit_for(pid).as_deref() != Some(unit) {
+            return None;
+        }
+        linux_attach::verify_scope(&linux_attach::RealHost, pid, unit, bytes)
+            .ok()
+            .map(|s| s.relative)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, unit, bytes);
+        None
+    }
+}
+
+pub(crate) fn populated(relative: &Path) -> io::Result<bool> {
+    Scope {
+        root: "/sys/fs/cgroup".into(),
+        relative: relative.into(),
+        oom_kill_baseline: 0,
+    }
+    .populated()
+}
+
 impl Scope {
     /// Whether the scope's `memory.events` `oom_kill` counter increased since
     /// attachment. A missing or malformed file or a reset counter is unknown
@@ -467,7 +509,7 @@ mod linux_attach {
         Ok(())
     }
 
-    fn check_pid_cgroup_v2(host: &dyn Host, pid: u32) -> io::Result<PathBuf> {
+    pub(super) fn check_pid_cgroup_v2(host: &dyn Host, pid: u32) -> io::Result<PathBuf> {
         let path = host.proc_root().join(pid.to_string()).join("cgroup");
         let raw = host.read(&path, MAX_CONTROL_FILE)?;
         let text = std::str::from_utf8(&raw).map_err(|_| invalid("proc cgroup is not utf8"))?;
@@ -563,7 +605,12 @@ mod linux_attach {
         .collect()
     }
 
-    fn verify_scope(host: &dyn Host, pid: u32, unit: &str, bytes: u64) -> io::Result<Scope> {
+    pub(super) fn verify_scope(
+        host: &dyn Host,
+        pid: u32,
+        unit: &str,
+        bytes: u64,
+    ) -> io::Result<Scope> {
         let relative = check_pid_cgroup_v2(host, pid)?;
         validate_relative_path(&relative)?;
         if relative.file_name().and_then(|name| name.to_str()) != Some(unit) {

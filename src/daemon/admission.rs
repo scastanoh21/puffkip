@@ -54,6 +54,7 @@ impl Queue {
     }
     pub(super) fn raw(&self, bytes: u64, ticket: u64, head: u64, backfill: bool) -> Decision {
         let mut uncertain = false;
+        let mut freeze = false;
         let mut credited = 0u64;
         let active: Vec<_> = self
             .state
@@ -61,7 +62,15 @@ impl Queue {
             .iter()
             .filter(|j| matches!(j.phase, Phase::Running | Phase::Uncertain))
             .map(|j| {
-                uncertain |= j.phase == Phase::Uncertain;
+                if j.phase == Phase::Uncertain {
+                    uncertain = true;
+                    freeze |= self.strict_uncertain
+                        || self
+                            .state
+                            .launches
+                            .get(&j.ticket)
+                            .is_none_or(|l| !l.identity_verified);
+                }
                 // Private dirty pages can offset host growth, never an unverified cgroup charge.
                 let resident = if self.config.adaptive
                     && j.phase == Phase::Running
@@ -123,7 +132,7 @@ impl Queue {
             // Keep the 0.6 wire vocabulary. New clients can distinguish each gate.
             for (closed, reason) in [
                 (cpu_blocked || e.prevention.is_some(), Reason::Pressure),
-                (uncertain, Reason::AtCapacity),
+                (freeze, Reason::AtCapacity),
                 (self.state.draining, Reason::Draining),
             ] {
                 if closed && !d.reasons.contains(&reason) {
@@ -236,6 +245,7 @@ mod tests {
     use super::*;
     fn queue(dir: &Path) -> Queue {
         let mut q = Queue {
+            strict_uncertain: false,
             turns: Default::default(),
             duplicates: Default::default(),
             epoch: String::new(),
@@ -368,6 +378,51 @@ mod tests {
         assert!(q.decision(700, 2).evidence.unwrap().uncertain);
         assert_eq!(q.turn(fair), None);
     }
+    #[test]
+    fn external_hold_charges_one_slot_and_full_bytes_until_healthy_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = queue(dir.path());
+        let launch: Launch = serde_json::from_value(serde_json::json!({
+            "leader":{"boot":"prior-boot","pid":77,"group":77,"parent":1,"started":5},
+            "scoped":false,"external":true,"oom":null,"main_exit":null
+        }))
+        .unwrap();
+        q.state.launches.insert(5, launch);
+        q.state.transition(4, Phase::Uncertain).unwrap();
+        let d = q.raw(300, 1, 1, false);
+        assert_eq!(d.pending_growth, 200);
+        assert_eq!(d.outcome, Outcome::Grant);
+        assert!(d.evidence.unwrap().uncertain);
+        assert_eq!(q.raw(301, 1, 1, false).outcome, Outcome::Wait);
+        q.strict_uncertain = true;
+        assert_eq!(q.raw(1, 1, 1, false).outcome, Outcome::Wait);
+        q.strict_uncertain = false;
+        q.config.max_active = 1;
+        assert_eq!(q.raw(1, 1, 1, false).outcome, Outcome::Wait);
+        let deadline = q.state.launches[&5].quarantine_until_ms.unwrap();
+        q.state.reconcile(deadline - 1, true).unwrap();
+        assert_eq!(q.state.jobs[4].phase, Phase::Uncertain);
+        q.state.launches.get_mut(&5).unwrap().quarantine_until_ms = Some(0);
+        let sample = q.reading.sample.take();
+        q.reconcile().unwrap();
+        assert_eq!(q.state.jobs[4].phase, Phase::Uncertain);
+        q.reading.sample = sample;
+        q.start = Instant::now() - Duration::from_secs(2);
+        q.reconcile().unwrap();
+        assert_eq!(q.state.jobs[4].phase, Phase::Uncertain);
+        q.start = Instant::now();
+        q.reading.sample.as_mut().unwrap().pressure_closed = true;
+        q.reconcile().unwrap();
+        assert_eq!(q.state.jobs[4].phase, Phase::Uncertain);
+        q.reading.sample.as_mut().unwrap().pressure_closed = false;
+        q.reconcile().unwrap();
+        assert_eq!(q.state.jobs[4].phase, Phase::Cancelled);
+        assert_eq!(
+            q.state.events.last().unwrap().reason.as_deref(),
+            Some("quarantine_expired")
+        );
+    }
+
     #[test]
     fn no_shortcut_around_safety_or_serial_mode() {
         let dir = tempfile::tempdir().unwrap();
