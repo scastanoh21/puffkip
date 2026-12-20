@@ -47,7 +47,7 @@ def exercise(home):
         for ticket in (1, 2, 3):
             db.execute("INSERT INTO jobs(ticket,phase,bytes,data,recovered) VALUES(?,?,?,?,0)",
                        (ticket, "cancelled" if ticket == 3 else "finished", "1", "{}"))
-            db.execute("INSERT INTO timeline VALUES(?,?,?,?,?,?)",
+            db.execute("INSERT INTO timeline(ticket,queued_ms,started_ms,ended_ms,cancel,blocker) VALUES(?,?,?,?,?,?)",
                        (ticket, now - 5000, None if ticket == 3 else now - 4000,
                         now - 1000, "requested" if ticket == 3 else None, "capacity"))
         db.execute("INSERT INTO wait_log VALUES(3,?,'capacity')", (now - 4900,))

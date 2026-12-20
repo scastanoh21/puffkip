@@ -28,7 +28,7 @@ def exercise(home):
                     print(width, next(line for line in frame.splitlines() if ("macOS" if mac else "PSI") in line))
                     if width > 100:
                         app.send(b"e")
-                        frame = app.until_screen(lambda t: "Context" in t and "Missing" in t,
+                        frame = app.until_screen(lambda t: "Context" in t and "Missing" in t and "Queue" not in t,
                                                  "grouped coverage").decode()
                         assert "fixture-local-handle" not in frame
                         assert any("codex" in line and "Orca" in line for line in frame.splitlines())
