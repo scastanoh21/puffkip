@@ -49,12 +49,23 @@ pub fn member(leader: &Identity, candidate: u32) -> io::Result<bool> {
     member_with(&SystemProbe, leader, candidate)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Descendant {
+    Yes,
+    No,
+    Inconclusive,
+}
+
 /// Verify that `candidate` is a live strict descendant of the live leader.
 /// Ancestry is followed through parent links across session and process-group
 /// boundaries within a bounded chain. Every inspected process must share the
 /// leader's boot identity, preserve start-token order, and still describe the
 /// same live identity with the same parent when the chain is reinspected.
 pub fn descendant(leader: &Identity, candidate: u32) -> io::Result<bool> {
+    Ok(ancestry(leader, candidate)? == Descendant::Yes)
+}
+
+pub(crate) fn ancestry(leader: &Identity, candidate: u32) -> io::Result<Descendant> {
     descendant_with(&SystemProbe, leader, candidate)
 }
 
@@ -180,23 +191,27 @@ fn member_with<P: Probe>(probe: &P, leader: &Identity, candidate: u32) -> io::Re
     }
 }
 
-fn descendant_with<P: Probe>(probe: &P, leader: &Identity, candidate: u32) -> io::Result<bool> {
+fn descendant_with<P: Probe>(
+    probe: &P,
+    leader: &Identity,
+    candidate: u32,
+) -> io::Result<Descendant> {
     if candidate == 0 {
-        return Ok(false);
+        return Ok(Descendant::No);
     }
 
     let Some(live_leader) = inspect_with(probe, leader.pid)? else {
-        return Ok(false);
+        return Ok(Descendant::No);
     };
     if !same_process(&live_leader, leader) || candidate == leader.pid {
-        return Ok(false);
+        return Ok(Descendant::No);
     }
 
     let Some(start) = inspect_with(probe, candidate)? else {
-        return Ok(false);
+        return Ok(Descendant::No);
     };
     if start.boot != leader.boot || start.started < leader.started {
-        return Ok(false);
+        return Ok(Descendant::No);
     }
 
     let mut chain = vec![start];
@@ -207,19 +222,19 @@ fn descendant_with<P: Probe>(probe: &P, leader: &Identity, candidate: u32) -> io
         let current = chain.last().expect("descendant chain is non-empty");
         if current.pid == leader.pid {
             if !same_process(current, leader) {
-                return Ok(false);
+                return Ok(Descendant::No);
             }
             break;
         }
         if steps >= MAX_ANCESTRY_DEPTH {
-            return Ok(false);
+            return Ok(Descendant::Inconclusive);
         }
         let parent = current.parent;
         if parent == 0 || parent == current.pid || !visited.insert(parent) {
-            return Ok(false);
+            return Ok(Descendant::No);
         }
         let Some(next) = inspect_with(probe, parent)? else {
-            return Ok(false);
+            return Ok(Descendant::No);
         };
         // An older ancestor rules out this branch. Avoid walking unrelated
         // submissions into system processes we may not be allowed to read.
@@ -227,7 +242,7 @@ fn descendant_with<P: Probe>(probe: &P, leader: &Identity, candidate: u32) -> io
             || next.started > current.started
             || next.started < leader.started
         {
-            return Ok(false);
+            return Ok(Descendant::No);
         }
         chain.push(next);
         steps += 1;
@@ -238,13 +253,13 @@ fn descendant_with<P: Probe>(probe: &P, leader: &Identity, candidate: u32) -> io
     // produce a stale true result.
     for recorded in &chain {
         let Some(again) = inspect_with(probe, recorded.pid)? else {
-            return Ok(false);
+            return Ok(Descendant::Inconclusive);
         };
         if recorded != &again {
-            return Ok(false);
+            return Ok(Descendant::Inconclusive);
         }
     }
-    Ok(true)
+    Ok(Descendant::Yes)
 }
 
 fn group_alive_with<P: Probe>(probe: &P, leader: &Identity) -> io::Result<bool> {
@@ -983,12 +998,27 @@ mod tests {
         probe.insert(identity(102, 1_020, 600, 101));
         probe.insert(identity(103, 1_030, 100, 102));
 
-        assert!(descendant_with(&probe, &leader, 101).unwrap());
-        assert!(descendant_with(&probe, &leader, 102).unwrap());
-        assert!(descendant_with(&probe, &leader, 103).unwrap());
-        assert!(!descendant_with(&probe, &leader, 100).unwrap());
-        assert!(!descendant_with(&probe, &leader, 0).unwrap());
-        assert!(!descendant_with(&probe, &leader, 999).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 101).unwrap(),
+            Descendant::Yes
+        );
+        assert_eq!(
+            descendant_with(&probe, &leader, 102).unwrap(),
+            Descendant::Yes
+        );
+        assert_eq!(
+            descendant_with(&probe, &leader, 103).unwrap(),
+            Descendant::Yes
+        );
+        assert_eq!(
+            descendant_with(&probe, &leader, 100).unwrap(),
+            Descendant::No
+        );
+        assert_eq!(descendant_with(&probe, &leader, 0).unwrap(), Descendant::No);
+        assert_eq!(
+            descendant_with(&probe, &leader, 999).unwrap(),
+            Descendant::No
+        );
     }
 
     #[test]
@@ -1002,19 +1032,37 @@ mod tests {
         probe.insert(identity(105, 1_020, 100, 104));
         probe.insert(identity(106, 1_030, 500, 1));
         probe.insert(identity(107, 1_040, 500, 0));
-        assert!(!descendant_with(&probe, &leader, 104).unwrap());
-        assert!(!descendant_with(&probe, &leader, 105).unwrap());
-        assert!(!descendant_with(&probe, &leader, 106).unwrap());
-        assert!(!descendant_with(&probe, &leader, 107).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 104).unwrap(),
+            Descendant::No
+        );
+        assert_eq!(
+            descendant_with(&probe, &leader, 105).unwrap(),
+            Descendant::No
+        );
+        assert_eq!(
+            descendant_with(&probe, &leader, 106).unwrap(),
+            Descendant::No
+        );
+        assert_eq!(
+            descendant_with(&probe, &leader, 107).unwrap(),
+            Descendant::No
+        );
 
         let mut probe = FixtureProbe::new(BOOT);
         probe.insert(child.clone());
-        assert!(!descendant_with(&probe, &leader, 101).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 101).unwrap(),
+            Descendant::No
+        );
 
         let mut probe = FixtureProbe::new(BOOT);
         probe.insert(identity(100, 2_000, 100, 1));
         probe.insert(child.clone());
-        assert!(!descendant_with(&probe, &leader, 101).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 101).unwrap(),
+            Descendant::No
+        );
 
         let mut probe = FixtureProbe::new("linux:other-boot");
         probe.insert(Identity {
@@ -1025,7 +1073,10 @@ mod tests {
             boot: "linux:other-boot".to_string(),
             ..child.clone()
         });
-        assert!(!descendant_with(&probe, &leader, 101).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 101).unwrap(),
+            Descendant::No
+        );
 
         let mut probe = FixtureProbe::new(BOOT);
         probe.insert(leader.clone());
@@ -1033,7 +1084,10 @@ mod tests {
             boot: "linux:other-boot".to_string(),
             ..child
         });
-        assert!(!descendant_with(&probe, &leader, 101).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 101).unwrap(),
+            Descendant::No
+        );
     }
 
     #[test]
@@ -1050,10 +1104,22 @@ mod tests {
         probe.insert(other_boot);
         probe.insert(identity(106, 1_020, 600, 105));
 
-        assert!(!descendant_with(&probe, &leader, 101).unwrap());
-        assert!(!descendant_with(&probe, &leader, 103).unwrap());
-        assert!(descendant_with(&probe, &leader, 104).unwrap());
-        assert!(!descendant_with(&probe, &leader, 106).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 101).unwrap(),
+            Descendant::No
+        );
+        assert_eq!(
+            descendant_with(&probe, &leader, 103).unwrap(),
+            Descendant::No
+        );
+        assert_eq!(
+            descendant_with(&probe, &leader, 104).unwrap(),
+            Descendant::Yes
+        );
+        assert_eq!(
+            descendant_with(&probe, &leader, 106).unwrap(),
+            Descendant::No
+        );
     }
 
     #[test]
@@ -1067,18 +1133,30 @@ mod tests {
             let parent = if depth == 1 { 1 } else { pid - 1 };
             probe.insert(identity(pid, 200 + u64::from(depth), 2_000 + depth, parent));
         }
-        assert!(descendant_with(&probe, &leader, 1_000 + max).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 1_000 + max).unwrap(),
+            Descendant::Yes
+        );
         let deepest = 1_000 + max;
         probe.insert(identity(deepest + 1, 900, 9_000, deepest));
-        assert!(!descendant_with(&probe, &leader, deepest + 1).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, deepest + 1).unwrap(),
+            Descendant::Inconclusive
+        );
 
         let mut probe = FixtureProbe::new(BOOT);
         probe.insert(leader);
         probe.insert(identity(201, 201, 500, 202));
         probe.insert(identity(202, 202, 600, 201));
         probe.insert(identity(203, 203, 700, 203));
-        assert!(!descendant_with(&probe, &identity(1, 100, 1, 0), 201).unwrap());
-        assert!(!descendant_with(&probe, &identity(1, 100, 1, 0), 203).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &identity(1, 100, 1, 0), 201).unwrap(),
+            Descendant::No
+        );
+        assert_eq!(
+            descendant_with(&probe, &identity(1, 100, 1, 0), 203).unwrap(),
+            Descendant::No
+        );
     }
 
     #[derive(Default)]
@@ -1147,23 +1225,38 @@ mod tests {
 
         let mut probe = descendant_chain_probe();
         probe.replace_on(102, 2, Some(identity(102, 2_000, 600, 101)));
-        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 102).unwrap(),
+            Descendant::Inconclusive
+        );
 
         let mut probe = descendant_chain_probe();
         probe.replace_on(102, 2, Some(identity(102, 1_020, 600, 1)));
-        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 102).unwrap(),
+            Descendant::Inconclusive
+        );
 
         let mut probe = descendant_chain_probe();
         probe.replace_on(101, 2, Some(identity(101, 1_010, 500, 1)));
-        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 102).unwrap(),
+            Descendant::Inconclusive
+        );
 
         let mut probe = descendant_chain_probe();
         probe.replace_on(102, 2, None);
-        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 102).unwrap(),
+            Descendant::Inconclusive
+        );
 
         let mut probe = descendant_chain_probe();
         probe.replace_on(100, 3, Some(identity(100, 2_000, 100, 1)));
-        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+        assert_eq!(
+            descendant_with(&probe, &leader, 102).unwrap(),
+            Descendant::Inconclusive
+        );
 
         let mut probe = descendant_chain_probe();
         probe.fail_on(101, 2, io::ErrorKind::PermissionDenied);

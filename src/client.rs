@@ -16,7 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MIB: u64 = 1024 * 1024;
 #[cfg(test)]
@@ -201,7 +201,10 @@ where
                 Some(id) => id,
                 None => random_job_id()?,
             };
-            let socket = socket_path()?;
+            let socket = match socket_path() {
+                Err(e) if bypass(&e, scope) => return launch(&argv),
+                result => result?,
+            };
             run_job(&socket, &id, bytes, &argv, scope, env, launch)
         }
         ClientCommand::Plan { mib, argv, .. } => {
@@ -368,8 +371,7 @@ fn requested_bytes(mib: Option<u64>, argv: &[OsString]) -> io::Result<u64> {
 }
 
 fn single(path: &Path, request: Request) -> io::Result<Response> {
-    let mut connection = Connection::open(path)?;
-    connection.exchange(request)
+    ipc::exchange_timeout(path, &request, Duration::from_secs(5))
 }
 
 fn control(path: &Path, request: Request, json: bool) -> io::Result<i32> {
@@ -761,13 +763,20 @@ where
         ticket,
         code,
         oom,
-    })?;
-    match main_exit.result {
-        Reply::Ok => {}
-        Reply::Error(message) => return Err(io::Error::other(message)),
-        _ => return Err(protocol_error("expected Ok in response to MainExit")),
+    });
+    if !matches!(
+        main_exit,
+        Ok(Response {
+            result: Reply::Ok,
+            ..
+        })
+    ) {
+        let _ = writeln!(
+            io::stderr(),
+            "puffkip: MainExit unconfirmed for ticket #{ticket}, child exited {code}"
+        );
+        return Ok(code);
     }
-
     loop {
         let group_alive = env.group_alive(&identity)?;
         if !group_alive {
@@ -786,8 +795,30 @@ where
         env.sleep(WAIT_POLL_INTERVAL);
     }
 
-    finish_job(connection, id, ticket, code)?;
+    if finish_job(connection, id, ticket, code).is_err() {
+        let _ = writeln!(
+            io::stderr(),
+            "puffkip: Finish unconfirmed for ticket #{ticket}, child exited {code}"
+        );
+    }
     Ok(code)
+}
+
+fn bypass(error: &io::Error, scoped: bool) -> bool {
+    if !scoped
+        && matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
+        && std::env::var("PUFFKIP_ON_DAEMON_DOWN").as_deref() == Ok("bypass")
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "puffkip: daemon unavailable, bypassing admission by request"
+        );
+        return true;
+    }
+    false
 }
 
 fn run_job<E, F>(
@@ -805,7 +836,18 @@ where
 {
     ensure_job_id(id)?;
     let attribution = env.attribution();
-    let mut connection = Connection::open(path)?;
+    let mut connection = match UnixStream::connect(path) {
+        Err(e) if bypass(&e, scope_requested) => return launch(argv),
+        result => Connection::open(result?)?,
+    };
+    let max_wait = std::env::var_os("PUFFKIP_MAX_WAIT_SECS")
+        .map(|v| {
+            v.to_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .ok_or_else(|| io::Error::other("PUFFKIP_MAX_WAIT_SECS requires whole seconds"))
+        })
+        .transpose()?;
     let hint = hint(argv, env.mode(), env.explicit());
     // Validate the daemon's grant against the class-specific hard floor.
     let minimum = match hint
@@ -861,7 +903,37 @@ where
         );
     }
 
-    let offered_response = connection.receive()?;
+    let now = Instant::now();
+    let deadline = max_wait
+        .map(|d| now.checked_add(d).ok_or(io::ErrorKind::InvalidInput))
+        .transpose()?;
+    let notice = now + Duration::from_millis(150);
+    if !ipc::readable(
+        &connection.stream,
+        deadline.map_or(notice, |d| d.min(notice)),
+    )? {
+        let _ = writeln!(
+            io::stderr(),
+            "puffkip: ticket #{ticket} queued (waiting for slot/budget)"
+        );
+    }
+    let on_timeout = |e: io::Error| {
+        if deadline.is_some() && e.kind() == io::ErrorKind::TimedOut {
+            let _ = ipc::exchange_timeout(
+                path,
+                &Request::Cancel { id: id.to_owned() },
+                Duration::from_millis(250),
+            );
+            return io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "ticket #{ticket} exceeded PUFFKIP_MAX_WAIT_SECS, cancellation requested. Check puffkip why {id}"
+                ),
+            );
+        }
+        e
+    };
+    let offered_response = connection.receive_until(deadline).map_err(on_timeout)?;
     let offered = match offered_response.result {
         Reply::Offer(job) => job,
         Reply::Job { job, .. } => return terminal_job_code(&job, id),
@@ -875,10 +947,16 @@ where
         ));
     }
 
-    let confirmed = connection.exchange(Request::Confirm {
-        id: offered.id.clone(),
-        ticket,
-    })?;
+    ipc::send(
+        &mut connection.stream,
+        &Request::Confirm {
+            id: offered.id.clone(),
+            ticket,
+        },
+    )?;
+    let confirmed = connection
+        .receive_until(deadline.or_else(|| Some(Instant::now() + Duration::from_secs(5))))
+        .map_err(on_timeout)?;
     let permit = match confirmed.result {
         Reply::Permit(job) => job,
         Reply::Job { job, .. } => return terminal_job_code(&job, id),
@@ -955,19 +1033,28 @@ struct Connection {
 }
 
 impl Connection {
-    fn open(path: &Path) -> io::Result<Self> {
-        let stream = UnixStream::connect(path)?;
+    fn open(stream: UnixStream) -> io::Result<Self> {
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         ipc::authenticate(&stream)?;
         Ok(Self { stream, host: None })
     }
 
     fn exchange(&mut self, request: Request) -> io::Result<Response> {
         ipc::send(&mut self.stream, &request)?;
-        self.receive()
+        self.receive_until(Some(
+            Instant::now()
+                + self
+                    .stream
+                    .read_timeout()?
+                    .unwrap_or(Duration::from_secs(5)),
+        ))
     }
 
-    fn receive(&mut self) -> io::Result<Response> {
-        let response: Response = ipc::receive(&mut self.stream)?;
+    fn receive_until(&mut self, deadline: Option<Instant>) -> io::Result<Response> {
+        let response: Response = match deadline {
+            Some(d) => ipc::receive_with_deadline(&mut self.stream, d)?,
+            None => ipc::receive(&mut self.stream)?,
+        };
         record_host(&mut self.host, &response.host)?;
         Ok(response)
     }
@@ -2624,6 +2711,37 @@ mod tests {
     }
 
     #[test]
+    fn lost_finish_ack_preserves_child_failure() {
+        let (_dir, path, listener) = test_listener();
+        let id = "finish-disconnect";
+        let server =
+            permit_and_bind_server(listener, id, MIB, 7, 4242, (false, false), move |stream| {
+                expect_main_exit(stream, id, 7, 23, None);
+                send_reply(stream, Reply::Ok);
+                assert!(matches!(
+                    ipc::receive::<Request>(stream),
+                    Ok(Request::Finish { code: 23, .. })
+                ));
+            });
+        let env = MockEnvironment::new();
+        env.state.borrow_mut().wait_code = 23;
+        assert_eq!(
+            run_job(
+                &path,
+                id,
+                MIB,
+                &[OsString::from("cargo")],
+                false,
+                &env,
+                |_| panic!("unexpected direct execution")
+            )
+            .unwrap(),
+            23
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn errors_after_start_disconnect_without_finish_or_replay() {
         let bytes = 2 * MIB;
         let pid = 4242;
@@ -2676,7 +2794,7 @@ mod tests {
             },
         );
         let env = MockEnvironment::new();
-        let error = run_job(
+        let code = run_job(
             &path,
             id,
             bytes,
@@ -2685,8 +2803,8 @@ mod tests {
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
-        .expect_err("MainExit error");
-        assert_eq!(error.kind(), io::ErrorKind::Other);
+        .unwrap();
+        assert_eq!(code, 0);
         let state = env.state.borrow();
         assert_eq!(state.wait_calls, 1);
         assert_eq!(state.group_checks, 0);

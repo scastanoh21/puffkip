@@ -5,6 +5,7 @@ use rusqlite::{Connection, params};
 use crate::protocol::{Job, Phase};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 
 #[derive(Serialize, Deserialize)]
 pub struct Launch {
@@ -118,6 +119,17 @@ pub struct State {
     blockers: BTreeMap<u64, &'static str>,
 }
 
+// Timeline writes are advisory. A failed savepoint rollback means the enclosing
+// transaction itself is compromised and must still fail closed.
+fn telemetry(c: &Connection, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    c.execute_batch("SAVEPOINT telemetry").map_err(err)?;
+    if let Err(e) = write() {
+        c.execute_batch("ROLLBACK TO telemetry").map_err(err)?;
+        let _ = writeln!(std::io::stderr(), "puffkip: timeline unavailable: {e}");
+    }
+    c.execute_batch("RELEASE telemetry").map_err(err)
+}
+
 impl State {
     pub fn open(dir: &Path) -> io::Result<Self> {
         let file = dir.join("puffkip.db");
@@ -189,6 +201,10 @@ impl State {
         }
         // Open writable first so SQLite can recover a hot rollback journal.
         let db = db::open(dir, true)?;
+        db::check(&db)?;
+        // SQLite derives WAL and shared memory permissions from the private main file.
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+            .map_err(err)?;
         let mut state = Self::snapshot(dir)?;
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('project_salt',lower(hex(randomblob(16))))",[]).map_err(err)?;
         crate::origin::migrate(&db)?;
@@ -226,7 +242,7 @@ impl State {
             }
         }
         state.save()?;
-        state.trim()?;
+        state.trim_batch(usize::MAX)?;
         Ok(state)
     }
 
@@ -347,11 +363,25 @@ impl State {
             .ok_or_else(|| io::Error::other("read-only state"))
     }
     pub fn save(&self) -> io::Result<()> {
-        self.save_work(None)
+        self.save_work(None, None)
     }
-    fn save_work(&self, work: Option<crate::learning::Hint>) -> io::Result<()> {
+    fn save_work(
+        &self,
+        work: Option<crate::learning::Hint>,
+        requested: Option<u64>,
+    ) -> io::Result<()> {
         let tx = self.conn()?.unchecked_transaction().map_err(err)?;
         self.persist(&tx, false, work)?;
+        if let Some(raw) = requested {
+            tx.execute(
+                "INSERT INTO meta VALUES(?,?)",
+                params![
+                    format!("requested_{}", self.next_ticket() - 1),
+                    raw.to_string()
+                ],
+            )
+            .map_err(err)?;
+        }
         tx.commit().map_err(err)
     }
     fn persist(
@@ -385,7 +415,7 @@ impl State {
                     _ if e.phase == Phase::Cancelled => e.reason.as_deref(),
                     _ => None,
                 };
-                crate::timeline::event(c, e.ticket, &e.phase, cancel)?;
+                telemetry(c, || crate::timeline::event(c, e.ticket, &e.phase, cancel))?;
             }
             c.execute(
                 "INSERT INTO events VALUES(?,?,?)",
@@ -483,11 +513,17 @@ impl State {
         }
         Ok(true)
     }
+    pub fn needs_trim(&self) -> bool {
+        self.jobs.len() > 4096 || self.events.len() > 16384 || self.nested.len() > 4096
+    }
     pub fn trim(&mut self) -> io::Result<bool> {
-        if self.jobs.len() <= 4096 && self.events.len() <= 16384 && self.nested.len() <= 4096 {
+        self.trim_batch(64)
+    }
+    fn trim_batch(&mut self, limit: usize) -> io::Result<bool> {
+        if !self.needs_trim() {
             return Ok(false);
         }
-        let mut remove = self.jobs.len().saturating_sub(3584);
+        let mut remove = self.jobs.len().saturating_sub(3584).min(limit);
         let newest = self.next_ticket() - 1;
         let mut retired = vec![];
         self.jobs.retain(|j| {
@@ -501,7 +537,11 @@ impl State {
             retired.push((j.id.clone(), j.ticket));
             false
         });
-        let expired = self.events.len().saturating_sub(14336);
+        let expired = self
+            .events
+            .len()
+            .saturating_sub(14336)
+            .min(limit.saturating_mul(8));
         self.events.drain(..expired);
         let c = self
             .db
@@ -509,12 +549,16 @@ impl State {
             .unwrap()
             .unchecked_transaction()
             .map_err(err)?;
+        let mut added = 0;
         for (id, t) in retired {
             for bit in bits(&id) {
-                c.execute("INSERT OR IGNORE INTO retired VALUES(?)", [bit])
+                added += c
+                    .execute("INSERT OR IGNORE INTO retired VALUES(?)", [bit])
                     .map_err(err)?;
             }
             c.execute("DELETE FROM jobs WHERE ticket=?", [t])
+                .map_err(err)?;
+            c.execute("DELETE FROM meta WHERE key=?", [format!("requested_{t}")])
                 .map_err(err)?;
             self.launches.remove(&t);
             self.attributions.remove(&t);
@@ -524,10 +568,11 @@ impl State {
         nested.sort();
         for (_, id) in nested
             .into_iter()
-            .take(self.nested.len().saturating_sub(3584))
+            .take(self.nested.len().saturating_sub(3584).min(limit))
         {
             for bit in bits(&id) {
-                c.execute("INSERT OR IGNORE INTO retired VALUES(?)", [bit])
+                added += c
+                    .execute("INSERT OR IGNORE INTO retired VALUES(?)", [bit])
                     .map_err(err)?;
             }
             c.execute("DELETE FROM nested WHERE id=?", [&id])
@@ -545,7 +590,27 @@ impl State {
             c.execute("UPDATE meta SET value=? WHERE key=?", params![v, k])
                 .map_err(err)?;
         }
-        crate::timeline::trim(&c)?;
+        // Never rotate away consumed IDs. The legacy hash space bounds row count.
+        if added > 0 {
+            let occupied: u32 = c
+                .query_row(
+                    "INSERT INTO meta(key,value) VALUES('retired_bits',
+                    CASE WHEN EXISTS(SELECT 1 FROM meta WHERE key='retired_bits')
+                    THEN ?1 ELSE (SELECT count(*) FROM retired) END)
+                 ON CONFLICT(key) DO UPDATE SET value=value+?1
+                 RETURNING CAST(value AS INTEGER)",
+                    [added],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if occupied >= RETIRED_BITS / 2 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "puffkip: retired ID filter {occupied}/{RETIRED_BITS} bits occupied, false positives possible"
+                );
+            }
+        }
+        telemetry(&c, || crate::timeline::trim(&c))?;
         c.commit().map_err(err)?;
         Ok(true)
     }
@@ -606,15 +671,26 @@ impl State {
         self.record(index, Phase::Cancelled, Some(code));
         self.save()
     }
-    pub fn blocked(&mut self, ticket: u64, code: &'static str) -> io::Result<()> {
-        if self.blockers.get(&ticket) == Some(&code) {
-            return Ok(());
+    pub fn blocked(&mut self, mut updates: Vec<(u64, &'static str)>) {
+        updates.retain(|(t, code)| self.blockers.get(t) != Some(code));
+        if updates.is_empty() {
+            return;
         }
-        let tx = self.conn()?.unchecked_transaction().map_err(err)?;
-        crate::timeline::blocked(&tx, ticket, code)?;
-        tx.commit().map_err(err)?;
-        self.blockers.insert(ticket, code);
-        Ok(())
+        let result = (|| -> io::Result<()> {
+            let tx = self.conn()?.unchecked_transaction().map_err(err)?;
+            for &(t, code) in &updates {
+                crate::timeline::blocked(&tx, t, code)?;
+            }
+            tx.commit().map_err(err)
+        })();
+        if let Err(e) = result {
+            let _ = writeln!(
+                std::io::stderr(),
+                "puffkip: blocker history unavailable: {e}"
+            );
+        } else {
+            self.blockers.extend(updates)
+        }
     }
     pub fn transition(&mut self, index: usize, phase: Phase) -> io::Result<()> {
         self.blockers.remove(&self.jobs[index].ticket);
@@ -626,11 +702,34 @@ impl State {
     pub fn enqueue(&mut self, id: String, bytes: u64) -> io::Result<usize> {
         self.enqueue_work(id, bytes, None)
     }
+    #[cfg(test)]
     pub fn enqueue_work(
         &mut self,
         id: String,
         bytes: u64,
         work: Option<crate::learning::Hint>,
+    ) -> io::Result<usize> {
+        self.enqueue_request(id, bytes, work, bytes)
+    }
+    pub fn requested(&self, job: &Job) -> io::Result<u64> {
+        use rusqlite::OptionalExtension;
+        let value: Option<String> = self
+            .conn()?
+            .query_row(
+                "SELECT value FROM meta WHERE key=?",
+                [format!("requested_{}", job.ticket)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        value.map_or(Ok(job.bytes), |s| s.parse().map_err(io::Error::other))
+    }
+    pub fn enqueue_request(
+        &mut self,
+        id: String,
+        bytes: u64,
+        work: Option<crate::learning::Hint>,
+        raw: u64,
     ) -> io::Result<usize> {
         let index = self.jobs.len();
         self.jobs.push(Job {
@@ -641,15 +740,16 @@ impl State {
             phase: Phase::Queued,
         });
         self.record(index, Phase::Queued, None);
-        self.save_work(work)?;
+        self.save_work(work, (bytes != raw).then_some(raw))?;
         Ok(index)
     }
 }
 
+const RETIRED_BITS: u32 = 1 << 23;
 fn bits(id: &str) -> impl Iterator<Item = u32> {
     use sha2::{Digest, Sha256};
     let d = Sha256::digest(id.as_bytes());
-    (0..5).map(move |i| u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap()) % (1 << 23))
+    (0..5).map(move |i| u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap()) % RETIRED_BITS)
 }
 fn phase(p: &Phase) -> &'static str {
     match p {
@@ -728,6 +828,39 @@ mod tests {
 #[cfg(test)]
 mod durability {
     use super::*;
+    #[test]
+    fn blocker_batch_rolls_back_and_retries_without_losing_grants() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut state = State::open(home.path())?;
+        let first = state.enqueue_request("first".into(), 20, None, 10)?;
+        state.enqueue("second".into(), 1)?;
+        assert_eq!(state.requested(&state.jobs[first])?, 10);
+        state.conn()?.execute_batch("CREATE TEMP TRIGGER fail_history BEFORE UPDATE OF blocker ON timeline WHEN new.ticket=2 BEGIN SELECT RAISE(ABORT,'fault'); END;").map_err(err)?;
+        let changes = vec![(1, "capacity"), (2, "queue")];
+        state.blocked(changes.clone());
+        assert!(state.blockers.is_empty());
+        assert_eq!(
+            state
+                .conn()?
+                .query_row("SELECT count(blocker) FROM timeline", [], |r| r
+                    .get::<_, usize>(0))
+                .map_err(err)?,
+            0
+        );
+        state
+            .conn()?
+            .execute_batch("DROP TRIGGER fail_history")
+            .map_err(err)?;
+        state.blocked(changes);
+        assert_eq!(state.blockers.len(), 2);
+        state.conn()?.execute_batch("CREATE TEMP TRIGGER fail_timing BEFORE UPDATE OF started_ms ON timeline BEGIN SELECT RAISE(ABORT,'timing fault'); END;").map_err(err)?;
+        state.transition(first, Phase::Running)?;
+        assert_eq!(
+            State::snapshot(home.path())?.jobs[first].phase,
+            Phase::Running
+        );
+        Ok(())
+    }
     #[test]
     fn unrelated_rows_are_not_rewritten_and_failed_commit_rolls_back() -> io::Result<()> {
         let home = tempfile::tempdir()?;

@@ -1958,3 +1958,153 @@ fn live_rotation_preserves_policy_and_restart_fences_outstanding_tickets() {
     grant(&mut waiting, 7);
     finish(&mut waiting, 7);
 }
+
+#[test]
+fn queued_deadline_cancels_without_launching_or_writing_stdout() {
+    let host = Host::new();
+    let mut held = host.submit(1);
+    grant(&mut held, 1);
+    let output = Command::new(env!("CARGO_BIN_EXE_puffkip"))
+        .current_dir(host.dir.path())
+        .env_clear()
+        .env("PUFFKIP_HOME", host.dir.path())
+        .env("PUFFKIP_MAX_WAIT_SECS", "1")
+        .args([
+            "run",
+            "--id",
+            "deadline",
+            "--mib",
+            "1",
+            "--",
+            "/bin/echo",
+            "unexpected",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ticket #2 queued") && stderr.contains("PUFFKIP_MAX_WAIT_SECS"),
+        "{stderr}"
+    );
+    assert!(
+        matches!(host.call(Request::Why{id:"deadline".into()}).result,Reply::Job{job,..} if job.phase==Phase::Cancelled)
+    );
+    finish(&mut held, 1);
+}
+
+#[test]
+fn daemon_down_requires_explicit_bypass() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_puffkip"));
+    cmd.env_clear()
+        .env("PUFFKIP_HOME", home.path())
+        .current_dir(home.path())
+        .args([
+            "run",
+            "--mib",
+            "1",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf fixture; exit 23",
+        ]);
+    let denied = cmd.output().unwrap();
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    let allowed = cmd
+        .env("PUFFKIP_ON_DAEMON_DOWN", "bypass")
+        .output()
+        .unwrap();
+    assert_eq!(allowed.status.code(), Some(23));
+    assert_eq!(allowed.stdout, b"fixture");
+    assert!(String::from_utf8_lossy(&allowed.stderr).contains("bypassing"));
+}
+
+#[test]
+fn wal_sidecars_remain_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = Host::new();
+    host.call(Request::Status);
+    let db = rusqlite::Connection::open(host.dir.path().join("puffkip.db")).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    for name in ["puffkip.db", "puffkip.db-wal", "puffkip.db-shm"] {
+        assert_eq!(
+            host.dir
+                .path()
+                .join(name)
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn slow_new_peers_cannot_starve_active_finish() {
+    let host = Host::new();
+    let mut active = host.submit(1);
+    grant(&mut active, 1);
+    let _idle: Vec<_> = (0..6)
+        .map(|_| UnixStream::connect(host.dir.path().join("socket")).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(30));
+    active
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    finish(&mut active, 1);
+}
+
+#[test]
+fn trim_remaps_running_and_waiting_streams_by_ticket() {
+    let mut host = Host::new();
+    host.restart_with(|dir|{
+        let db=rusqlite::Connection::open(dir.join("puffkip.db")).unwrap();
+        db.execute_batch("BEGIN;
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4095)
+            INSERT INTO jobs(ticket,phase,bytes,data,recovered)
+            SELECT i,'finished','1',json_object('id','fixture'||i,'ticket',i,'bytes',1,'phase',json_object('Finished',0)),0 FROM n;
+            UPDATE meta SET value='4095' WHERE key='count';
+            UPDATE meta SET value='4096' WHERE key='next_ticket';
+            COMMIT;").unwrap();
+    });
+    let mut first = host.submit(4096);
+    grant(&mut first, 4096);
+    let mut second = host.submit(4097);
+    let db = rusqlite::Connection::open(host.dir.path().join("puffkip.db")).unwrap();
+    let start = Instant::now();
+    loop {
+        let count = db
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, usize>(0))
+            .unwrap();
+        if count <= 4096 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(10));
+    }
+    finish(&mut first, 4096);
+    grant(&mut second, 4097);
+    finish(&mut second, 4097);
+    assert!(matches!(
+        host.call(Request::Submit {
+            id: "fixture1".into(),
+            bytes: 1,
+            key: None,
+            hint: None,
+            attribution: None,
+            warn_duplicates: false
+        })
+        .result,
+        Reply::Error(_)
+    ));
+}

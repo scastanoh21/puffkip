@@ -17,6 +17,7 @@
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 /// Maximum accepted JSON payload length in bytes (64 KiB).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
@@ -60,6 +61,71 @@ pub fn send<T: serde::Serialize>(stream: &mut UnixStream, value: &T) -> io::Resu
 /// advertised body. Malformed magic, an unsupported version, invalid JSON or a
 /// payload that does not match `T` yield `io::ErrorKind::InvalidData`.
 pub fn receive<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
+    decode(stream)
+}
+
+pub(crate) fn readable(stream: &UnixStream, deadline: Instant) -> io::Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: fd is a single initialized descriptor borrowed for this call.
+        match unsafe { libc::poll(&mut fd, 1, ms) } {
+            0 => continue,
+            -1 => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+            _ => return Ok(Instant::now() < deadline),
+        }
+    }
+}
+
+pub fn receive_with_deadline<T: serde::de::DeserializeOwned>(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> io::Result<T> {
+    struct Reader<'a>(&'a mut UnixStream, Instant);
+    impl Read for Reader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !readable(self.0, self.1)? {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.0.read(buf)
+        }
+    }
+    decode(&mut Reader(stream, deadline))
+}
+
+pub fn exchange_timeout(
+    path: &std::path::Path,
+    req: &crate::protocol::Request,
+    timeout: Duration,
+) -> io::Result<crate::protocol::Response> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut stream = UnixStream::connect(path)?;
+    authenticate(&stream)?;
+    stream.set_write_timeout(Some(
+        deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?,
+    ))?;
+    send(&mut stream, req)?;
+    receive_with_deadline(&mut stream, deadline)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
     let mut header = [0u8; HEADER_LEN];
     stream.read_exact(&mut header)?;
 
@@ -266,6 +332,26 @@ mod tests {
         id: u64,
         name: String,
         tags: Vec<String>,
+    }
+
+    #[test]
+    fn trickling_header_and_payload_share_one_deadline() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let data = raw_frame(VERSION, b"true");
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let writer = thread::spawn(move || {
+            for chunk in data.chunks(5) {
+                thread::sleep(Duration::from_millis(65));
+                let _ = server.write_all(chunk);
+            }
+        });
+        assert_eq!(
+            receive_with_deadline::<bool>(&mut client, deadline)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        writer.join().unwrap();
     }
 
     fn raw_frame(version: u8, payload: &[u8]) -> Vec<u8> {

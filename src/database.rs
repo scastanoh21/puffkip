@@ -18,7 +18,9 @@ pub(crate) fn private(path: &Path) -> io::Result<()> {
         || m.nlink() != 1
         || m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o077 != 0
-        || (m.len() == 0 && !path.to_string_lossy().ends_with("-journal"))
+        || (m.len() == 0
+            && !path.to_string_lossy().ends_with("-journal")
+            && !path.to_string_lossy().ends_with("-wal"))
     {
         return Err(io::Error::other("expected private nonempty database file"));
     }
@@ -69,16 +71,23 @@ pub(crate) fn open(dir: &Path, write: bool) -> io::Result<Connection> {
     let v: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(err)?;
-    if v != 1
-        || c.query_row("PRAGMA integrity_check(1)", [], |r| r.get::<_, String>(0))
-            .map_err(err)?
-            != "ok"
-    {
+    if v != 1 {
         return Err(io::Error::other(
             "database damaged or incompatible, restore a verified stopped backup",
         ));
     }
     Ok(c)
+}
+pub(crate) fn check(c: &Connection) -> io::Result<()> {
+    if c.query_row("PRAGMA integrity_check(1)", [], |r| r.get::<_, String>(0))
+        .map_err(err)?
+        != "ok"
+    {
+        return Err(io::Error::other(
+            "database damaged or incompatible, restore a verified stopped backup",
+        ));
+    }
+    Ok(())
 }
 pub(crate) fn reader() -> io::Result<Connection> {
     open(&runtime::existing_directory()?, false)
@@ -152,12 +161,19 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
         .open(dir.join("lock"))?;
     lock.try_lock()
         .map_err(|_| io::Error::other("stop the daemon before database maintenance"))?;
+    let maintenance = open(&dir, true)?;
+    check(&maintenance)?;
+    // Checkpoint before a single-file rename, including after a crash.
+    maintenance
+        .execute_batch("PRAGMA journal_mode=DELETE")
+        .map_err(err)?;
+    drop(maintenance);
     let state = State::snapshot(&dir)?;
     match cmd {
         Command::Compact => {
             let c = open(&dir, true)?;
             c.execute_batch("VACUUM").map_err(err)?;
-            open(&dir, false)?;
+            check(&c)?;
         }
         Command::ExportLegacy { yes: true } => state.export(&dir)?,
         _ => return Err(io::Error::other("confirm export with --yes")),

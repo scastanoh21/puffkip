@@ -207,7 +207,6 @@ impl Queue {
                 bytes,
                 attribution,
             } => {
-                let bytes=self.book.bytes(bytes,hint);
                 if attribution.as_ref().is_some_and(|a| !a.valid())
                     || bytes == 0
                     || id.is_empty()
@@ -218,63 +217,67 @@ impl Queue {
                 {
                     Reply::Error("invalid reservation".into())
                 } else if let Some(i) = jobs.iter().position(|j| j.id == id) {
-                    if jobs[i].bytes != bytes {
+                    if self.state.requested(&jobs[i])? != bytes {
                         Reply::Error("request conflict".into())
                     } else {
                         self.view(i)
                     }
                 } else if self.state.nested.contains_key(&id) || self.state.retired(&id)? {
-                    Reply::Error("nested request already consumed".into())
+                    Reply::Error("request ID already consumed or flagged by retired ID filter".into())
                 } else if jobs.len()>=4352 || self.state.nested.len()>=4352 {
                     Reply::Error("retention limit reached, let active jobs finish".into())
-                } else if let Some((parent,membership)) = jobs.iter()
-                    .filter(|job| matches!(job.phase, Phase::Running | Phase::Uncertain))
-                    .find_map(|parent| {
-                        let launch = self.state.launches.get(&parent.ticket)?;
-                        nested_membership(launch,peer).map(|verified|(parent,verified))
-                    })
-                {
-                    if parent.phase != Phase::Running || matches!(membership, Nested::Unverified) {
-                        Reply::Error("incompatible or unverifiable nested reservation".into())
-                    } else if bytes > parent.bytes {
-                        Reply::Error(format!("nested reservation needs {} MiB but parent ticket {} reserves {} MiB. Reserve enough for the entire tree on the outer run or build separately before starting it.", bytes.div_ceil(1 << 20), parent.ticket, parent.bytes.div_ceil(1 << 20)))
-                    } else {
-                        let parent=parent.clone();
-                        if let Nested::NewGroup(group) = membership {
-                            let launch = self.state.launches.get_mut(&parent.ticket).expect("matched launch");
-                            launch.child_groups.push(group);
-                            self.state.save()?;
-                        }
-                        self.state.consume_nested(id,parent.ticket)?;
-                        Reply::Reuse {
-                            parent,
-                        }
-                    }
-                } else if self.state.draining || self.streams.len() >= 160 {
-                    Reply::Error("admission paused or queue full".into())
                 } else {
-                    if let Some(a) = attribution {
-                        self.state.attributions.insert(self.state.next_ticket(), a);
-                    }
-                    let i = self.state.enqueue_work(id, bytes,hint.filter(|_|self.book.enabled()))?;
-                    let ticket=self.state.jobs[i].ticket;
-                    self.turns.arrived.insert(ticket,self.now());
-                    if warn_duplicates {
-                        self.duplicates.insert(ticket,self.now(),&self.epoch,key,hint,
-                            self.state.attributions.get(&ticket).and_then(|a|a.origin.as_deref()));
-                    }
-                    if let Some(k)=key{self.keys.insert(ticket,k);}
-                    if let Some(hint)=hint {self.hints.insert(i,hint);}
-                    if respond(
-                        &mut socket,
-                        &self.state.host,
-                        Reply::Queued(self.annotated(&self.state.jobs[i])),
-                    ) {
-                        self.streams.insert(i, socket);
+                    let raw = bytes;
+                    let bytes = self.book.bytes(raw, hint);
+                    if let Some((parent,membership)) = jobs.iter()
+                        .filter(|job| matches!(job.phase, Phase::Running | Phase::Uncertain))
+                        .find_map(|parent| {
+                            let launch = self.state.launches.get(&parent.ticket)?;
+                            nested_membership(launch,peer).map(|verified|(parent,verified))
+                        })
+                    {
+                        if parent.phase != Phase::Running || matches!(membership, Nested::Unverified) {
+                            Reply::Error("incompatible or unverifiable nested reservation".into())
+                        } else if bytes > parent.bytes {
+                            Reply::Error(format!("nested reservation needs {} MiB but parent ticket {} reserves {} MiB. Reserve enough for the entire tree on the outer run or build separately before starting it.", bytes.div_ceil(1 << 20), parent.ticket, parent.bytes.div_ceil(1 << 20)))
+                        } else {
+                            let parent=parent.clone();
+                            if let Nested::NewGroup(group) = membership {
+                                let launch = self.state.launches.get_mut(&parent.ticket).expect("matched launch");
+                                launch.child_groups.push(group);
+                                self.state.save()?;
+                            }
+                            self.state.consume_nested(id,parent.ticket)?;
+                            Reply::Reuse {
+                                parent,
+                            }
+                        }
+                    } else if self.state.draining || self.streams.len() >= 160 {
+                        Reply::Error("admission paused or queue full".into())
                     } else {
-                        self.state.cancel(i,"disconnected")?;
+                        if let Some(a) = attribution {
+                            self.state.attributions.insert(self.state.next_ticket(), a);
+                        }
+                        let i = self.state.enqueue_request(id, bytes,hint.filter(|_|self.book.enabled()),raw)?;
+                        let ticket=self.state.jobs[i].ticket;
+                        self.turns.arrived.insert(ticket,self.now());
+                        if warn_duplicates {
+                            self.duplicates.insert(ticket,self.now(),&self.epoch,key,hint,
+                                self.state.attributions.get(&ticket).and_then(|a|a.origin.as_deref()));
+                        }
+                        if let Some(k)=key{self.keys.insert(ticket,k);}
+                        if let Some(hint)=hint {self.hints.insert(i,hint);}
+                        if respond(
+                            &mut socket,
+                            &self.state.host,
+                            Reply::Queued(self.annotated(&self.state.jobs[i])),
+                        ) {
+                            self.streams.insert(i, socket);
+                        } else {
+                            self.state.cancel(i,"disconnected")?;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
             Request::Status => {
@@ -490,9 +493,28 @@ impl Queue {
     }
 
     fn advance(&mut self) -> io::Result<()> {
-        if self.streams.is_empty() && self.state.trim()? {
-            self.ignore_before = 0;
-            self.overtakes.clear();
+        if self.state.needs_trim() {
+            let tickets: Vec<_> = self.state.jobs.iter().map(|j| j.ticket).collect();
+            self.state.trim()?;
+            let jobs = &self.state.jobs;
+            let index = |i: usize| jobs.binary_search_by_key(&tickets[i], |j| j.ticket).ok();
+            fn remap<T>(map: &mut BTreeMap<usize, T>, index: impl Fn(usize) -> Option<usize>) {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .filter_map(|(i, v)| Some((index(i)?, v)))
+                    .collect();
+            }
+            remap(&mut self.streams, index);
+            remap(&mut self.measurements, index);
+            remap(&mut self.hints, index);
+            remap(&mut self.observations, index);
+            remap(&mut self.issued, index);
+            remap(&mut self.finishing, index);
+            self.ignore_before = tickets
+                .get(self.ignore_before)
+                .map_or(jobs.len(), |t| jobs.partition_point(|j| j.ticket < *t));
+            self.overtakes
+                .retain(|t, _| jobs.binary_search_by_key(t, |j| j.ticket).is_ok());
         }
         self.turns.arrived.retain(|t, _| {
             self.state
@@ -554,7 +576,11 @@ impl Queue {
                 let finish = if let Some((_, request)) = pending {
                     Some(request)
                 } else if n > 0 {
-                    ipc::receive::<Request>(&mut socket.try_clone()?).ok()
+                    ipc::receive_with_deadline::<Request>(
+                        &mut socket.try_clone()?,
+                        Instant::now() + Duration::from_millis(100),
+                    )
+                    .ok()
                 } else {
                     None
                 };
@@ -733,13 +759,15 @@ impl Queue {
             self.overtakes.clear();
             return Ok(());
         };
+        let mut blockers = Vec::new();
         for &idx in self.streams.keys() {
             let j = &self.state.jobs[idx];
             if j.phase == Phase::Queued && !self.eligible(j) {
-                self.state.blocked(j.ticket, "cooldown")?;
+                blockers.push((j.ticket, "cooldown"));
             }
         }
         let Some(first) = self.state.jobs.iter().position(|j| self.eligible(j)) else {
+            self.state.blocked(blockers);
             return Ok(());
         };
         let i = if let Some(f) = self.config.fairness {
@@ -754,7 +782,7 @@ impl Queue {
             let evidence = decision.evidence.as_ref();
             let code = match evidence.and_then(|e| e.prevention.as_deref()) {
                 Some(v) if v.contains("external") => "external",
-                Some(v) if v.contains("cooldown") => "cooldown",
+                Some("repeated_failure" | "scope_oom") => "cooldown",
                 _ if evidence.is_some_and(|e| e.cpu_blocked) => "cpu",
                 _ => match decision.reasons.first() {
                     Some(Reason::Pressure) => "pressure",
@@ -766,15 +794,17 @@ impl Queue {
                     _ => "unknown",
                 },
             };
-            self.state.blocked(job.ticket, code)?;
+            blockers.push((job.ticket, code));
             for &idx in self.streams.keys() {
                 let j = &self.state.jobs[idx];
                 if j.ticket != job.ticket && self.eligible(j) {
-                    self.state.blocked(j.ticket, "queue")?;
+                    blockers.push((j.ticket, "queue"));
                 }
             }
+            self.state.blocked(blockers);
             return Ok(());
         }
+        self.state.blocked(blockers);
         let mut socket = self.streams.remove(&i).expect("live head");
         if decision.outcome == Outcome::Reject {
             self.state.transition(i, Phase::Rejected)?;
@@ -789,7 +819,7 @@ impl Queue {
             return Ok(());
         }
         let failed = !respond(&mut socket, &self.state.host, Reply::Offer(job.clone()))
-            || !matches!(ipc::receive::<Request>(&mut socket),Ok(Request::Confirm{id,ticket}) if id==job.id && ticket==job.ticket)
+            || !matches!(ipc::receive_with_deadline::<Request>(&mut socket,Instant::now()+Duration::from_millis(500)),Ok(Request::Confirm{id,ticket}) if id==job.id && ticket==job.ticket)
             || !ipc::connected(&socket).unwrap_or(false);
         if failed
             // The synchronous offer fixes ordering. Recheck all resource gates
@@ -822,7 +852,11 @@ impl Queue {
     }
 
     fn accept(&mut self, listener: &UnixListener) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(50);
         for _ in 0..16 {
+            if Instant::now() >= deadline {
+                break;
+            }
             let (mut socket, _) = match listener.accept() {
                 Ok(pair) => pair,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -833,9 +867,8 @@ impl Queue {
                 continue;
             };
             socket.set_nonblocking(false)?;
-            socket.set_read_timeout(Some(Duration::from_secs(1)))?;
-            socket.set_write_timeout(Some(Duration::from_secs(1)))?;
-            if let Ok(request) = ipc::receive(&mut socket) {
+            socket.set_write_timeout(Some(Duration::from_millis(50)))?;
+            if let Ok(request) = ipc::receive_with_deadline(&mut socket, deadline) {
                 self.handle(socket, peer, request)?;
             }
         }
@@ -866,9 +899,9 @@ fn nested_membership(launch: &Launch, peer: u32) -> Option<Nested> {
     // Playwright may start its web server in a fresh session. Never grant
     // on a group number alone, or put a child behind its waiting parent.
     let known = launch.child_groups.iter().find(|g| g.group == p.group);
-    match identity::descendant(leader, peer) {
-        Ok(false) if known.is_none() => return None,
-        Ok(true) => (),
+    match identity::ancestry(leader, peer) {
+        Ok(identity::Descendant::No) if known.is_none() => return None,
+        Ok(identity::Descendant::Yes) => (),
         _ => return Some(Unverified),
     }
     let Ok(Some(group)) = identity::inspect(p.group) else {
@@ -1007,8 +1040,8 @@ fn serve_inner(
             }
             last = now;
         }
-        queue.accept(&listener)?;
         queue.advance()?;
+        queue.accept(&listener)?;
         thread::sleep(Duration::from_millis(if queue.streams.is_empty() {
             40
         } else {
