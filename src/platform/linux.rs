@@ -26,12 +26,16 @@ const SWAP_RECOVER_BYTES_PER_SEC: u64 = 1024 * 1024;
 /// swap-out rate close condition must hold for 5 seconds; recovery for 30.
 const CLOSE_HOLD_MS: u64 = 5_000;
 const RECOVER_HOLD_MS: u64 = 30_000;
+/// Maximum allowed sampling interval before calm recovery progress is
+/// interrupted (matching macOS `SAMPLE_GAP_MS`).
+const SAMPLE_GAP_MS: u64 = 1_500;
 
 const MIB: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PressureState {
     closed: bool,
+    last_sample_ms: Option<u64>,
     close_since: Option<u64>,
     open_since: Option<u64>,
     reason: Option<&'static str>,
@@ -61,6 +65,18 @@ impl PressureState {
         swap_bytes_per_sec: u64,
         swap_floor_breached: bool,
     ) -> bool {
+        let sampling_gap = self
+            .last_sample_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) > SAMPLE_GAP_MS);
+        self.last_sample_ms = Some(now_ms);
+        let interrupted_recovery = sampling_gap && self.closed && self.open_since.is_some();
+        if sampling_gap {
+            self.open_since = None;
+            if interrupted_recovery {
+                self.reason = Some("sampling_gap_interrupted_recovery");
+            }
+        }
+
         if swap_floor_breached {
             self.closed = true;
             self.close_since = None;
@@ -86,7 +102,11 @@ impl PressureState {
                     }
                     None => {
                         self.open_since = Some(now_ms);
-                        self.reason = Some("calm_recovery_pending");
+                        self.reason = Some(if interrupted_recovery {
+                            "sampling_gap_interrupted_recovery"
+                        } else {
+                            "calm_recovery_pending"
+                        });
                     }
                 }
             } else {
@@ -155,6 +175,7 @@ struct DiagnosticsContext {
     swap_rate: Option<u64>,
     swap_total: Option<u64>,
     swap_free: Option<u64>,
+    ancestor_limit: Option<u64>,
 }
 
 fn format_percent_hundredths(value: u64) -> String {
@@ -206,6 +227,10 @@ fn pressure_detail_lines(
         }
         None => "psi_full_avg10=unknown".to_owned(),
     };
+    let ancestor_limit = match context.ancestor_limit {
+        Some(value) => format!("ancestor_limit_bytes={value}"),
+        None => "ancestor_limit_bytes=none".to_owned(),
+    };
     let psi_close = format_percent_hundredths(PSI_CLOSE_HUNDREDTHS);
     let psi_recover = format_percent_hundredths(PSI_RECOVER_HUNDREDTHS);
     let swap_close_mib = SWAP_CLOSE_BYTES_PER_SEC / MIB;
@@ -215,9 +240,10 @@ fn pressure_detail_lines(
         swap_free,
         swap_rate,
         psi,
+        ancestor_limit,
         format!("pressure_reason={}", state.reason()),
         format!(
-            "pressure_thresholds=psi_close={psi_close},psi_recover={psi_recover},swap_close={swap_close_mib}MiB/s,swap_recover={swap_recover_mib}MiB/s,close_hold={CLOSE_HOLD_MS}ms,recover_hold={RECOVER_HOLD_MS}ms,swap_floor_bytes={swap_floor_bytes}"
+            "pressure_thresholds=psi_close={psi_close},psi_recover={psi_recover},swap_close={swap_close_mib}MiB/s,swap_recover={swap_recover_mib}MiB/s,close_hold={CLOSE_HOLD_MS}ms,recover_hold={RECOVER_HOLD_MS}ms,sampling_gap={SAMPLE_GAP_MS}ms,swap_floor_bytes={swap_floor_bytes}"
         ),
         recovery_state(state, now_ms),
     ]
@@ -352,10 +378,11 @@ impl Monitor {
             Ok(value) => value,
             Err(code) => return self.fail(code, now_ms, context),
         };
-        let ancestor_free = match cgroup_ancestor_free(&self.root, &mounts, &cgroup_path) {
+        let ancestor = match cgroup_ancestor_limits(&self.root, &mounts, &cgroup_path) {
             Ok(value) => value,
             Err(code) => return self.fail(code, now_ms, context),
         };
+        context.ancestor_limit = ancestor.limit;
 
         let (previous_pages, previous_ms) = match self.last_pswpout {
             Some(previous) => previous,
@@ -394,7 +421,7 @@ impl Monitor {
                 measured_ms: now_ms,
                 total: meminfo.total,
                 available: meminfo.available,
-                ancestor_free,
+                ancestor_free: ancestor.free,
                 pressure_closed,
             }),
             degraded: false,
@@ -702,6 +729,12 @@ fn parse_cgroup_limit(raw: &str) -> Option<Option<u64>> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AncestorLimits {
+    free: Option<u64>,
+    limit: Option<u64>,
+}
+
 fn take_min_headroom(minimum: &mut Option<u64>, limit: u64, current: u64) {
     let headroom = limit.saturating_sub(current);
     *minimum = Some(match *minimum {
@@ -710,11 +743,18 @@ fn take_min_headroom(minimum: &mut Option<u64>, limit: u64, current: u64) {
     });
 }
 
-fn cgroup_ancestor_free(
+fn take_min_limit(minimum: &mut Option<u64>, limit: u64) {
+    *minimum = Some(match *minimum {
+        Some(existing) => existing.min(limit),
+        None => limit,
+    });
+}
+
+fn cgroup_ancestor_limits(
     root: &Path,
     mounts: &[CgroupMount],
     cgroup_path: &str,
-) -> Result<Option<u64>, &'static str> {
+) -> Result<AncestorLimits, &'static str> {
     let mut selected: Option<&CgroupMount> = None;
     for mount in mounts {
         if !path_is_within(cgroup_path, &mount.root) {
@@ -734,7 +774,7 @@ fn cgroup_ancestor_free(
         mount_dir.join(relative.trim_start_matches('/'))
     };
 
-    let mut minimum: Option<u64> = None;
+    let mut limits = AncestorLimits::default();
     let mut directory = current_dir;
     loop {
         let current_result = fs::read_to_string(directory.join("memory.current"));
@@ -755,14 +795,16 @@ fn cgroup_ancestor_free(
             let max_raw = max_result.map_err(|_| "cgroup_max_unreadable")?;
             let max = parse_cgroup_limit(&max_raw).ok_or("cgroup_max_invalid")?;
             if let Some(limit) = max {
-                take_min_headroom(&mut minimum, limit, current);
+                take_min_headroom(&mut limits.free, limit, current);
+                take_min_limit(&mut limits.limit, limit);
             }
 
             match fs::read_to_string(directory.join("memory.high")) {
                 Ok(high_raw) => {
                     let high = parse_cgroup_limit(&high_raw).ok_or("cgroup_high_invalid")?;
                     if let Some(limit) = high {
-                        take_min_headroom(&mut minimum, limit, current);
+                        take_min_headroom(&mut limits.free, limit, current);
+                        take_min_limit(&mut limits.limit, limit);
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -782,7 +824,7 @@ fn cgroup_ancestor_free(
         }
     }
 
-    Ok(minimum)
+    Ok(limits)
 }
 
 #[cfg(test)]
@@ -894,6 +936,32 @@ mod tests {
 
         fn monitor(&self, swap_floor_bytes: u64) -> Monitor {
             Monitor::synthetic(self.dir.path().to_path_buf(), Some(4096), swap_floor_bytes)
+        }
+    }
+
+    fn advance_monitor_calm(monitor: &mut Monitor, mut now_ms: u64, until_ms: u64) {
+        while now_ms < until_ms {
+            now_ms = (now_ms + 1_000).min(until_ms);
+            assert!(
+                monitor.read(now_ms).sample.unwrap().pressure_closed,
+                "expected pressure to remain closed at {now_ms}ms before {until_ms}ms"
+            );
+        }
+    }
+
+    fn advance_state_calm(
+        state: &mut PressureState,
+        mut now_ms: u64,
+        until_ms: u64,
+        psi_hundredths: u64,
+        swap_bytes_per_sec: u64,
+    ) {
+        while now_ms < until_ms {
+            now_ms = (now_ms + 1_000).min(until_ms);
+            assert!(
+                state.update(now_ms, psi_hundredths, swap_bytes_per_sec, false),
+                "expected state to remain closed at {now_ms}ms before {until_ms}ms"
+            );
         }
     }
 
@@ -1052,6 +1120,7 @@ mod tests {
                 .diagnostics
                 .contains(&"recovery_state=open".to_owned())
         );
+        assert_eq!(reading.ancestor_limit_bytes(), Some(512 * MIB));
         let sample = reading.sample.expect("valid sample");
         assert_eq!(sample.measured_ms, 1000);
         assert_eq!(sample.total, 11671 * MIB);
@@ -1090,7 +1159,7 @@ mod tests {
         assert!(monitor.read(1000).sample.unwrap().pressure_closed);
         fixture.write_meminfo(11671 * 1024, 8394 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024);
         assert!(monitor.read(2000).sample.unwrap().pressure_closed);
-        assert!(monitor.read(31999).sample.unwrap().pressure_closed);
+        advance_monitor_calm(&mut monitor, 2000, 31999);
         assert!(!monitor.read(32000).sample.unwrap().pressure_closed);
     }
 
@@ -1112,7 +1181,7 @@ mod tests {
 
         fixture.write_psi("0.40");
         assert!(monitor.read(36000).sample.unwrap().pressure_closed);
-        assert!(monitor.read(65999).sample.unwrap().pressure_closed);
+        advance_monitor_calm(&mut monitor, 36000, 65999);
         assert!(!monitor.read(66000).sample.unwrap().pressure_closed);
     }
 
@@ -1131,14 +1200,20 @@ mod tests {
         assert!(state.update(67_000, 0, SWAP_RECOVER_BYTES_PER_SEC, false));
         assert!(state.update(97_000, 0, SWAP_RECOVER_BYTES_PER_SEC, false));
         assert!(state.update(98_000, 0, SWAP_RECOVER_BYTES_PER_SEC - 1, false));
-        assert!(state.update(127_999, 0, SWAP_RECOVER_BYTES_PER_SEC - 1, false));
+        advance_state_calm(
+            &mut state,
+            98_000,
+            127_999,
+            0,
+            SWAP_RECOVER_BYTES_PER_SEC - 1,
+        );
         assert!(!state.update(128_000, 0, SWAP_RECOVER_BYTES_PER_SEC - 1, false));
 
         let mut state = PressureState::default();
         assert!(state.update(10, 0, 0, true));
         assert!(state.update(11, 0, 0, true));
         assert!(state.update(12, 0, 0, false));
-        assert!(state.update(30_011, 0, 0, false));
+        advance_state_calm(&mut state, 12, 30_011, 0, 0);
         assert!(!state.update(30_012, 0, 0, false));
     }
 
@@ -1157,7 +1232,7 @@ mod tests {
 
         fixture.write_pswpout(1000 + 2048 * 6);
         assert!(monitor.read(7000).sample.unwrap().pressure_closed);
-        assert!(monitor.read(36999).sample.unwrap().pressure_closed);
+        advance_monitor_calm(&mut monitor, 7000, 36999);
         assert!(!monitor.read(37000).sample.unwrap().pressure_closed);
     }
 
@@ -1475,10 +1550,9 @@ mod tests {
         );
         let mut monitor = fixture.monitor(0);
         assert!(monitor.read(0).sample.is_none());
-        assert_eq!(
-            monitor.read(1000).sample.unwrap().ancestor_free,
-            Some(100 * MIB)
-        );
+        let reading = monitor.read(1000);
+        assert_eq!(reading.sample.unwrap().ancestor_free, Some(100 * MIB));
+        assert_eq!(reading.ancestor_limit_bytes(), Some(200 * MIB));
 
         let fixture = Fixture::new();
         fixture.set_cgroup("/sys/fs/cgroup/user.slice/test.scope", 0, None, None);
@@ -1486,7 +1560,9 @@ mod tests {
         fixture.set_cgroup("/sys/fs/cgroup", 0, None, None);
         let mut monitor = fixture.monitor(0);
         assert!(monitor.read(0).sample.is_none());
-        assert_eq!(monitor.read(1000).sample.unwrap().ancestor_free, None);
+        let unbounded = monitor.read(1000);
+        assert_eq!(unbounded.sample.unwrap().ancestor_free, None);
+        assert_eq!(unbounded.ancestor_limit_bytes(), None);
     }
 
     #[test]
@@ -1599,7 +1675,7 @@ mod tests {
     }
 
     #[test]
-    fn hysteresis_survives_idle_ticks_without_intermediate_samples() {
+    fn sampling_gap_interrupts_calm_recovery_while_high_swap_still_closes() {
         let fixture = Fixture::new();
         let mut monitor = fixture.monitor(0);
         assert!(monitor.read(0).sample.is_none());
@@ -1607,14 +1683,53 @@ mod tests {
         // Swap rate at 8 MiB/s starts the close window at t=1000.
         fixture.write_pswpout(1000 + 2048);
         assert!(!monitor.read(1000).sample.unwrap().pressure_closed);
-        // A long idle gap still holds the rate and spans the 5 second window.
+        // A long idle gap still holds the cumulative swap rate and closes fail-closed.
         fixture.write_pswpout(1000 + 2048 * 7);
         assert!(monitor.read(7000).sample.unwrap().pressure_closed);
 
-        // Rate drops to zero; the 30 second recovery window starts at t=8000
-        // and is still satisfied across another idle gap to t=38000.
+        // Rate drops to zero at t=8000, starting calm recovery.
         assert!(monitor.read(8000).sample.unwrap().pressure_closed);
-        assert!(!monitor.read(38000).sample.unwrap().pressure_closed);
+        // A >1500ms sampling gap (to t=38000) must NOT reopen prematurely; it
+        // interrupts and restarts the 30-second calm window.
+        let stalled = monitor.read(38000);
+        assert!(stalled.sample.unwrap().pressure_closed);
+        assert!(
+            stalled
+                .diagnostics
+                .contains(&"pressure_reason=sampling_gap_interrupted_recovery".to_owned())
+        );
+        assert!(
+            stalled
+                .diagnostics
+                .contains(&"recovery_state=closed_calm_pending(0/30000ms)".to_owned())
+        );
+        // Regular <=1500ms calm samples recover after a full 30 seconds from t=38000.
+        advance_monitor_calm(&mut monitor, 38000, 67999);
+        assert!(!monitor.read(68000).sample.unwrap().pressure_closed);
+    }
+
+    #[test]
+    fn pressure_state_holds_closed_on_sampling_gap_over_1500ms() {
+        let mut state = PressureState::default();
+        assert!(state.update(0, 150, 0, false));
+        assert!(state.update(1_000, 0, 0, false));
+        assert_eq!(state.reason(), "calm_recovery_pending");
+        // Exactly at 1500ms boundary: still continuous, does not interrupt.
+        assert!(state.update(2_500, 0, 0, false));
+        assert_eq!(state.reason(), "calm_recovery_pending");
+        assert_eq!(state.open_since, Some(1_000));
+        // Gap of 1501ms (> SAMPLE_GAP_MS) interrupts recovery and restarts window.
+        assert!(state.update(4_001, 0, 0, false));
+        assert_eq!(state.reason(), "sampling_gap_interrupted_recovery");
+        assert_eq!(state.open_since, Some(4_001));
+        // Another large gap past 30s still cannot reopen.
+        assert!(state.update(40_000, 0, 0, false));
+        assert_eq!(state.reason(), "sampling_gap_interrupted_recovery");
+        assert_eq!(state.open_since, Some(40_000));
+        // Continuous <=1500ms calm samples recover at 70_000ms.
+        advance_state_calm(&mut state, 40_000, 69_999, 0, 0);
+        assert!(!state.update(70_000, 0, 0, false));
+        assert_eq!(state.reason(), "calm");
     }
 
     #[test]
@@ -1694,6 +1809,7 @@ mod tests {
                 .diagnostics
                 .contains(&"recovery_state=closed_calm_pending(0/30000ms)".to_owned())
         );
+        advance_monitor_calm(&mut monitor, 2000, 16000);
         let progress = monitor.read(17000);
         assert!(progress.sample.unwrap().pressure_closed);
         assert!(
@@ -1727,7 +1843,7 @@ mod tests {
                 .diagnostics
                 .contains(&"recovery_state=closed_calm_pending(0/30000ms)".to_owned())
         );
-        assert!(monitor.read(61999).sample.unwrap().pressure_closed);
+        advance_monitor_calm(&mut monitor, 32000, 61999);
         assert!(!monitor.read(62000).sample.unwrap().pressure_closed);
     }
 
@@ -1851,7 +1967,7 @@ mod tests {
                 .diagnostics
                 .contains(&"recovery_state=closed_calm_pending(0/30000ms)".to_owned())
         );
-        assert!(monitor.read(32999).sample.unwrap().pressure_closed);
+        advance_monitor_calm(&mut monitor, 3000, 32999);
         assert!(!monitor.read(33000).sample.unwrap().pressure_closed);
     }
 }

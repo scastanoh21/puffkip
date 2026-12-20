@@ -19,6 +19,16 @@ pub struct Reading {
     pub diagnostics: Vec<String>,
 }
 
+impl Reading {
+    /// Effective static cgroup memory ceiling (`min(memory.max, memory.high)`
+    /// across constrained ancestors), parsed from diagnostics when reported.
+    pub fn ancestor_limit_bytes(&self) -> Option<u64> {
+        self.diagnostics
+            .iter()
+            .find_map(|line| line.strip_prefix("ancestor_limit_bytes=")?.parse().ok())
+    }
+}
+
 pub trait Sampler {
     /// Synthetic samplers never inspect the host.
     fn native(&self) -> bool {

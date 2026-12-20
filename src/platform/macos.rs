@@ -10,11 +10,14 @@
 //!
 //! Reclaimable accounting is deliberately conservative. `free_count` already
 //! includes speculative pages according to the kernel header, so speculative
-//! pages are not added again. Purgeable pages may overlap other categories and
-//! are not credited separately. Only free and inactive pages are available to
-//! admission; the physical footprint of the compressor is reported but not
-//! credited, and logical uncompressed pages held by the compressor are never
-//! treated as reclaimable capacity.
+//! pages are not added again. Only free and inactive pages are credited under
+//! pressure, warmup, or active swap-out; when kernel pressure is normal and
+//! measured swap-out is zero, a conservative bounded fraction of purgeable and
+//! excess external file-cache pages (strictly capped below `total - wired -
+//! compressed`) may be added. The physical footprint of the compressor is
+//! reported in diagnostics (`compressed_bytes`, alongside `free_bytes` and
+//! `reclaimable_bytes`) and never credited, and logical uncompressed pages
+//! held by the compressor are never treated as reclaimable capacity.
 
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -140,26 +143,23 @@ impl Sampler for Monitor {
             };
         }
 
-        let accounting = match account_memory(counters, page_size, total) {
-            Some(accounting) => accounting,
-            None => {
-                diagnostics.push("memory_accounting_invalid".to_owned());
-                self.tracker.mark_missing();
-                diagnostics.extend(pressure_detail_lines(
-                    notification,
-                    sysctl_level,
-                    None,
-                    swap_usage,
-                    &self.tracker,
-                    now_ms,
-                ));
-                return Reading {
-                    sample: None,
-                    degraded: true,
-                    diagnostics,
-                };
-            }
-        };
+        if account_memory(counters, page_size, total, None, None).is_none() {
+            diagnostics.push("memory_accounting_invalid".to_owned());
+            self.tracker.mark_missing();
+            diagnostics.extend(pressure_detail_lines(
+                notification,
+                sysctl_level,
+                None,
+                swap_usage,
+                &self.tracker,
+                now_ms,
+            ));
+            return Reading {
+                sample: None,
+                degraded: true,
+                diagnostics,
+            };
+        }
 
         self.tracker.check_sampling_gap(now_ms);
         let observation = self.tracker.observe(
@@ -181,6 +181,15 @@ impl Sampler for Monitor {
         // `observation.closed` is already fail-closed for warning, critical,
         // unknown, unavailable, and uninitialized pressure evidence.
         let pressure_closed = observation.closed;
+        let effective_swapout = if pressure_closed {
+            None
+        } else {
+            observation.swap_bytes_per_sec
+        };
+        let accounting =
+            account_memory(counters, page_size, total, sysctl_level, effective_swapout)
+                .expect("validated VM counters");
+        diagnostics.extend(accounting_detail_lines(accounting));
         diagnostics.extend(pressure_detail_lines(
             notification,
             sysctl_level,
@@ -213,6 +222,9 @@ impl Sampler for Monitor {
 struct VmCounters {
     free_pages: u64,
     inactive_pages: u64,
+    wired_pages: u64,
+    purgeable_pages: u64,
+    external_pages: u64,
     compressor_pages: u64,
     swapouts_pages: u64,
 }
@@ -226,16 +238,35 @@ struct Accounting {
     available: u64,
 }
 
+fn accounting_detail_lines(accounting: Accounting) -> [String; 3] {
+    [
+        format!("free_bytes={}", accounting.free),
+        format!("reclaimable_bytes={}", accounting.reclaimable),
+        format!("compressed_bytes={}", accounting.compressed),
+    ]
+}
+
 /// Account physical memory conservatively.
 ///
-/// Available capacity is free plus inactive pages. Speculative pages are
-/// already part of `free_count` per `vm_statistics.h`; purgeable pages are not
-/// added because they can overlap other categories. Compressor pages occupy
-/// physical memory and are excluded from available capacity, and no credit is
-/// taken for the larger uncompressed logical size or for possible future
-/// compression. Any value that cannot fit inside physical memory is rejected
-/// so the caller fails closed instead of emitting an impossible sample.
-fn account_memory(counters: VmCounters, page_size: u64, total: u64) -> Option<Accounting> {
+/// Base available capacity is free plus inactive pages (`free_count` already
+/// includes speculative pages per `vm_statistics.h`). Only when kernel pressure
+/// is confirmed normal (`sysctl_level == Some(LEVEL_NORMAL)`) and measured
+/// swap-out activity is zero (`swapout_bytes_per_sec == Some(0)`), a
+/// conservative fraction of purgeable pages (50%) plus external file-cache
+/// pages beyond `inactive_pages` (25%) is added, strictly capped below
+/// `total - wired - compressed` (at 7/8 of non-wired, non-compressed memory,
+/// never reducing below `free + inactive`). Under warning/critical/unknown
+/// pressure or any non-zero/unknown swap-out rate, accounting drops back to
+/// `free + inactive`. Compressor pages occupy physical memory and are excluded
+/// from available capacity. Any value that cannot fit inside physical memory is
+/// rejected so the caller fails closed instead of emitting an impossible sample.
+fn account_memory(
+    counters: VmCounters,
+    page_size: u64,
+    total: u64,
+    sysctl_level: Option<u8>,
+    swapout_bytes_per_sec: Option<u64>,
+) -> Option<Accounting> {
     if page_size == 0 || total == 0 {
         return None;
     }
@@ -243,11 +274,38 @@ fn account_memory(counters: VmCounters, page_size: u64, total: u64) -> Option<Ac
     let total_u128 = u128::from(total);
 
     let free = u128::from(counters.free_pages) * page_size;
-    let reclaimable = u128::from(counters.inactive_pages) * page_size;
+    let inactive = u128::from(counters.inactive_pages) * page_size;
+    let wired = u128::from(counters.wired_pages) * page_size;
+    let purgeable = u128::from(counters.purgeable_pages) * page_size;
+    let external = u128::from(counters.external_pages) * page_size;
     let compressed = u128::from(counters.compressor_pages) * page_size;
-    let available = free.checked_add(reclaimable)?;
+    let base_available = free.checked_add(inactive)?;
 
-    if free > total_u128 || compressed > total_u128 || available > total_u128 {
+    if free > total_u128
+        || compressed > total_u128
+        || wired > total_u128
+        || wired.checked_add(compressed)? > total_u128
+        || base_available > total_u128
+    {
+        return None;
+    }
+
+    let calm = sysctl_level == Some(LEVEL_NORMAL) && swapout_bytes_per_sec == Some(0);
+    let bonus = if calm {
+        let purgeable_credit = purgeable / 2;
+        let excess_external = external.saturating_sub(inactive);
+        let external_credit = excess_external / 4;
+        let raw_bonus = purgeable_credit.saturating_add(external_credit);
+        let non_locked = total_u128.saturating_sub(wired).saturating_sub(compressed);
+        let ceiling = non_locked.saturating_mul(7) / 8;
+        raw_bonus.min(ceiling.saturating_sub(base_available))
+    } else {
+        0
+    };
+
+    let reclaimable = inactive.checked_add(bonus)?;
+    let available = free.checked_add(reclaimable)?;
+    if available > total_u128 {
         return None;
     }
 
@@ -293,6 +351,7 @@ struct PressureObservation {
 #[derive(Clone, Copy, Debug, Default)]
 struct PressureTracker {
     closed: bool,
+    baseline_established: bool,
     last_sample_ms: Option<u64>,
     last_swapouts_pages: Option<u64>,
     high_since_ms: Option<u64>,
@@ -420,6 +479,9 @@ impl PressureTracker {
                 "pressure_evidence_unavailable"
             });
         } else {
+            if swap_bytes_per_sec.is_some() {
+                self.baseline_established = true;
+            }
             match swap_bytes_per_sec {
                 Some(rate) if rate >= SWAP_CLOSE_BYTES_PER_SEC => {
                     self.calm_since_ms = None;
@@ -466,11 +528,14 @@ impl PressureTracker {
                 }
                 None => {
                     // Warmup or otherwise unknown rate cannot establish calm
-                    // recovery or sustained closure.
+                    // recovery or sustained closure; stay fail-closed until a
+                    // swap-rate baseline has been observed.
                     self.high_since_ms = None;
                     self.calm_since_ms = None;
                     self.reason = Some(if self.closed {
                         "closed_swapout_rate_unknown"
+                    } else if !self.baseline_established {
+                        "swap_rate_baseline"
                     } else {
                         "swapout_rate_unknown"
                     });
@@ -479,7 +544,7 @@ impl PressureTracker {
         }
 
         PressureObservation {
-            closed: self.closed,
+            closed: self.closed || !self.baseline_established,
             swap_bytes_per_sec,
             clock_regressed,
             counter_regressed,
@@ -490,6 +555,7 @@ impl PressureTracker {
     /// open/closed state, but break sustain windows and discard the swap
     /// baseline so the next valid observation cannot reopen from the gap.
     fn mark_missing(&mut self) {
+        self.baseline_established = false;
         self.last_sample_ms = None;
         self.last_swapouts_pages = None;
         self.high_since_ms = None;
@@ -502,7 +568,7 @@ impl PressureTracker {
     }
 
     fn recovery_diagnostic(&self, now_ms: u64) -> String {
-        if self.closed {
+        if self.closed || !self.baseline_established {
             match self.calm_since_ms {
                 Some(since) => {
                     let elapsed = now_ms.saturating_sub(since);
@@ -991,9 +1057,13 @@ fn query_swap_usage() -> Option<SwapUsage> {
 }
 
 /// Number of 32-bit words required to cover `vm_statistics64` through
-/// `compressor_page_count`, the last field this sampler consumes.
+/// `compressor_page_count`, the minimum required field this sampler consumes.
 const VM_STATS_MIN_WORDS: u32 =
     (offset_of!(VmStatistics64, compressor_page_count) / size_of::<u32>() + 1) as u32;
+
+/// Number of 32-bit words required to also read `external_page_count`.
+const VM_STATS_EXTERNAL_WORDS: u32 =
+    (offset_of!(VmStatistics64, external_page_count) / size_of::<u32>() + 1) as u32;
 
 fn vm_stats_word_count_sufficient(count: u32) -> bool {
     count >= VM_STATS_MIN_WORDS
@@ -1020,11 +1090,18 @@ fn query_vm_counters(host_port: u32) -> Option<VmCounters> {
     }
     // SAFETY: `raw` was zero-initialized (so every byte is initialized) and the
     // kernel initialized at least `VM_STATS_MIN_WORDS` words, covering every
-    // field read below through `compressor_page_count`.
+    // required field read below through `compressor_page_count`.
     let raw = unsafe { raw.assume_init() };
     Some(VmCounters {
         free_pages: u64::from(raw.free_count),
         inactive_pages: u64::from(raw.inactive_count),
+        wired_pages: u64::from(raw.wire_count),
+        purgeable_pages: u64::from(raw.purgeable_count),
+        external_pages: if count >= VM_STATS_EXTERNAL_WORDS {
+            u64::from(raw.external_page_count)
+        } else {
+            0
+        },
         compressor_pages: u64::from(raw.compressor_page_count),
         swapouts_pages: raw.swapouts,
     })
@@ -1045,6 +1122,9 @@ mod tests {
         VmCounters {
             free_pages: free,
             inactive_pages: inactive,
+            wired_pages: 0,
+            purgeable_pages: 0,
+            external_pages: 0,
             compressor_pages: compressor,
             swapouts_pages: swapouts,
         }
@@ -1075,35 +1155,139 @@ mod tests {
     fn accounting_counts_only_free_and_inactive() {
         let page = 16 * 1024;
         let total = 16 * GIB;
-        let result = account_memory(counters(1_000, 2_000, 700, 42), page, total)
-            .expect("synthetic accounting must be valid");
+        let result = account_memory(
+            counters(1_000, 2_000, 700, 42),
+            page,
+            total,
+            Some(LEVEL_NORMAL),
+            Some(0),
+        )
+        .expect("synthetic accounting must be valid");
         assert_eq!(result.total, total);
         assert_eq!(result.free, 1_000 * page);
         assert_eq!(result.reclaimable, 2_000 * page);
         assert_eq!(result.compressed, 700 * page);
         assert_eq!(result.available, 3_000 * page);
-        // Compression footprint is reported but does not inflate availability.
+        // Compression footprint is reported in diagnostics and does not inflate availability.
+        assert_eq!(
+            accounting_detail_lines(result),
+            [
+                format!("free_bytes={}", 1_000 * page),
+                format!("reclaimable_bytes={}", 2_000 * page),
+                format!("compressed_bytes={}", 700 * page),
+            ]
+        );
         assert!(result.available < total);
     }
 
     #[test]
+    fn accounting_credits_reclaimable_cache_only_when_calm_and_zero_swapout() {
+        let page = 16 * 1024;
+        let gib_pages = GIB / page;
+        let total = 24 * GIB;
+        // Realistic Apple Silicon snapshot: low free + inactive (2.5 GiB),
+        // healthy external file cache (10 GiB) and purgeable buffers (1 GiB).
+        let snapshot = VmCounters {
+            free_pages: gib_pages / 2,       // 0.5 GiB
+            inactive_pages: 2 * gib_pages,   // 2.0 GiB
+            wired_pages: 4 * gib_pages,      // 4.0 GiB
+            purgeable_pages: gib_pages,      // 1.0 GiB -> 50% = 0.5 GiB
+            external_pages: 10 * gib_pages,  // 10.0 GiB -> 25% of (10 - 2) = 2.0 GiB
+            compressor_pages: 3 * gib_pages, // 3.0 GiB
+            swapouts_pages: 0,
+        };
+        let base_free = snapshot.free_pages * page;
+        let base_inactive = snapshot.inactive_pages * page;
+        let base_available = base_free + base_inactive;
+        let expected_bonus = (GIB / 2) + (8 * GIB / 4); // 2.5 GiB
+
+        // Calm + zero swapout credits conservative reclaimable cache.
+        let calm = account_memory(snapshot, page, total, Some(LEVEL_NORMAL), Some(0))
+            .expect("calm accounting valid");
+        assert_eq!(calm.free, base_free);
+        assert_eq!(calm.reclaimable, base_inactive + expected_bonus);
+        assert_eq!(calm.compressed, 3 * GIB);
+        assert_eq!(calm.available, base_available + expected_bonus);
+        assert!(calm.available < total - (4 * GIB) - (3 * GIB));
+        assert_eq!(
+            accounting_detail_lines(calm),
+            [
+                format!("free_bytes={}", calm.free),
+                format!("reclaimable_bytes={}", calm.reclaimable),
+                format!("compressed_bytes={}", calm.compressed),
+            ]
+        );
+
+        // Warning / critical / unknown pressure drops strictly back to free + inactive.
+        for level in [
+            Some(LEVEL_WARNING),
+            Some(LEVEL_CRITICAL),
+            Some(LEVEL_UNKNOWN),
+            None,
+        ] {
+            let under_pressure = account_memory(snapshot, page, total, level, Some(0))
+                .expect("pressure accounting valid");
+            assert_eq!(under_pressure.reclaimable, base_inactive);
+            assert_eq!(under_pressure.available, base_available);
+        }
+
+        // Non-zero or unknown swapout rate drops strictly back to free + inactive.
+        for swapout in [Some(1), Some(MIB), None] {
+            let swapping = account_memory(snapshot, page, total, Some(LEVEL_NORMAL), swapout)
+                .expect("swapout accounting valid");
+            assert_eq!(swapping.reclaimable, base_inactive);
+            assert_eq!(swapping.available, base_available);
+        }
+
+        // Excessive purgeable/external counts are capped sensibly below `total - wired - compressed`.
+        let capped_snapshot = VmCounters {
+            free_pages: gib_pages,
+            inactive_pages: gib_pages,
+            wired_pages: 4 * gib_pages,
+            purgeable_pages: 20 * gib_pages,
+            external_pages: 20 * gib_pages,
+            compressor_pages: 4 * gib_pages,
+            swapouts_pages: 0,
+        };
+        let non_locked = total - (4 * GIB) - (4 * GIB); // 16 GiB
+        let capped = account_memory(capped_snapshot, page, total, Some(LEVEL_NORMAL), Some(0))
+            .expect("capped accounting valid");
+        assert_eq!(capped.available, non_locked * 7 / 8);
+        assert!(capped.available < non_locked);
+    }
+
+    #[test]
     fn accounting_rejects_missing_or_impossible_values() {
-        assert!(account_memory(counters(10, 10, 0, 0), 0, 16 * GIB).is_none());
-        assert!(account_memory(counters(10, 10, 0, 0), PAGE, 0).is_none());
+        assert!(account_memory(counters(10, 10, 0, 0), 0, 16 * GIB, None, None).is_none());
+        assert!(account_memory(counters(10, 10, 0, 0), PAGE, 0, None, None).is_none());
         // Available pages exceed physical memory.
-        assert!(account_memory(counters(1, 1, 0, 0), 1024, 1024).is_none());
+        assert!(account_memory(counters(1, 1, 0, 0), 1024, 1024, None, None).is_none());
         // Compressor footprint alone exceeds physical memory.
-        assert!(account_memory(counters(0, 0, 2, 0), 1024, 1024).is_none());
+        assert!(account_memory(counters(0, 0, 2, 0), 1024, 1024, None, None).is_none());
+        // Wired plus compressor exceeds physical memory.
+        let mut impossible_locked = counters(0, 0, 1, 0);
+        impossible_locked.wired_pages = 1;
+        assert!(account_memory(impossible_locked, 1024, 1024, None, None).is_none());
         // Huge synthetic values fail closed without overflowing.
-        assert!(account_memory(counters(1 << 40, 0, 0, 0), 1 << 30, u64::MAX).is_none());
+        assert!(
+            account_memory(counters(1 << 40, 0, 0, 0), 1 << 30, u64::MAX, None, None).is_none()
+        );
         // Exact fit at the physical limit is accepted.
-        let exact = account_memory(counters(1, 0, 0, 0), 1024, 1024).unwrap();
+        let exact = account_memory(
+            counters(1, 0, 0, 0),
+            1024,
+            1024,
+            Some(LEVEL_NORMAL),
+            Some(0),
+        )
+        .unwrap();
         assert_eq!(exact.available, 1024);
     }
 
     #[test]
     fn high_swap_rate_closes_after_five_seconds() {
         let mut tracker = PressureTracker::default();
+        // First sample fails closed until swap-rate baseline is established.
         let baseline = observe(
             &mut tracker,
             0,
@@ -1111,11 +1295,11 @@ mod tests {
             normal_notification(),
             Some(LEVEL_NORMAL),
         );
-        assert!(!baseline.closed);
-        // Warmup has no measured interval.
+        assert!(baseline.closed);
         assert_eq!(baseline.swap_bytes_per_sec, None);
+        assert_eq!(tracker.reason(), "swap_rate_baseline");
 
-        // 4096 pages over 1 s = 16 MiB/s.
+        // 4096 pages over 1 s = 16 MiB/s. Baseline is established; close window starts.
         let first = observe(
             &mut tracker,
             1_000,
@@ -1141,8 +1325,9 @@ mod tests {
     #[test]
     fn brief_swap_burst_does_not_close() {
         let mut tracker = PressureTracker::default();
+        // First sample fails closed pending swap-rate baseline.
         assert!(
-            !observe(
+            observe(
                 &mut tracker,
                 0,
                 0,
@@ -1348,10 +1533,21 @@ mod tests {
     #[test]
     fn notifications_close_immediately_and_unknown_fails_closed() {
         let mut tracker = PressureTracker::default();
+        // First sample fails closed pending swap-rate baseline; second opens.
+        assert!(
+            observe(
+                &mut tracker,
+                0,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
         assert!(
             !observe(
                 &mut tracker,
-                0,
+                50,
                 0,
                 normal_notification(),
                 Some(LEVEL_NORMAL)
@@ -1436,7 +1632,7 @@ mod tests {
     #[test]
     fn idle_gap_preserves_stable_windows() {
         let mut close = PressureTracker::default();
-        assert!(!observe(&mut close, 0, 0, normal_notification(), Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut close, 0, 0, normal_notification(), Some(LEVEL_NORMAL)).closed);
         observe(
             &mut close,
             1_000,
@@ -1483,12 +1679,26 @@ mod tests {
     #[test]
     fn clock_regression_never_recovers() {
         let mut open = PressureTracker::default();
-        observe(
-            &mut open,
-            5_000,
-            0,
-            normal_notification(),
-            Some(LEVEL_NORMAL),
+        // Establish swap baseline first so tracker is genuinely open.
+        assert!(
+            observe(
+                &mut open,
+                4_500,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL),
+            )
+            .closed
+        );
+        assert!(
+            !observe(
+                &mut open,
+                5_000,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL),
+            )
+            .closed
         );
         let regressed = observe(
             &mut open,
@@ -1584,6 +1794,16 @@ mod tests {
         for level in [LEVEL_WARNING, LEVEL_CRITICAL] {
             let mut clock = PressureTracker::default();
             assert!(
+                observe(
+                    &mut clock,
+                    4_500,
+                    0,
+                    normal_notification(),
+                    Some(LEVEL_NORMAL)
+                )
+                .closed
+            );
+            assert!(
                 !observe(
                     &mut clock,
                     5_000,
@@ -1605,9 +1825,19 @@ mod tests {
 
             let mut counter = PressureTracker::default();
             assert!(
-                !observe(
+                observe(
                     &mut counter,
                     0,
+                    1_000,
+                    normal_notification(),
+                    Some(LEVEL_NORMAL)
+                )
+                .closed
+            );
+            assert!(
+                !observe(
+                    &mut counter,
+                    500,
                     1_000,
                     normal_notification(),
                     Some(LEVEL_NORMAL)
@@ -1626,6 +1856,16 @@ mod tests {
         }
 
         let mut unknown_clock = PressureTracker::default();
+        assert!(
+            observe(
+                &mut unknown_clock,
+                4_500,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
         assert!(
             !observe(
                 &mut unknown_clock,
@@ -1648,9 +1888,19 @@ mod tests {
 
         let mut unknown_counter = PressureTracker::default();
         assert!(
-            !observe(
+            observe(
                 &mut unknown_counter,
                 0,
+                1_000,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            !observe(
+                &mut unknown_counter,
+                500,
                 1_000,
                 normal_notification(),
                 Some(LEVEL_NORMAL)
@@ -1708,10 +1958,9 @@ mod tests {
     }
 
     #[test]
-    fn startup_unknown_with_normal_sysctl_does_not_stay_closed() {
+    fn startup_unknown_with_normal_sysctl_fails_closed_until_baseline_then_opens() {
         let mut tracker = PressureTracker::default();
-        // Unknown notification alone must not keep a fresh monitor closed
-        // while the current sysctl pressure is normal.
+        // First sample fails closed until swap-rate baseline is measured.
         let first = observe(
             &mut tracker,
             0,
@@ -1719,8 +1968,24 @@ mod tests {
             notification(LEVEL_UNKNOWN, 0),
             Some(LEVEL_NORMAL),
         );
-        assert!(!first.closed);
+        assert!(first.closed);
         assert_eq!(first.swap_bytes_per_sec, None);
+        assert_eq!(tracker.reason(), "swap_rate_baseline");
+        assert_eq!(tracker.recovery_diagnostic(0), "recovery_state=closed");
+
+        // Once swap baseline confirms calm with normal sysctl, an unknown
+        // startup notification does not hold the tracker closed for 30s.
+        let second = observe(
+            &mut tracker,
+            500,
+            0,
+            notification(LEVEL_UNKNOWN, 0),
+            Some(LEVEL_NORMAL),
+        );
+        assert!(!second.closed);
+        assert_eq!(second.swap_bytes_per_sec, Some(0));
+        assert_eq!(tracker.reason(), "calm");
+        assert_eq!(tracker.recovery_diagnostic(500), "recovery_state=open");
     }
 
     #[test]
@@ -1802,9 +2067,19 @@ mod tests {
     fn alert_generation_closes_even_after_normal_level_overwrite() {
         let mut tracker = PressureTracker::default();
         assert!(
-            !observe(
+            observe(
                 &mut tracker,
                 0,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            !observe(
+                &mut tracker,
+                500,
                 0,
                 normal_notification(),
                 Some(LEVEL_NORMAL)
@@ -1859,9 +2134,19 @@ mod tests {
     fn active_sysctl_warning_closes_even_with_normal_notification() {
         let mut tracker = PressureTracker::default();
         assert!(
-            !observe(
+            observe(
                 &mut tracker,
                 0,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            !observe(
+                &mut tracker,
+                500,
                 0,
                 normal_notification(),
                 Some(LEVEL_NORMAL)
@@ -2054,8 +2339,9 @@ mod tests {
     #[test]
     fn close_threshold_is_strict_and_requires_full_five_seconds() {
         let mut tracker = PressureTracker::default();
+        // First sample fails closed pending swap-rate baseline.
         assert!(
-            !observe(
+            observe(
                 &mut tracker,
                 0,
                 0,

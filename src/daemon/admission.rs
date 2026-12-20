@@ -56,6 +56,11 @@ impl Queue {
         let mut uncertain = false;
         let mut freeze = false;
         let mut credited = 0u64;
+        let now_instant = Instant::now();
+        let host_sample_at = self
+            .reading
+            .sample
+            .map(|s| self.start + Duration::from_millis(s.measured_ms));
         let active: Vec<_> = self
             .state
             .jobs
@@ -71,7 +76,8 @@ impl Queue {
                             .get(&j.ticket)
                             .is_none_or(|l| !l.identity_verified);
                 }
-                // Private dirty pages can offset host growth, never an unverified cgroup charge.
+                // Private footprint can offset host growth only with synchronized,
+                // damped consecutive readings and never against an unverified cgroup charge.
                 let resident = if self.config.adaptive
                     && j.phase == Phase::Running
                     && self
@@ -84,7 +90,10 @@ impl Queue {
                         .get(&j.ticket)
                         .is_some_and(|l| !l.external && l.main_exit.is_none())
                 {
-                    self.usage.credit(j.ticket).min(j.bytes)
+                    host_sample_at.map_or(0, |sample_at| {
+                        self.usage
+                            .credit_synced(j.ticket, j.bytes, sample_at, now_instant)
+                    })
                 } else {
                     0
                 };
@@ -95,17 +104,20 @@ impl Queue {
                 }
             })
             .collect();
-        let mut d = policy::decide(Input {
-            now_ms: self.start.elapsed().as_millis() as u64,
-            max_age_ms: 1500,
-            sample: self.reading.sample,
-            margin: self.margin,
-            active: &active,
-            max_active: self.config.max_active,
-            head_ticket: if backfill { ticket } else { head },
-            ticket,
-            requested: bytes,
-        });
+        let mut d = policy::decide_with_ceiling(
+            Input {
+                now_ms: self.start.elapsed().as_millis() as u64,
+                max_age_ms: 1500,
+                sample: self.reading.sample,
+                margin: self.margin,
+                active: &active,
+                max_active: self.config.max_active,
+                head_ticket: if backfill { ticket } else { head },
+                ticket,
+                requested: bytes,
+            },
+            self.reading.ancestor_limit_bytes(),
+        );
         let cpu_blocked = self.config.adaptive && !self.cpu.open();
         if let Some(e) = &mut d.evidence {
             let cooling = self.cooling(ticket);
@@ -454,5 +466,31 @@ mod tests {
         assert_eq!(d.outcome, Outcome::Wait);
         assert!(d.evidence.unwrap().uncertain);
         assert_eq!(d.pending_growth, 200);
+    }
+
+    #[test]
+    fn cgroup_ceiling_in_reading_rejects_impossible_head() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = queue(dir.path());
+        q.margin = 2 * GIB;
+        q.reading = Reading {
+            sample: Some(policy::Sample {
+                measured_ms: 0,
+                total: 16 * GIB,
+                available: 12 * GIB,
+                ancestor_free: Some(5 * GIB),
+                pressure_closed: false,
+            }),
+            degraded: false,
+            diagnostics: vec![
+                "cpu_bp=1000".into(),
+                format!("ancestor_limit_bytes={}", 6 * GIB),
+            ],
+        };
+        q.start = Instant::now();
+        let decision = q.raw(5 * GIB, 1, 1, false);
+        assert_eq!(decision.outcome, Outcome::Reject);
+        assert!(decision.reasons.contains(&Reason::Impossible));
     }
 }

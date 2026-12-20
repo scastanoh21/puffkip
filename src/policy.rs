@@ -1,6 +1,6 @@
 //! Pure host-local admission contract. All sizes in bytes, all times monotonic.
 mod decision;
-pub use decision::decide;
+pub use decision::{decide, decide_with_ceiling};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {

@@ -1,7 +1,9 @@
-use puffkip::policy::{Input, Outcome, Reason, Reservation, Sample, decide};
+use puffkip::platform::Reading;
+use puffkip::policy::{Input, Outcome, Reason, Reservation, Sample, decide, decide_with_ceiling};
 use puffkip::simulation::{Event, ReplayError, SimulationConfig, Simulator, TimedEvent, replay};
 
 const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
 
 fn sample(
     measured_ms: u64,
@@ -806,4 +808,191 @@ fn replay_waits_for_fresh_samples_and_rejects_future_measurements() {
     assert!(trace.pending.is_empty());
     assert_eq!(trace.active.len(), 1);
     assert_eq!(trace.active[0].id, 2);
+}
+
+#[test]
+fn damped_synchronized_credit_unlocks_concurrency_without_margin_violation_on_release_regrow() {
+    let total = 16 * GIB;
+    let baseline_available = 12 * GIB;
+    let margin = 2 * GIB;
+    let job_a_req = 6 * GIB;
+    let job_b_req = 2 * GIB;
+    let job_c_req = 5 * GIB;
+
+    let damped_credit = |curr: u64, prev: u64, req: u64| curr.min(prev).min(req) / 2;
+
+    // Step 1: Job A is stably resident at 4 GiB across two consecutive samples.
+    // Available host memory reflects Job A's 4 GiB footprint: 12 - 4 = 8 GiB.
+    let s_stable = sample(1000, total, baseline_available - 4 * GIB, None, false);
+
+    // With credit = 0, Job B (2 GiB) is blocked (budget = 8 - 2 - 6 = 0).
+    let zero_credit_active = [Reservation {
+        requested: job_a_req,
+        resident: 0,
+    }];
+    let with_zero = decide(Input {
+        now_ms: 1000,
+        max_age_ms: 1500,
+        sample: Some(s_stable),
+        margin,
+        active: &zero_credit_active,
+        max_active: 2,
+        head_ticket: 1,
+        ticket: 1,
+        requested: job_b_req,
+    });
+    assert_eq!(with_zero.outcome, Outcome::Wait);
+    assert_eq!(with_zero.reasons, vec![Reason::InsufficientMemory]);
+
+    // With synchronized damped credit min(4, 4, 6) / 2 = 2 GiB, Job B (2 GiB)
+    // is safely admitted (budget = 8 - 2 - (6 - 2) = 2 GiB).
+    let credit_stable = damped_credit(4 * GIB, 4 * GIB, job_a_req);
+    assert_eq!(credit_stable, 2 * GIB);
+    let damped_active = [Reservation {
+        requested: job_a_req,
+        resident: credit_stable,
+    }];
+    let with_damped = decide(Input {
+        now_ms: 1000,
+        max_age_ms: 1500,
+        sample: Some(s_stable),
+        margin,
+        active: &damped_active,
+        max_active: 2,
+        head_ticket: 1,
+        ticket: 1,
+        requested: job_b_req,
+    });
+    assert_eq!(with_damped.outcome, Outcome::Grant);
+    assert_eq!(with_damped.budget, 2 * GIB);
+    // Even if Job A releases and regrows to its full 6 GiB reservation while
+    // Job B hits its full 2 GiB reservation, host memory never violates margin.
+    let worst_case_remaining = baseline_available - job_a_req - job_b_req;
+    assert!(worst_case_remaining >= margin);
+
+    // Step 2: Release-and-regrow TOCTOU trace.
+    // Job A drops from 4 GiB to 1 GiB (available jumps to 11 GiB), while Job C
+    // requests 5 GiB. Naive stale undamped credit (4 GiB) would admit Job C and
+    // violate the 2 GiB margin once Job A regrows (12 - 6 - 5 = 1 GiB < 2 GiB).
+    let s_release = sample(1500, total, baseline_available - GIB, None, false);
+    let naive_stale_active = [Reservation {
+        requested: job_a_req,
+        resident: 4 * GIB,
+    }];
+    let naive_decision = decide(Input {
+        now_ms: 1500,
+        max_age_ms: 1500,
+        sample: Some(s_release),
+        margin,
+        active: &naive_stale_active,
+        max_active: 2,
+        head_ticket: 2,
+        ticket: 2,
+        requested: job_c_req,
+    });
+    assert_eq!(naive_decision.outcome, Outcome::Grant);
+    assert!(baseline_available - job_a_req - job_c_req < margin);
+
+    // Synchronized damped credit min(1, 4, 6) / 2 = 0.5 GiB holds Job C back
+    // during both the release tick and the immediate regrow tick.
+    let credit_release = damped_credit(GIB, 4 * GIB, job_a_req);
+    assert_eq!(credit_release, 512 * MIB);
+    let release_active = [Reservation {
+        requested: job_a_req,
+        resident: credit_release,
+    }];
+    let damped_release = decide(Input {
+        now_ms: 1500,
+        max_age_ms: 1500,
+        sample: Some(s_release),
+        margin,
+        active: &release_active,
+        max_active: 2,
+        head_ticket: 2,
+        ticket: 2,
+        requested: job_c_req,
+    });
+    assert_eq!(damped_release.outcome, Outcome::Wait);
+    assert_eq!(damped_release.reasons, vec![Reason::InsufficientMemory]);
+
+    let s_regrow = sample(2000, total, baseline_available - 4 * GIB, None, false);
+    let credit_regrow = damped_credit(4 * GIB, GIB, job_a_req);
+    assert_eq!(credit_regrow, 512 * MIB);
+    let regrow_active = [Reservation {
+        requested: job_a_req,
+        resident: credit_regrow,
+    }];
+    let damped_regrow = decide(Input {
+        now_ms: 2000,
+        max_age_ms: 1500,
+        sample: Some(s_regrow),
+        margin,
+        active: &regrow_active,
+        max_active: 2,
+        head_ticket: 2,
+        ticket: 2,
+        requested: job_c_req,
+    });
+    assert_eq!(damped_regrow.outcome, Outcome::Wait);
+    assert_eq!(damped_regrow.reasons, vec![Reason::InsufficientMemory]);
+}
+
+#[test]
+fn cgroup_ceiling_six_gib_with_two_gib_margin_rejects_five_gib_as_impossible() {
+    let reading = Reading {
+        sample: Some(sample(1000, 16 * GIB, 12 * GIB, Some(5 * GIB), false)),
+        degraded: false,
+        diagnostics: vec![format!("ancestor_limit_bytes={}", 6 * GIB)],
+    };
+    assert_eq!(reading.ancestor_limit_bytes(), Some(6 * GIB));
+
+    let input = Input {
+        now_ms: 1000,
+        max_age_ms: 1500,
+        sample: reading.sample,
+        margin: 2 * GIB,
+        active: &[],
+        max_active: 1,
+        head_ticket: 0,
+        ticket: 0,
+        requested: 5 * GIB,
+    };
+
+    // Without static cgroup ceiling, the request appears feasible against 16 GiB
+    // host memory and stalls in Wait forever.
+    let without_ceiling = decide(input);
+    assert_eq!(without_ceiling.outcome, Outcome::Wait);
+    assert_eq!(without_ceiling.reasons, vec![Reason::InsufficientMemory]);
+
+    // With the 6 GiB static cgroup ceiling and 2 GiB margin (4 GiB ceiling),
+    // a 5 GiB request is rejected immediately as Impossible.
+    let with_ceiling = decide_with_ceiling(input, reading.ancestor_limit_bytes());
+    assert_eq!(with_ceiling.outcome, Outcome::Reject);
+    assert_eq!(
+        with_ceiling.reasons,
+        vec![Reason::Impossible, Reason::InsufficientMemory]
+    );
+
+    // A 4 GiB request fits beneath 6 GiB - 2 GiB, so it waits if current
+    // headroom is 5 GiB and grants once headroom reaches 6 GiB.
+    let feasible_wait = decide_with_ceiling(
+        Input {
+            requested: 4 * GIB,
+            ..input
+        },
+        reading.ancestor_limit_bytes(),
+    );
+    assert_eq!(feasible_wait.outcome, Outcome::Wait);
+    assert_eq!(feasible_wait.reasons, vec![Reason::InsufficientMemory]);
+
+    let feasible_grant = decide_with_ceiling(
+        Input {
+            requested: 4 * GIB,
+            sample: Some(sample(1000, 16 * GIB, 12 * GIB, Some(6 * GIB), false)),
+            ..input
+        },
+        reading.ancestor_limit_bytes(),
+    );
+    assert_eq!(feasible_grant.outcome, Outcome::Grant);
+    assert!(feasible_grant.reasons.is_empty());
 }

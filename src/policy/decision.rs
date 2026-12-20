@@ -9,6 +9,17 @@ use super::{Decision, Input, Outcome, Reason, Sample};
 /// `Reason` declaration order, and a request that can never fit beneath the
 /// protected margin is rejected once a fresh sample proves it impossible.
 pub fn decide(input: Input<'_>) -> Decision {
+    decide_with_ceiling(input, None)
+}
+
+/// Evaluate one host-local admission request with an optional static cgroup
+/// ceiling (`ancestor_limit_bytes` from `memory.max` / `memory.high`).
+///
+/// The effective capacity ceiling for `Reason::Impossible` is
+/// `sample.total.min(ancestor_limit_bytes)` when a finite cgroup limit is
+/// present, preventing requests that exceed a cgroup's static capacity minus
+/// protected margin from waiting forever at the head of the queue.
+pub fn decide_with_ceiling(input: Input<'_>, ancestor_limit_bytes: Option<u64>) -> Decision {
     if input.requested == 0 {
         return Decision {
             evidence: None,
@@ -56,7 +67,11 @@ pub fn decide(input: Input<'_>) -> Decision {
             .saturating_sub(input.margin)
             .saturating_sub(pending_growth);
 
-        if input.requested > sample.total.saturating_sub(input.margin) {
+        let ceiling = match ancestor_limit_bytes {
+            Some(limit) => sample.total.min(limit),
+            None => sample.total,
+        };
+        if input.requested > ceiling.saturating_sub(input.margin) {
             reasons.push(Reason::Impossible);
             impossible = true;
         }
@@ -115,5 +130,71 @@ pub fn decide(input: Input<'_>) -> Decision {
         reasons,
         pending_growth,
         budget,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn cgroup_ceiling_rejects_impossible_request_instead_of_waiting() {
+        let sample = Sample {
+            measured_ms: 1000,
+            total: 16 * GIB,
+            available: 12 * GIB,
+            ancestor_free: Some(5 * GIB),
+            pressure_closed: false,
+        };
+        let input = Input {
+            now_ms: 1000,
+            max_age_ms: 1500,
+            sample: Some(sample),
+            margin: 2 * GIB,
+            active: &[],
+            max_active: 2,
+            head_ticket: 1,
+            ticket: 1,
+            requested: 5 * GIB,
+        };
+        // Without static cgroup ceiling, 5 GiB <= 16 GiB - 2 GiB so it waits.
+        let without_ceiling = decide(input);
+        assert_eq!(without_ceiling.outcome, Outcome::Wait);
+        assert_eq!(without_ceiling.reasons, vec![Reason::InsufficientMemory]);
+
+        // With 6 GiB cgroup ceiling and 2 GiB margin, max fitting request is 4 GiB,
+        // so 5 GiB is immediately rejected as Impossible.
+        let with_ceiling = decide_with_ceiling(input, Some(6 * GIB));
+        assert_eq!(with_ceiling.outcome, Outcome::Reject);
+        assert_eq!(
+            with_ceiling.reasons,
+            vec![Reason::Impossible, Reason::InsufficientMemory]
+        );
+
+        // Request equal to ceiling - margin (4 GiB) is not impossible and waits if
+        // current headroom is temporarily below 4 GiB, or grants when headroom >= 6 GiB.
+        let feasible = Input {
+            requested: 4 * GIB,
+            sample: Some(Sample {
+                ancestor_free: Some(6 * GIB),
+                ..sample
+            }),
+            ..input
+        };
+        assert_eq!(
+            decide_with_ceiling(feasible, Some(6 * GIB)).outcome,
+            Outcome::Grant
+        );
+
+        // A cgroup limit higher than physical host memory never raises the ceiling.
+        let over_host = Input {
+            requested: 15 * GIB,
+            ..input
+        };
+        let rejected = decide_with_ceiling(over_host, Some(32 * GIB));
+        assert_eq!(rejected.outcome, Outcome::Reject);
+        assert!(rejected.reasons.contains(&Reason::Impossible));
     }
 }

@@ -75,11 +75,30 @@ fn owned(pid: u32) -> bool {
     crate::observation::macos::owned(pid)
 }
 #[cfg(target_os = "macos")]
+fn phys_footprint(pid: u32) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    if pid <= 0 {
+        return None;
+    }
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // Darwin writes the full structure at this address, not at a pointer slot.
+    let buffer = std::ptr::from_mut(&mut info).cast::<libc::rusage_info_t>();
+    // SAFETY: `buffer` points to writable storage sized for RUSAGE_INFO_V2 and
+    // `pid` is a positive process identifier after conversion.
+    let status = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, buffer) };
+    convert_phys_footprint(status, info.ri_phys_footprint)
+}
+#[cfg(any(test, target_os = "macos"))]
+fn convert_phys_footprint(status: libc::c_int, footprint: u64) -> Option<u64> {
+    (status == 0).then_some(footprint)
+}
+#[cfg(target_os = "macos")]
 fn read(row: &mut Row) {
     if let Some((rss, ns)) = crate::observation::macos::task_usage(row.id.pid) {
         row.rss = Some(rss);
         row.cpu_ns = ns;
     }
+    row.private = phys_footprint(row.id.pid);
 }
 
 #[cfg(target_os = "linux")]
@@ -187,6 +206,26 @@ mod linux {
         found
     }
 
+    /// Read `memory.current` from a verified Linux job scope cgroup directory.
+    #[allow(dead_code)]
+    pub(crate) fn cgroup_memory_current(scope_path: &std::path::Path) -> Option<u64> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(scope_path.join("memory.current"))
+            .ok()?
+            .take(65)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 64 {
+            return None;
+        }
+        let text = std::str::from_utf8(&bytes).ok()?.trim();
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse::<u64>().ok()
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -285,6 +324,45 @@ mod linux {
                 parse_private_dirty(b"Private_Dirty: 1 kB\nPrivate_Dirty: 2 kB\n"),
                 None
             );
+        }
+
+        #[test]
+        fn reads_scope_cgroup_memory_current_safely() {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(cgroup_memory_current(dir.path()), None);
+            std::fs::write(dir.path().join("memory.current"), "1048576\n").unwrap();
+            assert_eq!(cgroup_memory_current(dir.path()), Some(1_048_576));
+            std::fs::write(dir.path().join("memory.current"), "0\n").unwrap();
+            assert_eq!(cgroup_memory_current(dir.path()), Some(0));
+            std::fs::write(dir.path().join("memory.current"), "max\n").unwrap();
+            assert_eq!(cgroup_memory_current(dir.path()), None);
+            std::fs::write(dir.path().join("memory.current"), "-1\n").unwrap();
+            assert_eq!(cgroup_memory_current(dir.path()), None);
+            std::fs::write(dir.path().join("memory.current"), "1".repeat(65)).unwrap();
+            assert_eq!(cgroup_memory_current(dir.path()), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn converts_phys_footprint_status_and_handles_invalid_pids() {
+        assert_eq!(convert_phys_footprint(0, 0), Some(0));
+        assert_eq!(
+            convert_phys_footprint(0, 64 * 1024 * 1024),
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(convert_phys_footprint(-1, 4096), None);
+        assert_eq!(convert_phys_footprint(1, 4096), None);
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(phys_footprint(std::process::id()).is_some_and(|bytes| bytes > 0));
+            assert_eq!(phys_footprint(0), None);
+            assert_eq!(phys_footprint(u32::MAX), None);
         }
     }
 }

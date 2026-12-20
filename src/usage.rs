@@ -26,11 +26,15 @@ struct Row {
     vanished: bool,
 }
 type Rows = BTreeMap<u32, Row>;
+const MAX_USAGE_AGE_MS: u128 = 1_500;
+const MAX_SYNC_SKEW_MS: u64 = 1_000;
+
 #[derive(Default)]
 pub(crate) struct Tracker {
     prev: Rows,
     at: Option<Instant>,
     values: BTreeMap<u64, Usage>,
+    prev_private: BTreeMap<u64, u64>,
     worker: Option<JoinHandle<Scan>>,
     prev_roots: Vec<(u64, Identity)>,
     io: BTreeMap<u64, Io>,
@@ -92,6 +96,14 @@ impl Tracker {
             })
             .collect();
         self.prev_roots = roots.to_vec();
+        self.prev_private = if interval_ms.is_some() {
+            self.values
+                .iter()
+                .filter_map(|(&ticket, usage)| usage.private.map(|private| (ticket, private)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         self.values.clear();
         #[derive(Default)]
         struct Accum {
@@ -213,12 +225,15 @@ impl Tracker {
     fn reset(&mut self) {
         self.prev.clear();
         self.values.clear();
+        self.prev_private.clear();
         self.at = None;
         self.io.clear();
         self.prev_roots.clear();
     }
     pub fn io(&self, ticket: u64) -> Io {
-        if self.at.is_some_and(|at| at.elapsed().as_millis() <= 1500)
+        if self
+            .at
+            .is_some_and(|at| at.elapsed().as_millis() <= MAX_USAGE_AGE_MS)
             && let Some(v) = self.io.get(&ticket)
         {
             return v.clone();
@@ -229,14 +244,64 @@ impl Tracker {
         }
     }
     fn get(&self, ticket: u64) -> Option<&Usage> {
-        self.at.filter(|at| at.elapsed().as_millis() <= 1500)?;
+        self.at
+            .filter(|at| at.elapsed().as_millis() <= MAX_USAGE_AGE_MS)?;
         self.values.get(&ticket)
     }
     pub fn tree(&self, ticket: u64) -> Option<(Instant, Option<u64>)> {
         Some((self.at?, self.get(ticket)?.rss))
     }
+    fn damped_credit(&self, ticket: u64, requested: u64) -> u64 {
+        let complete = self
+            .io
+            .get(&ticket)
+            .is_some_and(|io| io.coverage == report::Coverage::Complete);
+        if !complete {
+            return 0;
+        }
+        let Some(curr) = self.values.get(&ticket).and_then(|u| u.private) else {
+            return 0;
+        };
+        let Some(&prev) = self.prev_private.get(&ticket) else {
+            return 0;
+        };
+        curr.min(prev).min(requested) / 2
+    }
+    #[allow(dead_code)]
     pub fn credit(&self, ticket: u64) -> u64 {
-        self.get(ticket).and_then(|u| u.private).unwrap_or(0)
+        if self
+            .at
+            .is_none_or(|at| at.elapsed().as_millis() > MAX_USAGE_AGE_MS)
+        {
+            return 0;
+        }
+        self.damped_credit(ticket, u64::MAX)
+    }
+    pub fn credit_synced(
+        &self,
+        ticket: u64,
+        requested: u64,
+        host_sample_at: Instant,
+        now: Instant,
+    ) -> u64 {
+        let Some(at) = self.at else {
+            return 0;
+        };
+        let Some(age) = now.checked_duration_since(at) else {
+            return 0;
+        };
+        if age.as_millis() > MAX_USAGE_AGE_MS {
+            return 0;
+        }
+        let skew = if host_sample_at >= at {
+            host_sample_at.duration_since(at)
+        } else {
+            at.duration_since(host_sample_at)
+        };
+        if skew > std::time::Duration::from_millis(MAX_SYNC_SKEW_MS) {
+            return 0;
+        }
+        self.damped_credit(ticket, requested)
     }
     pub fn diagnostic(&self, ticket: u64) -> String {
         let u = self.get(ticket);
@@ -305,6 +370,9 @@ mod tests {
             vec![row(5, 1, 0), row(6, 5, 0), row(8, 5, 0)],
         );
         assert_eq!(t.values[&1].cpu, None);
+        // First sample has no previous reading or complete interval coverage.
+        assert_eq!(t.credit(1), 0);
+        assert_eq!(t.credit(2), 0);
         let now = start + std::time::Duration::from_secs(1);
         t.ingest(
             now,
@@ -315,8 +383,9 @@ mod tests {
         assert_eq!(t.values[&1].root_cpu, Some(5000));
         assert_eq!(t.values[&1].rss, Some(2048));
         assert_eq!(t.values[&2].private, Some(512));
-        assert_eq!(t.credit(1), 1024);
-        assert_eq!(t.credit(2), 512);
+        // Synchronized damped credit is min(curr, prev) / 2.
+        assert_eq!(t.credit(1), 512);
+        assert_eq!(t.credit(2), 256);
         t.at = Some(Instant::now() - std::time::Duration::from_secs(2));
         assert_eq!(t.credit(1), 0);
         t.at = Some(now);
@@ -332,6 +401,94 @@ mod tests {
         assert_eq!(t.values[&1].root_cpu, Some(1000));
         assert_eq!(t.values[&1].private, None);
         assert_eq!(t.credit(1), 0);
+    }
+
+    #[test]
+    fn synchronized_damped_credit_rejects_stale_partial_missing_prev_and_release_regrow() {
+        use std::time::Duration;
+        let mut t = Tracker::default();
+        let make = |pid: u32, parent: u32, ns: u64, rss: u64, private: u64| Row {
+            id: Identity {
+                pid,
+                parent,
+                group: pid,
+                boot: "test".into(),
+                started: pid.into(),
+            },
+            io: Some(counters::single((ns, ns))),
+            cpu_ns: Some(ns),
+            rss: Some(rss),
+            private: Some(private),
+            vanished: false,
+        };
+        let roots = [(1, make(5, 1, 0, 4096, 4096).id)];
+        let t0 = Instant::now();
+
+        // Sample 0: no previous sample -> credit is 0.
+        t.ingest(t0, &roots, vec![make(5, 1, 100, 4096, 4096)]);
+        assert_eq!(t.credit_synced(1, 4096, t0, t0), 0);
+
+        // Sample 1 (+500ms): stable 4096 -> min(4096, 4096, 4096) / 2 = 2048.
+        let t1 = t0 + Duration::from_millis(500);
+        t.ingest(t1, &roots, vec![make(5, 1, 200, 4096, 4096)]);
+        assert_eq!(
+            t.credit_synced(
+                1,
+                4096,
+                t1 + Duration::from_millis(500),
+                t1 + Duration::from_millis(500)
+            ),
+            2048
+        );
+        // Capped by requested before damping: min(4096, 4096, 2000) / 2 = 1000.
+        assert_eq!(t.credit_synced(1, 2000, t1, t1), 1000);
+        // Unsynchronized with host sample (>1000ms skew) -> 0.
+        assert_eq!(
+            t.credit_synced(
+                1,
+                4096,
+                t1 + Duration::from_millis(1001),
+                t1 + Duration::from_millis(1001)
+            ),
+            0
+        );
+        // Globally stale (>1500ms old) -> 0.
+        assert_eq!(
+            t.credit_synced(1, 4096, t1, t1 + Duration::from_millis(1501)),
+            0
+        );
+
+        // Sample 2 (+1000ms): job releases down to 512 -> min(512, 4096, 4096) / 2 = 256.
+        let t2 = t1 + Duration::from_millis(500);
+        t.ingest(t2, &roots, vec![make(5, 1, 300, 512, 512)]);
+        assert_eq!(t.credit_synced(1, 4096, t2, t2), 256);
+
+        // Sample 3 (+1500ms): job regrows back to 4096 -> still bounded by prev=512 -> 256.
+        let t3 = t2 + Duration::from_millis(500);
+        t.ingest(t3, &roots, vec![make(5, 1, 400, 4096, 4096)]);
+        assert_eq!(t.credit_synced(1, 4096, t3, t3), 256);
+
+        // Sample 4 (+2000ms): second consecutive 4096 confirms stability -> 2048.
+        let t4 = t3 + Duration::from_millis(500);
+        t.ingest(t4, &roots, vec![make(5, 1, 500, 4096, 4096)]);
+        assert_eq!(t.credit_synced(1, 4096, t4, t4), 2048);
+
+        // Sample 5 (+2500ms): partial coverage (vanished child) -> 0.
+        let t5 = t4 + Duration::from_millis(500);
+        let mut vanished = make(6, 5, 0, 0, 0);
+        vanished.rss = None;
+        vanished.private = None;
+        vanished.cpu_ns = None;
+        vanished.io = None;
+        vanished.vanished = true;
+        t.ingest(t5, &roots, vec![make(5, 1, 600, 4096, 4096), vanished]);
+        assert_eq!(t.io[&1].coverage, report::Coverage::Partial);
+        assert_eq!(t.credit_synced(1, 4096, t5, t5), 0);
+
+        // Sample 6 (+5500ms, missed interval >2000ms) clears prev_private -> 0.
+        let t6 = t5 + Duration::from_millis(3000);
+        t.ingest(t6, &roots, vec![make(5, 1, 700, 4096, 4096)]);
+        assert_eq!(t.credit_synced(1, 4096, t6, t6), 0);
     }
 
     #[test]
