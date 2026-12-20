@@ -38,7 +38,7 @@ def make_orca_fixture(home, worktree):
 
 def exercise(home, binary):
     term.BINARY = binary
-    cwd = home / CANARY
+    cwd = home / CANARY / "feature-cart"
     git = cwd / ".git"
     git.mkdir(parents=True)
     (git / "HEAD").write_text("ref: refs/heads/" + CANARY + "-branch\n")
@@ -53,7 +53,7 @@ def exercise(home, binary):
     }
     state = home / ".puffkip"
     aliases = state / "aliases.json"
-    raw_tokens = (CANARY, str(cwd), str(root), CANARY + "-branch",
+    raw_tokens = ("feature-cart", CANARY, str(cwd), str(root), CANARY + "-branch",
                   CANARY + "-session", CANARY + "-terminal")
 
     def run(*args, cwd_for=None, env=None, timeout=8):
@@ -116,6 +116,10 @@ def exercise(home, binary):
 
         # Preview must describe the proposed label without writing anything.
         assert not aliases.exists()
+        cache = state / "worktrees.json"
+        assert cache.stat().st_mode & 0o077 == 0
+        assert CANARY not in cache.read_text()
+        assert "feature-cart" in cache.read_text()
         preview = run("alias", "1", "worktree", LABEL)
         assert preview.returncode == 0, (preview.stdout, preview.stderr)
         assert LABEL.encode() in preview.stdout and b"--yes" in preview.stdout
@@ -175,11 +179,19 @@ def exercise(home, binary):
                 assert key not in after and LABEL not in after.values(), after
             app.until_screen(
                 lambda text: ("control room" in text.splitlines()[0]
-                              and LABEL not in text and "Claude → Orca · W-" in text),
+                              and LABEL not in text and "Claude → Orca · feature-cart" in text),
                 "main dashboard updating after label removal",
                 timeout=10,
             )
             assert app.proc.poll() is None
+            app.send(b"q")
+            app.finish()
+
+        # No automatic labels when the local privacy switch is present.
+        with term.terminal(home, pty_env | {"PUFFKIP_PRIVATE": "1"}, ["top"], width=140, height=40) as app:
+            term.dashboard(app)
+            app.until_screen(lambda t: "Claude → Orca · W-" in t, "private worktree")
+            assert "feature-cart" not in app.screen.text()
             app.send(b"q")
             app.finish()
 

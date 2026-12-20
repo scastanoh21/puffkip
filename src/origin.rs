@@ -470,6 +470,13 @@ pub fn execute(ticket: Option<u64>, json: bool) -> io::Result<i32> {
             let id = f.text();
             let name = if valid_id(id) {
                 crate::aliases::nickname(&dir, kind, id)
+                    .or_else(|| {
+                        if kind == 'W' {
+                            crate::checkout_names::labels(&dir).remove(&format!("W-{id}"))
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or_else(|| crate::aliases::short(kind, id, &peers))
             } else {
                 id.into()

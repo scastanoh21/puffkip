@@ -91,6 +91,21 @@ fn detect_inner(cwd: &Path, salt: &[u8; 32]) -> Option<Git> {
     })
 }
 
+/// Only for local display. Match the complete salted identity, even from a subdirectory.
+pub(crate) fn local_name(id: &str) -> Option<String> {
+    let cwd = fs::canonicalize(std::env::current_dir().ok()?).ok()?;
+    let (root, _) = find_marker(&cwd)?;
+    if crate::origin::digest(
+        &crate::database::salt().ok()?,
+        "worktree",
+        root.as_os_str().as_encoded_bytes(),
+    ) != id
+    {
+        return None;
+    }
+    Some(root.file_name()?.to_str()?.to_owned())
+}
+
 fn find_marker(start: &Path) -> Option<(PathBuf, Marker)> {
     let mut current = start;
     for _ in 0..MAX_UPWARD_DEPTH {

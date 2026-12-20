@@ -38,7 +38,7 @@ impl Labels {
         }
         let names = crate::runtime::existing_directory()
             .ok()
-            .and_then(|d| aliases::nicknames(&d))
+            .map(|d| crate::checkout_names::labels(&d))
             .unwrap_or_default();
         // Origin and work class are immutable. Re-read only on a new set of
         // visible tickets or a local name change, never for animation frames.

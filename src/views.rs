@@ -376,7 +376,7 @@ impl Snapshot {
         };
         let mut groups = BTreeMap::new();
         let mut jobs = vec![];
-        let names = dir.as_deref().and_then(crate::aliases::nicknames);
+        let names = dir.as_deref().map(crate::checkout_names::labels);
         for r in &self.rows {
             let o = &r.origin;
             let mut j = r.item.clone();
@@ -398,7 +398,15 @@ impl Snapshot {
             j.session = alias('S', o.session.text());
             j.project = alias('P', o.project.text());
             j.terminal = alias('T', o.terminal.text());
-            j.worktree = alias('W', o.worktree.text());
+            j.worktree = if interactive {
+                names
+                    .as_ref()
+                    .and_then(|m| m.get(&format!("W-{}", o.worktree.text())))
+                    .cloned()
+            } else {
+                None
+            }
+            .unwrap_or_else(|| alias('W', o.worktree.text()));
             j.branch = alias('B', o.branch.text());
             if git.worktree.is_some() && git.worktree == o.worktree.value {
                 j.current_branch = git

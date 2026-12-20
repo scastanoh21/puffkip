@@ -11,7 +11,7 @@ from test_origin import CLI, CANARY, daemon
 def exercise(home):
     term.BINARY = CLI
     env = term.env_for(home)
-    cwd = home / CANARY
+    cwd = home / CANARY / "cart-checkout"
     git = cwd / ".git"
     git.mkdir(parents=True)
     (git / "HEAD").write_text("ref: refs/heads/" + CANARY + "\n")
@@ -21,6 +21,7 @@ def exercise(home):
         r = sp.run([CLI, *args, "--json"], cwd=cwd, env=env | extra,
                    capture_output=True, timeout=8, check=True)
         assert CANARY.encode() not in r.stdout + r.stderr
+        assert b"cart-checkout" not in r.stdout + r.stderr
         return json.loads(r.stdout)
 
     with daemon(CLI, env, cwd):
@@ -31,6 +32,7 @@ def exercise(home):
                         "--", "/usr/bin/true"], cwd=cwd, capture_output=True,
                        env=env | {"CLAUDE_CODE_SESSION_ID": CANARY + "-" + key}, timeout=10)
             assert CANARY.encode() not in r.stdout + r.stderr
+        assert b"cart-checkout" not in r.stdout + r.stderr
         full = ask("status", "--group-by", "session")
         assert full["total"] == 3 and len(full["groups"]) == 2, full
         assert full["observed"]["count"] is None

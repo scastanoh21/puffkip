@@ -277,6 +277,8 @@ mod tests {
         for bytes in [800, 700, 400, 300, 200] {
             q.state.enqueue(bytes.to_string(), bytes).unwrap();
         }
+        // Start the synthetic sample clock after SQLite setup on slow runners.
+        q.start = Instant::now();
         q
     }
     #[test]

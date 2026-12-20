@@ -107,7 +107,7 @@ fn is_format_char(ch: char) -> bool {
     )
 }
 
-fn label_shape_is_safe(raw: &str) -> bool {
+pub(crate) fn label_shape_is_safe(raw: &str) -> bool {
     if raw.is_empty() || raw.starts_with(' ') || raw.ends_with(' ') {
         return false;
     }

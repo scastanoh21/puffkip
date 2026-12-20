@@ -92,6 +92,21 @@ fn exec_command(argv: Vec<OsString>) -> io::Result<i32> {
     shims::agent(argv, valid.agent)
 }
 
+pub(crate) fn shim_path(json: bool) -> io::Result<i32> {
+    let managed = managed_directory()?;
+    validate_shims(&managed, &current_executable()?)?;
+    let path = managed
+        .to_str()
+        .filter(|s| !s.contains(':') && !s.chars().any(char::is_control))
+        .ok_or_else(|| io::Error::other("invalid shim path"))?;
+    if json {
+        println!("{}", serde_json::json!({"directory":path}));
+    } else {
+        println!("{path}");
+    }
+    Ok(0)
+}
+
 fn check_command(argv: &[OsString], json: bool) -> io::Result<i32> {
     let current = current_executable()?;
     let managed = managed_directory()?;

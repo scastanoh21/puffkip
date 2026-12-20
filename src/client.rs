@@ -567,7 +567,11 @@ impl ExecutionEnvironment for SystemEnvironment {
         self.0
     }
     fn attribution(&self) -> Option<crate::integration::Attribution> {
-        Some(crate::origin::capture())
+        let captured = crate::origin::capture();
+        if let Some(o) = &captured.origin {
+            let _ = crate::checkout_names::remember(o.worktree.text());
+        }
+        Some(captured)
     }
     fn prepare(&self, argv: &[OsString]) -> io::Result<Box<dyn GatedChild>> {
         Ok(Box::new(SystemGated(Some(crate::runner::prepare(argv)?))))

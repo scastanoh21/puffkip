@@ -406,6 +406,7 @@ impl ProcessScan {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AgentInfo {
+    orca: bool,
     name: String,
     path: String,
     herdr: String,
@@ -496,6 +497,7 @@ fn parse_agent_line(line: &str) -> Option<AgentInfo> {
     }
     let name = name?;
     Some(AgentInfo {
+        orca: line.split_whitespace().any(|t| t == "orca=yes"),
         name,
         path: path.unwrap_or_else(|| "unknown".to_owned()),
         herdr: herdr.unwrap_or_else(|| "unknown".to_owned()),
@@ -607,6 +609,55 @@ impl DiagnosticView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativePressureLevel {
+    Normal,
+    Warning,
+    Critical,
+    Unavailable,
+    Unknown,
+}
+
+impl NativePressureLevel {
+    fn parse(value: &str) -> Self {
+        match value.trim() {
+            "normal" => Self::Normal,
+            "warning" => Self::Warning,
+            "critical" => Self::Critical,
+            "unavailable" => Self::Unavailable,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NativePressure {
+    notification_level: Option<NativePressureLevel>,
+    sysctl_level: Option<NativePressureLevel>,
+}
+
+impl NativePressure {
+    fn notification_label(self) -> &'static str {
+        self.notification_level
+            .map_or("unknown", NativePressureLevel::label)
+    }
+
+    fn sysctl_label(self) -> &'static str {
+        self.sysctl_level
+            .map_or("unknown", NativePressureLevel::label)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Metrics {
     available: Option<u64>,
@@ -622,6 +673,7 @@ struct Metrics {
     psi_cpu_bp: Option<u64>,
     psi_memory_bp: Option<u64>,
     psi_io_bp: Option<u64>,
+    native_pressure: Option<NativePressure>,
 }
 
 impl Metrics {
@@ -664,6 +716,14 @@ impl Metrics {
                 metrics.load5 = parse_u64_unknown(value);
             } else if let Some(value) = diagnostic.strip_prefix("load15=") {
                 metrics.load15 = parse_u64_unknown(value);
+            } else if let Some(value) = diagnostic.strip_prefix("notification_level=") {
+                metrics
+                    .native_pressure
+                    .get_or_insert_default()
+                    .notification_level = Some(NativePressureLevel::parse(value));
+            } else if let Some(value) = diagnostic.strip_prefix("sysctl_pressure_level=") {
+                metrics.native_pressure.get_or_insert_default().sysctl_level =
+                    Some(NativePressureLevel::parse(value));
             } else if let Some(value) = diagnostic.strip_prefix("psi_cpu_bp=") {
                 metrics.psi_cpu_bp = parse_u64_unknown(value);
             } else if let Some(value) = diagnostic.strip_prefix("psi_memory_bp=") {
@@ -2067,7 +2127,11 @@ fn render_vitals(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     let mut title_spans = vec![Span::styled(" Vitals ".to_owned(), theme.cyan_bold())];
     if !compact_title {
         title_spans.push(Span::styled(
-            "· memory, CPU, load & PSI  ".to_owned(),
+            if app.metrics.native_pressure.is_some() {
+                "· memory, CPU, load & pressure  ".to_owned()
+            } else {
+                "· memory, CPU, load & PSI  ".to_owned()
+            },
             theme.muted(),
         ));
     } else {
@@ -2135,7 +2199,16 @@ fn render_vitals(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         lines.push(cpu_load_line(theme, &cpu_values, app.metrics, width));
     }
     if lines.len() < usize::from(content.height) {
-        lines.push(psi_line(theme, app.metrics, width));
+        if app.metrics.native_pressure.is_some() {
+            lines.push(native_pressure_line(
+                theme,
+                app.metrics,
+                &app.diagnostic_view,
+                width,
+            ));
+        } else {
+            lines.push(psi_line(theme, app.metrics, width));
+        }
     }
     frame.render_widget(Paragraph::new(lines), content);
 }
@@ -2304,6 +2377,92 @@ fn cpu_load_line(theme: Theme, values: &[u64], metrics: Metrics, width: usize) -
     Line::from(spans)
 }
 
+fn swap_pair_compact(view: &DiagnosticView) -> String {
+    match (view.swap_free_bytes, view.swap_total_bytes) {
+        (Some(free), Some(total)) => {
+            let free_label = format_bytes(free);
+            let total_label = format_bytes(total);
+            if let (Some(free_number), Some(total_number)) = (
+                free_label.strip_suffix(" GiB"),
+                total_label.strip_suffix(" GiB"),
+            ) {
+                format!("{free_number}/{total_number} GiB")
+            } else {
+                format!("{free_label}/{total_label}")
+            }
+        }
+        (Some(free), None) => format!("{}/unknown", format_bytes(free)),
+        (None, Some(total)) => format!("unknown/{}", format_bytes(total)),
+        (None, None) => "unknown".to_owned(),
+    }
+}
+
+fn native_pressure_summary(
+    pressure: NativePressure,
+    view: &DiagnosticView,
+    width: usize,
+) -> String {
+    let notify = pressure.notification_label();
+    let sysctl = pressure.sysctl_label();
+    let pair = swap_pair_compact(view);
+    let rate = format_optional_rate(view.swapout_bytes_per_sec);
+    let rate_known = view.swapout_bytes_per_sec.is_some();
+    if matches!(notify, "unknown" | "unavailable") && !matches!(sysctl, "unknown" | "unavailable") {
+        let short = format!("Pressure {sysctl} · swap free {pair}");
+        let long = format!("{short} · out {rate}");
+        let available = width.saturating_sub(11);
+        return fit_chars(
+            if rate_known && long.chars().count() <= available {
+                &long
+            } else {
+                &short
+            },
+            available,
+        );
+    }
+    let levels = format!("{notify}/{sysctl}");
+    let mut candidates = vec![format!(
+        "notify {notify} · sysctl {sysctl} · swap free {pair} · out {rate}"
+    )];
+    if rate_known {
+        candidates.push(format!(
+            "notify {notify} · sysctl {sysctl} · swap free {pair} · {rate}"
+        ));
+        candidates.push(format!(
+            "notify {notify} · sysctl {sysctl} · swap {pair} · {rate}"
+        ));
+        candidates.push(format!("{levels} · swap free {pair} · {rate}"));
+    }
+    candidates.push(format!("{levels} · swap {pair} · out {rate}"));
+    if rate_known {
+        candidates.push(format!("{levels} · swap {pair} · {rate}"));
+    }
+    candidates.push(format!("{levels} · swap free {pair}"));
+    candidates.push(format!("{levels} · swap {pair}"));
+    candidates.push(format!("notify {notify} · sysctl {sysctl}"));
+    let capacity = width.saturating_sub(11);
+    if let Some(summary) = candidates
+        .iter()
+        .find(|candidate| candidate.chars().count() <= capacity)
+    {
+        return summary.clone();
+    }
+    let fallback = candidates.last().map_or("", String::as_str);
+    fit_chars(fallback, capacity)
+}
+
+fn native_pressure_line(
+    theme: Theme,
+    metrics: Metrics,
+    view: &DiagnosticView,
+    width: usize,
+) -> Line<'static> {
+    let mut spans = vec![vital_label(theme, "macOS"), Span::raw("  ")];
+    let summary = native_pressure_summary(metrics.native_pressure.unwrap_or_default(), view, width);
+    spans.push(Span::styled(summary, theme.text()));
+    Line::from(spans)
+}
+
 fn psi_line(theme: Theme, metrics: Metrics, width: usize) -> Line<'static> {
     let mut spans = vec![vital_label(theme, "PSI"), Span::raw("  ")];
     let full = format!(
@@ -2408,6 +2567,8 @@ fn footer_text(width: u16, demo: bool) -> String {
         &[
             "↑↓ select · j/k move · PgUp/PgDn scroll · p Performance · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
             "↑↓ select · PgUp/PgDn scroll · p Performance · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "p Performance  g Groups  e agents  i integrations  d diagnostics  s Settings  ? help  q quit",
+            "p Stats g Groups e agents i integrations d diagnostics s Settings ? help q quit",
             "s Settings  g Groups  i integrations  e agents  d diagnostics  ? help  q quit",
             "↑↓ · PgUp/PgDn · g Groups · i integrations · e agents · d diagnostics · ? help · s Settings",
             "e agents · d diagnostics · ? help · q quit",
@@ -2561,7 +2722,7 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         "Memory bar is available / total GiB. Sparklines record real observed samples; missing values are not invented.",
     ));
         lines.push(Line::from(
-        "Host CPU sparkline, load 1/5/15 and PSI CPU/memory/IO come from doctor diagnostics; scaled values are divided by 100 and unknown stays unknown.",
+        "Host CPU sparkline, load 1/5/15 and Linux PSI CPU/memory/IO come from doctor diagnostics; scaled values are divided by 100 and unknown stays unknown. macOS shows notification/sysctl pressure levels and swap usage instead.",
     ));
         lines.push(Line::from(
         "Selected job usage comes from active usage_ticket readings: tree then root CPU and RSS; CPU may exceed 100%.",
@@ -3367,7 +3528,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
         && !matches!(row.worktree.as_str(), "unknown" | "conflict")
     {
         lines.push(Line::styled(
-            format!("Local name · puffkip alias {} worktree NAME", job.ticket),
+            format!("Rename · puffkip alias {} worktree NAME --yes", job.ticket),
             theme.cyan(),
         ));
     }
@@ -3800,16 +3961,28 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
                 format_optional_bytes(app.diagnostic_view.swap_free_bytes),
                 format_optional_rate(app.diagnostic_view.swapout_bytes_per_sec)
             )));
-            lines.push(Line::from(format!(
-                "CPU: {}  ·  Load 1/5/15: {} {} {}  ·  PSI CPU/memory/IO: {} / {} / {}",
-                format_optional_bp(app.metrics.cpu_bp),
-                format_optional_centi(app.metrics.load1),
-                format_optional_centi(app.metrics.load5),
-                format_optional_centi(app.metrics.load15),
-                format_optional_bp(app.metrics.psi_cpu_bp),
-                format_optional_bp(app.metrics.psi_memory_bp),
-                format_optional_bp(app.metrics.psi_io_bp)
-            )));
+            if let Some(pressure) = app.metrics.native_pressure {
+                lines.push(Line::from(format!(
+                    "CPU: {}  ·  Load 1/5/15: {} {} {}  ·  macOS pressure: notify {} · sysctl {}",
+                    format_optional_bp(app.metrics.cpu_bp),
+                    format_optional_centi(app.metrics.load1),
+                    format_optional_centi(app.metrics.load5),
+                    format_optional_centi(app.metrics.load15),
+                    pressure.notification_label(),
+                    pressure.sysctl_label()
+                )));
+            } else {
+                lines.push(Line::from(format!(
+                    "CPU: {}  ·  Load 1/5/15: {} {} {}  ·  PSI CPU/memory/IO: {} / {} / {}",
+                    format_optional_bp(app.metrics.cpu_bp),
+                    format_optional_centi(app.metrics.load1),
+                    format_optional_centi(app.metrics.load5),
+                    format_optional_centi(app.metrics.load15),
+                    format_optional_bp(app.metrics.psi_cpu_bp),
+                    format_optional_bp(app.metrics.psi_memory_bp),
+                    format_optional_bp(app.metrics.psi_io_bp)
+                )));
+            }
             if app.diagnostic_view.has_external_builds() {
                 lines.push(Line::from(Span::styled(
                     "  ⚠ external builds detected — press e for details".to_owned(),
@@ -4051,7 +4224,63 @@ fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             "AGENT PATH COVERAGE".to_owned(),
             theme.mint_bold(),
         )));
-        if view.agents.is_empty() {
+        let grouped = app.doctor.as_ref().is_some_and(|d| {
+            d.diagnostics
+                .iter()
+                .any(|line| line.starts_with("coverage_count "))
+        });
+        if grouped && !view.agents.is_empty() {
+            let mut rows = std::collections::BTreeMap::new();
+            for agent in &view.agents {
+                let counts = rows
+                    .entry((
+                        &agent.name,
+                        match (agent.herdr.as_str(), agent.orca) {
+                            ("yes", true) => "Both",
+                            ("yes", false) => "Herdr",
+                            (_, true) => "Orca",
+                            ("no", false) => "Other",
+                            _ => "Unknown",
+                        },
+                    ))
+                    .or_insert([0usize; 4]);
+                counts[match agent.path.as_str() {
+                    "covered" => 0,
+                    "missing" => 1,
+                    "broken" => 2,
+                    _ => 3,
+                }] += 1;
+            }
+            lines.push(Line::styled(
+                "  Agent       Context    OK  Missing  Broken  Unknown",
+                theme.muted(),
+            ));
+            for ((agent, herdr), [ok, missing, broken, unknown]) in rows {
+                let style = if missing + broken > 0 {
+                    theme.amber_bold()
+                } else if unknown > 0 {
+                    theme.muted()
+                } else {
+                    theme.mint()
+                };
+                lines.push(Line::styled(
+                    format!(
+                        "  {agent:<11} {herdr:<8} {ok:>4} {missing:>8} {broken:>7} {unknown:>8}"
+                    ),
+                    style,
+                ));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                "New sessions · replace AGENT with codex, claude, opencode or agy",
+                theme.cyan_bold(),
+            ));
+            lines.push(Line::from("  Herdr     puffkip herdr run -- AGENT"));
+            lines.push(Line::from("  Orca/CLI  puffkip agent -- AGENT"));
+            lines.push(Line::from(
+                "  PATH      puffkip shims path   ·   place this directory first",
+            ));
+        } else if view.agents.is_empty() {
             lines.push(Line::from(Span::styled(
                 "No agent coverage reported.".to_owned(),
                 theme.muted(),
@@ -5500,11 +5729,13 @@ mod tests {
             view.agents,
             vec![
                 AgentInfo {
+                    orca: false,
                     name: "claude".to_owned(),
                     path: "covered".to_owned(),
                     herdr: "yes".to_owned(),
                 },
                 AgentInfo {
+                    orca: false,
                     name: "codex".to_owned(),
                     path: "unknown".to_owned(),
                     herdr: "unknown".to_owned(),
@@ -5971,6 +6202,133 @@ mod tests {
         assert!(wide.contains("load 1/5/15 1.56 1.12 0.98"));
         assert!(wide.contains("1 sample"));
         assert!(wide.contains("cpu 2.34% · mem 0.00% · io unknown"));
+    }
+
+    #[test]
+    fn native_macos_pressure_parses_and_keeps_linux_psi_separate() {
+        let metrics = Metrics::from_diagnostics(
+            None,
+            &[
+                "notification_level=warning".to_owned(),
+                "sysctl_pressure_level=normal".to_owned(),
+                "psi_cpu_bp=234".to_owned(),
+            ],
+        );
+        let native = metrics.native_pressure.expect("native pressure");
+        assert_eq!(
+            native.notification_level,
+            Some(NativePressureLevel::Warning)
+        );
+        assert_eq!(native.sysctl_level, Some(NativePressureLevel::Normal));
+        assert_eq!(native.notification_label(), "warning");
+        assert_eq!(native.sysctl_label(), "normal");
+        assert_eq!(metrics.psi_cpu_bp, Some(234));
+
+        let partial = Metrics::from_diagnostics(None, &["notification_level=bogus".to_owned()]);
+        let native = partial.native_pressure.expect("partial pressure");
+        assert_eq!(
+            native.notification_level,
+            Some(NativePressureLevel::Unknown)
+        );
+        assert_eq!(native.sysctl_label(), "unknown");
+        assert_eq!(NativePressureLevel::Unavailable.label(), "unavailable");
+        assert_eq!(NativePressureLevel::Critical.label(), "critical");
+
+        let linux = Metrics::from_diagnostics(
+            None,
+            &[
+                "psi_cpu_bp=234".to_owned(),
+                "psi_memory_bp=0".to_owned(),
+                "psi_io_bp=unknown".to_owned(),
+                "pressure_thresholds=psi_close=1.00%,psi_recover=0.50%".to_owned(),
+            ],
+        );
+        assert!(linux.native_pressure.is_none());
+        assert_eq!(linux.psi_cpu_bp, Some(234));
+    }
+
+    #[test]
+    fn macos_vitals_and_diagnostics_show_native_pressure_and_swap() {
+        let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
+        fixture.available = Some(8 * GIB);
+        fixture.diagnostics = vec![
+            format!("total_bytes={}", 16 * GIB),
+            "protected=2048 MiB".to_owned(),
+            "pressure=open".to_owned(),
+            "sample_age=12 ms".to_owned(),
+            "notification_level=warning".to_owned(),
+            "sysctl_pressure_level=normal".to_owned(),
+            "recovery_state=open".to_owned(),
+            format!("swap_total_bytes={}", 4 * GIB),
+            format!("swap_free_bytes={}", 3 * GIB),
+            "swapout_bytes_per_sec=8192".to_owned(),
+            "cpu_bp=12550".to_owned(),
+            "load1=156".to_owned(),
+            "load5=112".to_owned(),
+            "load15=98".to_owned(),
+        ];
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("mac synthetic refresh");
+
+        let compact = render_text(&mut app, 80, 24);
+        assert!(compact.contains("macOS"));
+        assert!(compact.contains("warning/normal · swap 3.00/4.00 GiB · 8 KiB/s"));
+        assert!(!compact.contains("PSI"));
+
+        let medium = render_text(&mut app, 100, 28);
+        assert!(medium.contains("notify warning · sysctl normal"));
+        assert!(medium.contains("swap free 3.00/4.00 GiB · 8 KiB/s"));
+        assert!(!medium.contains("PSI"));
+
+        let wide = render_text(&mut app, 120, 36);
+        assert!(wide.contains("memory, CPU, load & pressure"));
+        assert!(
+            wide.contains("notify warning · sysctl normal · swap free 3.00/4.00 GiB · out 8 KiB/s")
+        );
+        assert!(!wide.contains("PSI"));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        let diagnostics = render_text(&mut app, 120, 36);
+        assert!(diagnostics.contains("macOS pressure: notify warning · sysctl normal"));
+        assert!(diagnostics.contains("Swap total: 4.00 GiB"));
+        assert!(diagnostics.contains("Swap free: 3.00 GiB"));
+        assert!(diagnostics.contains("Swap out: 8 KiB/s"));
+        assert!(!diagnostics.contains("PSI CPU/memory/IO"));
+    }
+
+    #[test]
+    fn macos_native_pressure_keeps_unknown_values_honest() {
+        let mut fixture = Fixture::new(vec![]);
+        fixture.available = None;
+        fixture.diagnostics = vec![
+            "notification_level=unavailable".to_owned(),
+            "sysctl_pressure_level=unknown".to_owned(),
+            "swap_total_bytes=unknown".to_owned(),
+            "swap_free_bytes=unknown".to_owned(),
+            "swapout_bytes_per_sec=unknown".to_owned(),
+        ];
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("mac unknown refresh");
+
+        let compact = render_text(&mut app, 80, 24);
+        assert!(compact.contains("macOS"));
+        assert!(compact.contains("unavailable/unknown · swap free unknown"));
+        assert!(!compact.contains("PSI"));
+        assert!(!compact.contains("0 B/s"));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        let diagnostics = render_text(&mut app, 120, 36);
+        assert!(diagnostics.contains("macOS pressure: notify unavailable · sysctl unknown"));
+        assert!(diagnostics.contains("Swap total: unknown"));
+        assert!(diagnostics.contains("Swap free: unknown"));
+        assert!(diagnostics.contains("Swap out: unknown"));
+        assert!(!diagnostics.contains("PSI CPU/memory/IO"));
     }
 
     #[test]

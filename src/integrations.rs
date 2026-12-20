@@ -20,9 +20,17 @@ const SKILL: &str = include_str!("../skills/puffkip/SKILL.md");
 const DIR: &str = ".local/share/puffkip/shims";
 const STATE: &str = ".puffkip/integrations.json";
 const INSTRUCTION: &str = "<!-- puffkip instructions begin -->\nUse the puffkip skill for authorized heavy builds on this host. Check the local queue first. Do not retry an uncertain job or wrap an entire shell.\n<!-- puffkip instructions end -->\n";
-const PATH_BLOCK: &str = r#"# puffkip shims begin
+const OLD_PATH_BLOCK: &str = r#"# puffkip shims begin
 case ":${PATH-}:" in
   *":$HOME/.local/share/puffkip/shims:"*) ;;
+  *) export PATH="$HOME/.local/share/puffkip/shims${PATH:+:$PATH}" ;;
+esac
+# puffkip shims end
+"#;
+
+const PATH_BLOCK: &str = r#"# puffkip shims begin
+case ":${PATH-}:" in
+  ":$HOME/.local/share/puffkip/shims:"*) ;;
   *) export PATH="$HOME/.local/share/puffkip/shims${PATH:+:$PATH}" ;;
 esac
 # puffkip shims end
@@ -79,6 +87,8 @@ pub enum Profile {
 }
 #[derive(Subcommand, Debug)]
 pub enum ShimCommand {
+    /// Print the verified shim directory for a local launcher PATH.
+    Path,
     List,
     Enable {
         #[arg(value_enum, default_value = "standard")]
@@ -159,6 +169,11 @@ fn block_range(body: &str, block: &str) -> io::Result<Option<std::ops::Range<usi
     if body.matches(start).count() != 1 || body.matches(end).count() != 1 {
         return Err(io::Error::other("ambiguous managed markers"));
     }
+    let block = if block == PATH_BLOCK && body.contains(OLD_PATH_BLOCK) {
+        OLD_PATH_BLOCK
+    } else {
+        block
+    };
     let pos = body
         .find(block)
         .filter(|i| *i == 0 || body[..*i].ends_with('\n'))
@@ -179,7 +194,10 @@ impl Target {
                 }
             }
             Kind::Skill => Some(digest(text(node)?)),
-            Kind::Block(block) => block_range(text(node)?, block)?.map(|_| digest(block)),
+            Kind::Block(block) => {
+                let body = text(node)?;
+                block_range(body, block)?.map(|range| digest(&body[range]))
+            }
             Kind::Mcp(client) => {
                 let (fmt, s) = section(*client);
                 registry::entry(fmt, text(node)?, s, "puffkip")?.map(|v| digest(v.to_string()))
@@ -204,7 +222,12 @@ impl Target {
             }
             Kind::Block(block) => {
                 let mut body = text(node)?.to_owned();
-                if enable {
+                if enable
+                    && *block == PATH_BLOCK
+                    && let Some(range) = block_range(&body, block)?
+                {
+                    body.replace_range(range, block);
+                } else if enable {
                     if r.newline {
                         body.push('\n')
                     }
@@ -815,6 +838,7 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
 pub fn shim_command(cmd: ShimCommand, json: bool) -> io::Result<i32> {
     let (profile, shell, confirm) = match cmd {
         ShimCommand::List => return list(json),
+        ShimCommand::Path => return crate::herdr::shim_path(json),
         ShimCommand::Exec { argv } => return shims::exec(argv),
         ShimCommand::Enable {
             profile,

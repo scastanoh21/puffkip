@@ -30,6 +30,13 @@ If a new recognized command matches an earlier live ticket, Puffkip can print a 
 
 ## Watch the queue
 
+Press **e** for [launcher coverage](docs/INTEGRATIONS.md#r35--launcher-coverage)
+or **p** for performance. Linux shows PSI stall percentages. macOS shows
+native memory pressure and available swap. The terminal uses
+[local checkout names](docs/INTEGRATIONS.md#worktree-display) for new Git jobs.
+Set `PUFFKIP_PRIVATE=1` to suppress automatic checkout names.
+
+
 Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live readings. The pufferfish sleeps when idle, swims while work runs, inflates under pressure, alerts on blocked work, deflates on recovery and signals drain. The adjacent label and diagnostics remain available without color. Small terminals prioritize queue details. Use `e` for observed external builds and agent PATH coverage, `d` for diagnostics and `?` for help.
 
 **Coming from Esclusa?** Follow the [transition guide](docs/OPERATIONS.md#transition-from-esclusa) before installing. Puffkip refuses to start a second queue when it detects legacy state or service definitions.

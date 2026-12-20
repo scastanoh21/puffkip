@@ -105,6 +105,11 @@ Keep names out of machine output and admission logic.
 * R34 shows wait percentiles and measured concurrency in the CLI and TUI.
   See [history and coverage](OPERATIONS.md#history-and-coverage).
 
+## R35 · Launcher coverage and terminal readability
+
+Identify mixed PATH coverage, preserve verified launcher priority and
+show readable checkout names and platform-specific host metrics.
+
 # Implementation ledger
 
 Start each round from the previous accepted milestone. Record tests, platform, evidence and unresolved limitations for each. Check off only verified behavior.
@@ -411,3 +416,20 @@ waiter and a requested cancellation independently. Run
 isolated adaptive plan, explicit override, learning off, terminal toggle
 and SQLite fixtures with two overlapping jobs. The history starts on
 upgrade. Earlier tickets do not contribute invented timing data.
+
+## R35 verification
+
+Three independent workers covered observation, native pressure and
+launcher tests. The coordinator integrated the terminal, local checkout
+names and verified shim directory command. The first run exposed an
+unrecognized context in a legacy diagnostic and a fixture that started
+its sample clock before database setup. The corrected group fixture keeps
+the sensitive parent separate from the deliberately visible checkout.
+
+Apple Silicon passed 692 Rust tests and the detached Vite fixture. Both
+Apple Silicon and Linux x86_64 passed `test_coverage.py`, `test_vitals.py`,
+`test_job_labels.py`, `test_groups.py` and `test_performance.py` against
+isolated candidate binaries. Coverage includes mock Herdr argument forwarding,
+stale PATH priority, an Orca marker with a synthetic process, 80×24 and
+140×40 terminal cells, private output, alias removal and grouped MCP.
+No active launchers, shell profiles or installations changed.

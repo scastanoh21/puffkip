@@ -25,6 +25,7 @@ struct BuildMatch {
 }
 
 struct Process {
+    orca: bool,
     id: Identity,
     build: Option<BuildMatch>,
     agent: Option<&'static str>,
@@ -1423,11 +1424,25 @@ fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[
     let build = build_profile(argv);
     let mut path = "unknown";
     let mut herdr = "unknown";
+    let mut orca = false;
     if (agent.is_some() || build.is_some())
         && let Some(data) = environ
     {
         herdr = "no";
         for pair in data.split(|b| *b == 0) {
+            if let Some(value) = pair.strip_prefix(b"ORCA_") {
+                orca |= [
+                    b"STRUCTURED_SESSION=".as_slice(),
+                    b"AGENT_SESSION_ID=",
+                    b"TERMINAL_HANDLE=",
+                ]
+                .iter()
+                .any(|k| {
+                    value
+                        .strip_prefix(*k)
+                        .is_some_and(|v| !matches!(v, b"" | b"0" | b"false"))
+                });
+            }
             if pair.starts_with(b"HC_TERMINAL_ID=") && pair.len() > 15 {
                 herdr = "yes";
             }
@@ -1440,6 +1455,7 @@ fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[
         }
     }
     Process {
+        orca,
         id,
         agent,
         path,
@@ -1516,6 +1532,52 @@ struct AgentCoverage {
     processes: u32,
 }
 
+#[derive(Default)]
+struct CoverageCounts {
+    covered: usize,
+    missing: usize,
+    broken: usize,
+    unknown: usize,
+}
+
+impl CoverageCounts {
+    fn add(&mut self, path: &str) {
+        match path {
+            "covered" => self.covered += 1,
+            "missing" => self.missing += 1,
+            "broken" => self.broken += 1,
+            _ => self.unknown += 1,
+        }
+    }
+
+    fn has_gap(&self) -> bool {
+        self.missing + self.broken + self.unknown > 0
+    }
+
+    fn mixed(&self) -> bool {
+        self.covered > 0 && self.has_gap()
+    }
+
+    fn evidence(&self) -> &'static str {
+        if !self.has_gap() {
+            "covered"
+        } else if self.covered > 0 {
+            "mixed"
+        } else if self.missing + self.broken > 0 {
+            "gap"
+        } else {
+            "unknown"
+        }
+    }
+}
+
+fn safe_herdr(herdr: &'static str) -> &'static str {
+    match herdr {
+        "yes" | "no" => herdr,
+        _ => "unknown",
+    }
+}
+
 fn path_rank(path: &str) -> u8 {
     match path {
         "broken" => 5,
@@ -1574,6 +1636,34 @@ const SCAN_ACTION: &str = "Process scan is incomplete; some builds may be outsid
 
 fn direct_node_action() -> String {
     format!("{} {}", DIRECT_NODE_ACTION[0], DIRECT_NODE_ACTION[1])
+}
+
+fn coverage_context_action(agent: &str, herdr: &str, counts: &CoverageCounts) -> String {
+    let first = if counts.broken > 0 {
+        "Repair managed shims with puffkip shims enable standard --yes"
+    } else if counts.missing > 0 {
+        "Enable standard shims with puffkip shims enable standard --yes"
+    } else {
+        "Verify pnpm coverage in a new child shell with command -v pnpm"
+    };
+    let launch = match herdr {
+        "yes" => format!(
+            "restart new {agent} sessions in Herdr with puffkip herdr run -- {agent} or puffkip agent -- {agent}"
+        ),
+        "no" => format!(
+            "start new {agent} sessions with puffkip agent -- {agent} or wrap builds with puffkip run; missing Herdr evidence does not identify the launcher"
+        ),
+        _ => format!(
+            "start new {agent} sessions with puffkip agent -- {agent} and confirm whether the session runs in Herdr before using Herdr-specific commands"
+        ),
+    };
+    let mut action = format!("{first}, then {launch}.");
+    if counts.mixed() {
+        action = format!(
+            "Mixed coverage evidence: some {agent} processes are covered and others have path gaps. {action}"
+        );
+    }
+    action
 }
 
 fn agent_remediation(agent: &str, path: &str, direct: bool, wrapper: bool) -> String {
@@ -1657,7 +1747,7 @@ fn analyze(
             current = parent;
         }
         if let Some(agent) = p.agent {
-            agents.push((p.id.pid, agent, p.path, p.herdr));
+            agents.push((p.id.pid, agent, p.path, safe_herdr(p.herdr)));
         }
         if let Some(profile) = p.build {
             if let Some(pid) = agent_pid
@@ -1703,6 +1793,28 @@ fn analyze(
                 processes: 1,
             });
     }
+    let mut grouped: BTreeMap<(&'static str, &'static str), CoverageCounts> = BTreeMap::new();
+    for (pid, agent, path, herdr) in &agents {
+        grouped.entry((*agent, *herdr)).or_default().add(
+            if lost.contains(pid) && *path == "covered" {
+                "broken"
+            } else {
+                path
+            },
+        );
+    }
+    let mut context_agents: BTreeSet<&'static str> = BTreeSet::new();
+    for (agent, _) in grouped.keys() {
+        context_agents.insert(*agent);
+    }
+    let mut contexts = Vec::new();
+    for agent in &context_agents {
+        for herdr in ["yes", "no", "unknown"] {
+            if grouped.contains_key(&(*agent, herdr)) {
+                contexts.push((*agent, herdr));
+            }
+        }
+    }
     let mut direct_gaps: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut wrapper_gaps: BTreeMap<&'static str, usize> = BTreeMap::new();
     for (key, (direct, wrapper)) in &tree_gaps {
@@ -1734,13 +1846,14 @@ fn analyze(
         )
     }));
     for (pid, agent, path, herdr) in agents.iter().take(64) {
+        let marker = if rows[pid].orca { " orca=yes" } else { "" };
         if lost.contains(pid) && *path == "covered" {
             out.push(format!("warning=child_path_lost agent={agent}"));
             out.push(format!(
-                "agent={agent} path=broken herdr={herdr} launch_path=covered"
+                "agent={agent} path=broken herdr={herdr} launch_path=covered{marker}"
             ));
         } else {
-            out.push(format!("agent={agent} path={path} herdr={herdr}"));
+            out.push(format!("agent={agent} path={path} herdr={herdr}{marker}"));
         }
     }
     let root = builds
@@ -1836,6 +1949,25 @@ fn analyze(
     if gap_lines == 0 {
         out.push("coverage_gap=none".into());
     }
+    for &(agent, herdr) in &contexts {
+        if let Some(counts) = grouped.get(&(agent, herdr)) {
+            out.push(format!(
+                "coverage_count agent={agent} herdr={herdr} covered={} missing={} broken={} unknown={}",
+                counts.covered, counts.missing, counts.broken, counts.unknown
+            ));
+        }
+    }
+    for &(agent, herdr) in &contexts {
+        if let Some(counts) = grouped.get(&(agent, herdr))
+            && counts.has_gap()
+        {
+            out.push(format!(
+                "coverage_action agent={agent} herdr={herdr} evidence={} action={}",
+                counts.evidence(),
+                coverage_context_action(agent, herdr, counts)
+            ));
+        }
+    }
     let covered = summaries
         .values()
         .filter(|coverage| coverage.path == "covered")
@@ -1915,6 +2047,7 @@ mod tests {
     #[test]
     fn managed_roots_wrapper_and_reused_parent_do_not_inflate_external_count() {
         let row = |pid, parent, started| Process {
+            orca: false,
             id: Identity {
                 pid,
                 parent,
@@ -2173,6 +2306,7 @@ mod tests {
         build: Option<BuildMatch>,
     ) -> Process {
         Process {
+            orca: false,
             id: Identity {
                 pid,
                 parent,
@@ -2300,10 +2434,130 @@ mod tests {
             line.starts_with("agent_action=")
                 || line.starts_with("coverage_gap=")
                 || line.starts_with("coverage_summary=")
+                || line.starts_with("coverage_count ")
+                || line.starts_with("coverage_action ")
         }) {
             assert!(!line.contains('/'), "raw path leaked: {line}");
             assert!(!line.contains("secret"), "argv leaked: {line}");
         }
+    }
+
+    #[test]
+    fn orca_context_is_explicit_and_never_echoes_the_handle() {
+        let id = Identity {
+            pid: 77,
+            parent: 1,
+            started: 3,
+            boot: "example".into(),
+            group: 77,
+        };
+        let agent = process(
+            id,
+            &["codex".into()],
+            None,
+            Some(b"ORCA_TERMINAL_HANDLE=private-example\0"),
+        );
+        let lines = summarize(vec![agent], &[], false);
+        assert!(
+            lines
+                .iter()
+                .any(|s| s.starts_with("agent=codex ") && s.contains("orca=yes"))
+        );
+        assert!(lines.iter().all(|s| !s.contains("private-example")));
+    }
+
+    #[test]
+    fn coverage_counts_group_mixed_evidence_by_agent_and_herdr_context() {
+        let rows = vec![
+            synthetic_row(20, 1, 1, Some("claude"), "covered", "yes", None),
+            synthetic_row(21, 1, 1, Some("claude"), "missing", "yes", None),
+            synthetic_row(22, 1, 1, Some("claude"), "missing", "yes", None),
+            synthetic_row(23, 1, 1, Some("claude"), "covered", "no", None),
+            synthetic_row(24, 1, 1, Some("claude"), "broken", "unknown", None),
+            synthetic_row(25, 1, 1, Some("codex"), "unknown", "no", None),
+            synthetic_row(26, 1, 1, Some("opencode"), "covered", "yes", None),
+            synthetic_row(27, 1, 1, Some("pi"), "covered", "other", None),
+        ];
+        let lines = summarize(rows, &[], false);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("coverage_count "))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "coverage_count agent=claude herdr=yes covered=1 missing=2 broken=0 unknown=0",
+                "coverage_count agent=claude herdr=no covered=1 missing=0 broken=0 unknown=0",
+                "coverage_count agent=claude herdr=unknown covered=0 missing=0 broken=1 unknown=0",
+                "coverage_count agent=codex herdr=no covered=0 missing=0 broken=0 unknown=1",
+                "coverage_count agent=opencode herdr=yes covered=1 missing=0 broken=0 unknown=0",
+                "coverage_count agent=pi herdr=unknown covered=1 missing=0 broken=0 unknown=0",
+            ]
+        );
+        for line in lines
+            .iter()
+            .filter(|line| line.starts_with("coverage_count "))
+        {
+            for token in line.split_whitespace().skip(1) {
+                let (key, value) = token.split_once('=').unwrap();
+                assert!(matches!(
+                    key,
+                    "agent" | "herdr" | "covered" | "missing" | "broken" | "unknown"
+                ));
+                if key == "agent" {
+                    assert!(matches!(
+                        value,
+                        "claude" | "opencode" | "codex" | "pi" | "agy"
+                    ));
+                }
+                if key == "herdr" {
+                    assert!(matches!(value, "yes" | "no" | "unknown"));
+                }
+            }
+        }
+        let mixed = lines
+            .iter()
+            .find(|line| line.starts_with("coverage_action agent=claude herdr=yes "))
+            .expect("mixed context guidance");
+        assert!(mixed.contains("evidence=mixed "));
+        assert!(mixed.contains("Mixed coverage evidence"));
+        assert!(mixed.contains("puffkip shims enable standard --yes"));
+        assert!(mixed.contains("puffkip herdr run -- claude"));
+        let non_herdr = lines
+            .iter()
+            .find(|line| line.starts_with("coverage_action agent=codex herdr=no "))
+            .expect("non-Herdr context guidance");
+        assert!(non_herdr.contains("evidence=unknown "));
+        assert!(non_herdr.contains("puffkip agent -- codex"));
+        assert!(non_herdr.contains("does not identify the launcher"));
+        assert!(!non_herdr.contains("puffkip herdr run"));
+        assert!(!non_herdr.to_lowercase().contains("orca"));
+        let unknown = lines
+            .iter()
+            .find(|line| line.starts_with("coverage_action agent=claude herdr=unknown "))
+            .expect("unknown-Herdr context guidance");
+        assert!(unknown.contains("evidence=gap "));
+        assert!(unknown.contains("Repair managed shims"));
+        assert!(!unknown.contains("puffkip herdr run"));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("coverage_action agent=claude herdr=no "))
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("coverage_action agent=opencode herdr=yes "))
+        );
+        assert!(lines.iter().any(|line| {
+            line.starts_with(
+                "agent_action=claude path=broken herdr=yes processes=5 gaps=agent_path action=",
+            )
+        }));
+        assert!(lines.iter().all(|line| !line.contains("herdr=other")));
+        assert_eq!(safe_herdr("yes"), "yes");
+        assert_eq!(safe_herdr("no"), "no");
+        assert_eq!(safe_herdr("other"), "unknown");
     }
 
     #[test]

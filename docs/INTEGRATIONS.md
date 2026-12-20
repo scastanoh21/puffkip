@@ -173,11 +173,28 @@ If there is no checkout, the summary can show a project or session instead.
 Jobs without a submission record retain their request ID. Press **g** for
 the evidence and confidence behind these labels.
 
+### Worktree display
+
+The submitting CLI remembers the final directory name of a verified Git
+checkout in a private, local `worktrees.json` beside the database. It stores
+at most 512 names keyed by the full worktree digest. No parent paths,
+branch names or session values are added to that cache. The name itself
+may be sensitive. Set `PUFFKIP_PRIVATE=1` in the submitting environment to
+skip recording and in the viewing environment to skip automatic names.
+Explicit aliases remain available. Removing the cache clears automatic
+names. New reservations can populate it again.
+
+The dashboard, grouped terminal view and human-readable `origin` use the
+same names. A saved alias takes precedence. Matching basenames receive a
+short identifier. When a name is unsafe or unavailable, the original
+`W-…` reference remains. Older records can resolve after another submission
+from that checkout. Moving a checkout changes its identity.
+
 ### Local names
 
 Choose a retained ticket on the machine that ran it. Preview the change
 before saving. One name covers every ticket with the same typed identifier,
-including future submissions. Removing the name restores the short code.
+including future submissions. Removing the name restores the automatic name or short code.
 
 ```sh
 puffkip origin 42
@@ -253,3 +270,26 @@ The two sources have different meanings. Neither measures device saturation. Puf
 Coverage describes visible endpoints. **Complete** requires comparable counters for all observed members, **partial** reports only the measured subset and **unknown** uses null bytes when no trustworthy delta is available. Tickets without an active measurement can have null `io`. No observation can recover a child born and gone between scans, an invisible process or work delegated outside the tree. `members` counts usable processes and `missed_members` counts gaps detected across endpoints. Changed ownership, counter regression, thread churn, permission errors, PID reuse and overflow invalidate affected deltas. Linux limits each member to 256 threads. Different sample windows cannot be summed.
 
 The target sampling period is 500 ms. A gap over two seconds requires a new baseline. Results expire after 1.5 seconds. `scan_us` is elapsed time for the shared native usage scan including CPU and RSS. `missed_intervals` tracks discarded scans and invalid intervals since daemon startup. It does not estimate wholly invisible work. Run `python3 -B scripts/test_io.py PATH_TO_BINARY` from the checkout for a short isolated 48 MiB writer and reader with the native sampler.
+
+## R35 · Launcher coverage
+
+Press **e** in `puffkip top` for counts by agent and detected context.
+The context uses Herdr and Orca environment markers. Both may be present.
+Other means no matching marker was observed. Unknown means the evidence
+was unavailable. These are process counts from a bounded sample. A PATH
+gap is a reason to check a session, not proof it bypassed a reservation.
+
+For a new Herdr session use `puffkip herdr run -- codex`. In a local Orca
+launcher that supports a custom command, use `puffkip agent -- codex`
+and keep the agent arguments after the executable name. Replace `codex`
+with the actual client. For launchers with environment settings, prepend
+the directory printed by `puffkip shims path` to the launcher's existing
+PATH. This checks the standard links before printing a directory. The
+agent and Herdr launchers also check the underlying pnpm executable.
+
+Managed Bash and Zsh blocks now put the shim directory first if a tool
+manager moved it later. Reapply the same profile and shell to upgrade a
+tracked block, for example `puffkip shims enable standard --shell bash`
+to preview and add `--yes` after review. Launch a new session and check
+`puffkip doctor`. Already running agents keep their inherited environment.
+Use explicit `puffkip run --` for commands invoked by absolute path.
