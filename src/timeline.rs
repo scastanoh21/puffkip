@@ -149,13 +149,6 @@ pub(crate) fn has_peak_column(c: &Connection) -> io::Result<bool> {
 
 /// Record a measured peak resident set for a ticket, keeping the largest.
 /// A zero peak is no measurement and leaves the row unchanged.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the store records peaks at main exit once Wave 2 integration wires it"
-    )
-)]
 pub(crate) fn peak(c: &Connection, ticket: u64, bytes: u64) -> io::Result<()> {
     let ticket = ticket_id(ticket)?;
     let bytes = i64::try_from(bytes).map_err(|_| invalid_input("peak out of range"))?;

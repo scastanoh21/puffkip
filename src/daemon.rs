@@ -118,7 +118,9 @@ impl Queue {
                         .first()
                         .is_some_and(|e| after.saturating_add(1) < e.seq)
                 {
-                    return Reply::Error("expired cursor; restart with after=0".into());
+                    return Reply::Error(
+                        crate::protocol::DaemonError::ExpiredCursor.message().into(),
+                    );
                 }
                 let events: Vec<_> = self
                     .state
@@ -348,6 +350,7 @@ impl Queue {
                     _ => Reply::Error("incomplete launch identities".into()),
                 }
             }
+            Request::Hello { .. } => crate::protocol::Hello::current().reply(),
             Request::Doctor => Reply::Doctor {
                 degraded: self.reading.degraded || jobs.iter().any(|j| j.phase == Phase::Uncertain),
                 diagnostics: self
@@ -360,6 +363,10 @@ impl Queue {
                     .chain([
                         format!("daemon_version={}", crate::brand::VERSION),
                         "process_roots=v1".into(),
+                        format!(
+                            "active={}",
+                            jobs.iter().filter(|j| j.phase == Phase::Running).count()
+                        ),
                         format!("admission={} max_active={} cpu_gate={} cpu_high={} cpu_low={} backfill_mib={} max_bypasses={}",if self.config.adaptive {"adaptive"}else{"serial"},self.config.max_active,if !self.config.adaptive{"off"}else if self.cpu.open(){"open"}else{"closed"},self.config.cpu_high,self.config.cpu_low,self.config.backfill_mib,self.config.max_bypasses),
                         format!("protected={} MiB", self.margin >> 20),
                     ])
@@ -476,7 +483,11 @@ impl Queue {
                     Reply::Error("maintenance in progress".into())
                 }
             }
-            _ => Reply::Error("reservation connection required".into()),
+            _ => Reply::Error(
+                crate::protocol::DaemonError::ReservationRequired
+                    .message()
+                    .into(),
+            ),
         };
         respond(&mut socket, &self.state.host, reply);
         Ok(())
@@ -710,14 +721,15 @@ impl Queue {
                     } else {
                         Phase::Finished(code)
                     };
-                    if let Some(sample) = self.observations.remove(&i) {
+                    let observed_peak = self.observations.remove(&i).map(|sample| {
                         self.state.history.observe(
                             sample.profile,
                             sample.mode,
                             sample.peak_bytes,
                             sample.duration_ms,
                         );
-                    }
+                        sample.peak_bytes
+                    });
                     if let Some(key) = self.keys.get(&ticket)
                         && let Some(l) = self.state.launches.get(&ticket)
                         && !l.external
@@ -729,7 +741,8 @@ impl Queue {
                             l.scoped && l.oom == Some(true),
                         );
                     }
-                    if let Some(capture) = self.measurements.remove(&i) {
+                    let captured_peak = self.measurements.remove(&i).and_then(|capture| {
+                        let peak = capture.peak_bytes();
                         let ok = code == 0
                             && self
                                 .state
@@ -737,6 +750,10 @@ impl Queue {
                                 .get(&ticket)
                                 .is_some_and(|l| l.oom != Some(true));
                         self.book.record(capture, ok);
+                        peak
+                    });
+                    if let Some(peak) = captured_peak.or(observed_peak) {
+                        self.state.record_peak(ticket, peak);
                     }
                     self.state.transition(i, phase)?;
                     respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);

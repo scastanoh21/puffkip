@@ -692,6 +692,22 @@ impl State {
             self.blockers.extend(updates)
         }
     }
+    pub fn record_peak(&mut self, ticket: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let result = (|| -> io::Result<()> {
+            let tx = self.conn()?.unchecked_transaction().map_err(err)?;
+            crate::timeline::peak(&tx, ticket, bytes)?;
+            tx.commit().map_err(err)
+        })();
+        if let Err(e) = result {
+            let _ = writeln!(
+                std::io::stderr(),
+                "puffkip: peak RSS history unavailable: {e}"
+            );
+        }
+    }
     pub fn transition(&mut self, index: usize, phase: Phase) -> io::Result<()> {
         self.blockers.remove(&self.jobs[index].ticket);
         self.record(index, phase, None);

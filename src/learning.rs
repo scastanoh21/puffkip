@@ -406,6 +406,9 @@ impl Capture {
             partial: false,
         }
     }
+    pub fn peak_bytes(&self) -> Option<u64> {
+        self.peak
+    }
     pub fn observe(&mut self, reading: Option<(Instant, Option<u64>)>) {
         let Some((at, rss)) = reading else { return };
         if at < self.start || self.last.is_some_and(|last| last >= at) {

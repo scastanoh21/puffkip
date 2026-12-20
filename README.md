@@ -33,7 +33,7 @@ puffkip doctor
 puffkip top --demo
 ```
 
-Release files are unsigned. To pin and inspect a version instead of piping the script, see [Public GitHub Releases](docs/OPERATIONS.md#public-github-releases) and read [Honest limits](#operational-reality-and-honest-limits).
+Manual releases can be verified with SHA-256 and optional minisign/attestation signatures; unattended `updates apply` refuses unsigned releases until publisher signature verification succeeds. To pin and inspect a version instead of piping the script, see [Public GitHub Releases](docs/OPERATIONS.md#public-github-releases) and read [Honest limits](#operational-reality-and-honest-limits).
 
 Set up the host. Every step previews first and asks for separate confirmation. Agent instructions start unchecked.
 
@@ -117,7 +117,7 @@ Panels are exclusive: opening one closes any other. Queue status refreshes every
 * **Coverage is incomplete by design.** Absolute tool paths, `command cargo`, custom aliases, clients that reset PATH and unrecognized subcommands bypass shims and adapters. Process scans are sampled and best effort, and a partial or unknown scan cannot prove the host is clear.
 * **`Uncertain` is deliberate.** An uncertain reservation can block the queue until you verify and recover it. Puffkip records the operator's assertion and cannot stop or confirm processes itself, especially external Docker builders.
 * **Measurements are imperfect.** Sampled tree peaks can miss short spikes and double-count shared pages. Learning never overrides pressure, drain or uncertainty checks, but a reduced reservation can still be too small for atypical work. Use an explicit `--mib` when in doubt.
-* **Releases are unsigned.** SHA-256 sidecars detect corruption, not a compromised publisher or repository. `puffkip update` installs only after verifying the checksum, archive member and version, and `puffkip updates enable --mode apply` installs newer public releases unattended. Enable automatic apply only if you trust the publisher's GitHub account and release workflow.
+* **Release signing gate.** SHA-256 sidecars detect corruption, not a compromised publisher or repository. Manual `puffkip update` verifies the checksum, archive member and version (and verifies any `.minisig` signature if present); unattended `puffkip updates enable --mode apply` now refuses releases that fail cryptographic signature verification (`minisign` or `gh attestation verify` against `scastanoh21/puffkip`). Until a signing key is pinned or a signed/attested release is published, unattended `apply` stays closed by design.
 * **One host, one user.** There is no distributed scheduling. Separate users consume visible capacity but cannot share grants. Remote work runs through a separately authorized SSH shell, and a transport failure leaves the outcome unknown until you inspect the remote queue.
 
 ## Upgrades and removal
