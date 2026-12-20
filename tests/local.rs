@@ -1679,11 +1679,12 @@ fn project_stats_explain_and_reduced_launch_match_the_current_root() {
         1
     );
     let selected = explain(&child);
-    assert_eq!(selected["automatic_bytes"], base * 95 / 100);
+    let reduced = 1024u64 << 20;
+    assert_eq!(selected["automatic_bytes"], reduced);
     assert_eq!(explain(&other)["automatic_bytes"], base);
     assert_eq!(
         call(&child, &["plan", "--", "pnpm", "typecheck"])["result"]["Plan"]["evidence"]["requested"],
-        base * 95 / 100
+        reduced
     );
     // The automatic adapter must accept the reduced ticket and still verify
     // every offer and permit against that ticket. Its explicit override wins.
@@ -1704,9 +1705,10 @@ fn project_stats_explain_and_reduced_launch_match_the_current_root() {
     }
     let data: Value = serde_json::from_slice(&snapshot(&dir)).unwrap();
     assert_eq!(data["jobs"][0]["bytes"], 8 << 20);
-    assert_eq!(data["jobs"][1]["bytes"], base * 95 / 100);
+    assert_eq!(data["jobs"][1]["bytes"], reduced);
     assert_eq!(data["jobs"][2]["bytes"], 19 << 20);
-    assert_eq!(explain(&root)["automatic_bytes"], base);
+    // Fast clean runs are no-ops under R38 Reduce and preserve the learned reservation.
+    assert_eq!(explain(&root)["automatic_bytes"], reduced);
     call(&root, &["learning", "clear", "--yes"]);
     assert_eq!(call(&child, &["stats", "--project", "."])["total_jobs"], 0);
     assert!(

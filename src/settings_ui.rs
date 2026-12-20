@@ -111,7 +111,7 @@ impl Row {
             Row::MaxActive => "Range 2–8 · Enter cycles · ←/→ adjust.",
             Row::CpuHigh => "Range low+5 – 100% · step 5%.",
             Row::CpuLow => "Range 0 – high-5% · step 5%.",
-            Row::Backfill => "Range 0–1024 MiB · step 64 MiB.",
+            Row::Backfill => "Range 0–4096 MiB · step 64 MiB.",
             Row::Bypasses => "Range 0–8 · Enter cycles forward.",
             Row::Learning => "Off → Observe → Apply → Reduce.",
             Row::Prevention => "Enter or ←/→ toggles Observe ↔ Guard.",
@@ -477,16 +477,17 @@ impl Editor {
     }
 
     fn step_backfill(&mut self, dir: i32, cycle: bool) {
-        let current = self.draft.policy.backfill_mib.min(1024);
+        let max = crate::adaptive::MAX_BACKFILL_MIB;
+        let current = self.draft.policy.backfill_mib.min(max);
         let next = if dir > 0 {
-            if cycle && current >= 1024 {
+            if cycle && current >= max {
                 0
             } else {
-                (current + 64).min(1024)
+                (current + 64).min(max)
             }
         } else if dir < 0 {
             if cycle && current == 0 {
-                1024
+                max
             } else {
                 current.saturating_sub(64)
             }
@@ -598,7 +599,7 @@ impl Editor {
             }
             Row::CpuLow => "CPU low: ←/→ adjusts by 5%; must stay below CPU high and ≥ 0%.".into(),
             Row::Backfill => {
-                "Backfill: ←/→ adjusts by 64 MiB (0–1024); Enter cycles from the top.".into()
+                "Backfill: ←/→ adjusts by 64 MiB (0–4096); Enter cycles from the top.".into()
             }
             Row::Bypasses => "Bypasses: ←/→ adjusts 0–8; Enter cycles forward.".into(),
             Row::Learning => "Learning: Enter or ←/→ cycles Off → Observe → Apply → Reduce.".into(),
@@ -1395,10 +1396,13 @@ mod tests {
         assert!(editor.draft.policy.cpu_high <= 100);
 
         press(&mut editor, KeyCode::Down);
-        for _ in 0..30 {
+        for _ in 0..70 {
             press(&mut editor, KeyCode::Right);
         }
-        assert_eq!(editor.draft.policy.backfill_mib, 1024);
+        assert_eq!(
+            editor.draft.policy.backfill_mib,
+            crate::adaptive::MAX_BACKFILL_MIB
+        );
         press(&mut editor, KeyCode::Enter);
         assert_eq!(editor.draft.policy.backfill_mib, 0);
 

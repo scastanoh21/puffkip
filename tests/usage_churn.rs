@@ -185,6 +185,7 @@ fn bind_job(socket_path: &Path, id: &str, mut cmd: Command) -> (u64, UnixStream,
             pid,
             external: false,
             scoped: false,
+            scope_unit: None,
         },
     )
     .unwrap();
@@ -274,10 +275,12 @@ fn ephemeral_child_churn_preserves_concurrent_stable_job_and_accumulates_reading
                 panic!("stable job sample count reset back to 0 during churn: {entry}");
             }
 
-            if ticket == churn_ticket && sample > 0 {
-                if rss.is_some_and(|v| v > 0) && churn_samples.insert(sample) {
-                    churn_rss_readings += 1;
-                }
+            if ticket == churn_ticket
+                && sample > 0
+                && rss.is_some_and(|v| v > 0)
+                && churn_samples.insert(sample)
+            {
+                churn_rss_readings += 1;
             }
         }
 

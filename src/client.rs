@@ -808,14 +808,12 @@ where
     let mut connection = Connection::open(path)?;
     let hint = hint(argv, env.mode(), env.explicit());
     // Validate the daemon's grant against the class-specific hard floor.
-    use crate::learning::Work;
     let minimum = match hint
         .filter(|h| h.project.is_some() && !h.explicit && !h.unclassified)
         .map(|h| h.work)
     {
-        Some(Work::Vitest | Work::Test | Work::Lint) => bytes - (u128::from(bytes) * 2 / 5) as u64,
-        None | Some(Work::Docker) => bytes,
-        _ => bytes - bytes / 5,
+        Some(work) => crate::learning::minimum_automatic_bytes(work, bytes),
+        None => bytes,
     };
     let warn_duplicates = std::env::var_os("PUFFKIP_DUPLICATE_WARNINGS").as_deref()
         != Some(std::ffi::OsStr::new("0"))

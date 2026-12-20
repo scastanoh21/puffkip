@@ -15,6 +15,14 @@ mod reduction;
 mod sql;
 use model::{History, Sample};
 
+/// Minimum automatic reservation permitted by `Reduce` for a work class.
+pub(crate) fn minimum_automatic_bytes(work: Work, fixed: u64) -> u64 {
+    if work == Work::Docker {
+        return fixed;
+    }
+    reduction::class_floor(work).min(fixed)
+}
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum,
 )]
