@@ -15,7 +15,7 @@ from package import ROOT, pack
 
 BINARY = ROOT / "target/debug/puffkip"
 CURRENT = "0.15.0"
-NEWER = "0.14.1"
+NEWER = CURRENT.rsplit(".", 1)[0] + ".1"
 API = "https://api.github.com/repos/scastanoh21/puffkip/releases/latest"
 DOWNLOAD = "https://github.com/scastanoh21/puffkip/releases/download"
 GH_TOKEN = "fixture-gh-token-must-not-appear"
