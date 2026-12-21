@@ -753,7 +753,15 @@ impl Queue {
                         self.book.record(capture, ok);
                         peak
                     });
-                    if let Some(peak) = captured_peak.or(observed_peak) {
+                    // Even an unclassified command can have valid tree samples.
+                    // An external launcher is not the resource owner of the remote work.
+                    let tree_peak = self.usage.take_peak(ticket).filter(|_| {
+                        self.state
+                            .launches
+                            .get(&ticket)
+                            .is_some_and(|l| !l.external)
+                    });
+                    if let Some(peak) = captured_peak.or(observed_peak).max(tree_peak) {
                         self.state.record_peak(ticket, peak);
                     }
                     self.state.transition(i, phase)?;

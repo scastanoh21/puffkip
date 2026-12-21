@@ -605,3 +605,13 @@ navigation, attributed utility counts and absence of private canaries.
 All host tests used isolated state. Running installations and policy
 remained unchanged. A week of post-rollout measurements is still needed
 to assess the outcome metrics.
+
+## R52 · Peak RSS outside classified profiles
+
+The local usage tracker retains each active ticket's largest positive
+process-tree RSS sample until completion. This uses the existing scan
+and timeline column. It never creates training samples, alters admission
+or substitutes a Docker client for external work. Missing readings leave
+the peak and ratio unknown. Timeline peaks are sampled observations and
+can miss shorter spikes. The regression exercises unclassified Python
+with native scanning enabled and disabled, including restart persistence.

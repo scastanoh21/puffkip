@@ -34,6 +34,8 @@ pub(crate) struct Tracker {
     prev: Rows,
     at: Option<Instant>,
     values: BTreeMap<u64, Usage>,
+    // Timeline telemetry only. Never feed these maxima into admission or learning.
+    peaks: BTreeMap<u64, u64>,
     prev_private: BTreeMap<u64, u64>,
     worker: Option<JoinHandle<Scan>>,
     prev_roots: Vec<(u64, Identity)>,
@@ -174,7 +176,13 @@ impl Tracker {
                 }
             }
         }
+        self.peaks
+            .retain(|ticket, _| roots.iter().any(|(t, _)| t == ticket));
         for (ticket, mut acc) in accums {
+            if let Some(bytes) = acc.usage.rss.filter(|n| *n > 0 && *n <= i64::MAX as u64) {
+                let peak = self.peaks.entry(ticket).or_default();
+                *peak = (*peak).max(bytes);
+            }
             if !acc.has_rss {
                 acc.usage.private = None;
             }
@@ -223,6 +231,7 @@ impl Tracker {
         }
     }
     fn reset(&mut self) {
+        self.peaks.clear();
         self.prev.clear();
         self.values.clear();
         self.prev_private.clear();
@@ -247,6 +256,9 @@ impl Tracker {
         self.at
             .filter(|at| at.elapsed().as_millis() <= MAX_USAGE_AGE_MS)?;
         self.values.get(&ticket)
+    }
+    pub fn take_peak(&mut self, ticket: u64) -> Option<u64> {
+        self.peaks.remove(&ticket)
     }
     pub fn tree(&self, ticket: u64) -> Option<(Instant, Option<u64>)> {
         Some((self.at?, self.get(ticket)?.rss))
@@ -358,6 +370,36 @@ mod tests {
             assert_eq!(data.read_bytes, data.interval_ms);
             assert_eq!(data.missed_intervals, u64::from(ms >= 3000));
         }
+    }
+    #[test]
+    fn sampled_peak_keeps_distinct_ticket_maxima_through_gaps() {
+        let mut t = Tracker::default();
+        let roots = [(3, row(5, 1, 0).id), (7, row(8, 5, 0).id)];
+        let now = Instant::now();
+        t.ingest(now, &roots, vec![row(5, 1, 0), row(6, 5, 0), row(8, 5, 0)]);
+        t.ingest(now, &roots, vec![row(5, 1, 0)]);
+        t.ingest(now, &roots, vec![]);
+        assert_eq!(t.take_peak(3), Some(2048));
+        assert_eq!(t.take_peak(3), None);
+        assert_eq!(t.take_peak(7), Some(1024));
+    }
+    #[test]
+    fn sampled_peak_ignores_invalid_samples_and_prunes_retired_tickets() {
+        let mut t = Tracker::default();
+        let roots = [(8, row(5, 1, 0).id)];
+        let now = Instant::now();
+        for rss in [None, Some(0), Some(u64::MAX)] {
+            let mut r = row(5, 1, 0);
+            r.rss = rss;
+            t.ingest(now, &roots, vec![r]);
+            assert_eq!(t.take_peak(8), None);
+        }
+        t.ingest(now, &roots, vec![row(5, 1, 0)]);
+        t.ingest(now, &[], vec![]);
+        assert_eq!(t.take_peak(8), None);
+        t.ingest(now, &roots, vec![row(5, 1, 0)]);
+        t.reset();
+        assert_eq!(t.take_peak(8), None);
     }
     #[test]
     fn tree_once_even_across_groups_and_unknown_on_reuse() {
