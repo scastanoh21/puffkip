@@ -2,6 +2,11 @@
 
 User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
 
+## Unreleased
+
+* Record sampled local process-tree peak RSS for unclassified commands in timeline and performance reports, independently of learning (R52).
+* Retain measured peaks on client disconnect. Retry transient permission failures during post-exit process-group checks without rerunning the command or releasing its reservation early.
+
 ## 0.18.0 · 2026-12-20
 
 * Navigate Overview, Jobs, Agents, Learning, History and Settings using Tab and Shift+Tab. Enter opens a focused job or the existing settings editor. Navigation never saves changes (R50).

@@ -615,3 +615,30 @@ or substitutes a Docker client for external work. Missing readings leave
 the peak and ratio unknown. Timeline peaks are sampled observations and
 can miss shorter spikes. The regression exercises unclassified Python
 with native scanning enabled and disabled, including restart persistence.
+
+### R52 verification · 2026-12-20
+
+The first stress run exposed a macOS client error after a successful
+esbuild exit. An uncertain ticket later reconciled with exit code 0 but
+lost its peak. Post-exit permission errors now get at most three retries
+of the process-group check. The child never runs again. Persistent failure
+leaves reconciliation in charge. On disconnect the daemon records the
+sample independently of the ticket's completion status.
+
+Candidate e2028c8 passed 834 workspace tests on Apple Silicon. Packages
+50720607554 were checked on Apple Silicon and Linux amd64. Both passed
+the native sampling, disabled scanning, restart and wrapper disconnect
+fixtures. The disconnect test checks that a measured peak never releases
+a live reservation. The client tests cover transient and persistent probe
+errors.
+
+Two independent OpenCode sessions per host ran a five-ticket mix of
+Cargo, TypeScript, Vite with a Playwright Chromium check and esbuild.
+A second four-ticket esbuild burst exercised the CPU gate. Across both
+isolated hosts all 18 jobs finished successfully with attributed starts
+and measured peaks. The peak simultaneous counts matched the configured
+ceilings. No uncertain tickets, rejections or OOM incidents occurred in
+the corrected runs. CPU thresholds govern new grants. Already running
+compilers may still push host utilization above the threshold.
+
+CI 50720605982 passed on macOS and Ubuntu, including the bounded queue check.

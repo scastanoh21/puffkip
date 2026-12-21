@@ -109,7 +109,7 @@ guide](docs/INTEGRATIONS.md) for Orca and Herdr.
 * `utility` groups jobs started in the window by observed agent and short project code. It includes cumulative wait, pressure waits, sampled RSS peaks, reservation error and incidents.
 * `external` counts retained external episodes separately. An unavailable ledger is distinct from a measured zero.
 
-`puffkip timeline 42` shows one ticket's timing and blocker changes. Tickets from before the upgrade that introduced timelines have no timing data.
+`puffkip timeline 42` shows one ticket's timing and blocker changes. Local jobs with a positive process-tree RSS sample also report a peak and reservation ratio, including commands outside the learning profiles. A missing sample stays unknown. Short spikes can fall between scans. Unclassified commands never train a build profile. Tickets from before the upgrade that introduced timelines have no timing data.
 
 ## Dashboard keys
 
@@ -162,6 +162,7 @@ cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture
 cargo build --locked --bin puffkip
 python3 scripts/test_dashboard.py
 python3 -B scripts/test_performance.py target/debug/puffkip
+python3 -B scripts/test_peak.py target/debug/puffkip
 python3 scripts/package.py
 (cd target/dist && shasum -a 256 -c *.sha256)
 ```
