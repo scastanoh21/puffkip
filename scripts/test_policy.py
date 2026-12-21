@@ -47,7 +47,13 @@ def exercise(home, old):
     assert ask("policy", "show")["max_active"] == 3
     with daemon() as host:
         ev = ask("plan", "--mib", "1")["result"]["Plan"]["evidence"]
-        assert ev["adaptive"] and ev["limit"] == 3 and ev["bypass_limit"] == 1
+        assert ev["adaptive"] and ev["configured_limit"] == 3 and ev["bypass_limit"] == 1, ev
+        assert 1 <= ev["limit"] <= ev["configured_limit"], ev
+        if ev["limit"] < ev["configured_limit"]:
+            assert ev["slot_reason"] in {
+                "pressure", "low_memory", "cpu_high", "calm_wait", "ramp_up",
+                "holding", "stale_tick", "stale_data", "missing_cpu",
+            }, ev
         if old:
             ask("learning", "set", "off", "--yes")
             assert ask("plan", "--mib", "1", binary=old)["host"] == host
