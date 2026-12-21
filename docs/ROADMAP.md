@@ -1,5 +1,14 @@
 # Puffkip roadmap
 
+## Release map
+
+| Rounds | Release | Scope |
+| --- | --- | --- |
+| R36–R43 | [0.15.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.15.0) | Recovery, admission, attribution and provenance |
+| R44–R46 | [0.16.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.16.0) | Agent setup, coverage and external episodes |
+| R47–R49 | [0.17.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.17.0) | Dependency generations, adaptive limits and queue forecasts |
+| R50–R51 | [0.18.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.18.0) | Dashboard navigation and resource statistics |
+
 ## Outcome metrics
 
 Rounds are judged by what operators observe on a real host over a week, not by features shipped. Read these five numbers on each execution host before and after a round. A round that moves none of them needs a stated reason.
@@ -9,14 +18,17 @@ Rounds are judged by what operators observe on a real host over a week, not by f
 | Weekly `Uncertain` events | Down, and none left for an operator to resolve by hand | `puffkip incidents --since 7d --json`, rows with `kind` `uncertain`. Compare with events whose reason is `reconciled_dead` or `quarantine_expired`, which closed without an operator |
 | Per-tool coverage % | Up, per agent and per tool | `puffkip herdr check --tools --json -- AGENT`, `coverage.effective.covered / total`, and the `e` panel of `puffkip top` for observed processes |
 | p95 wait, with censored waits | Down, and never by hiding abandoned tickets | `puffkip performance --hours 168 --json`: `wait_ms.p95` for started jobs beside `censored_wait_ms.p95`, `count` and `waiting` for tickets that never started |
-| `reserved / actual_peak` ratio | Toward 1 from above, never below 1 | Reserved bytes per ticket from `puffkip history`, sampled peaks from the learning history. No single command reports the ratio yet |
+| `reserved / actual_peak` ratio | Toward 1 from above, never below 1 | Read `reserved_vs_peak_ratio` in `puffkip timeline 42 --json` for a sampled ticket. Compare over- and under-reservations in `performance` under `utility` |
 | Pressure incidents | Down to zero | `scope_oom` rows in `puffkip incidents`, and `blocker_ms.by_reason.pressure` in `puffkip performance` for time admission stayed closed |
 
-Limits of these numbers. They cover retained scheduler records on one host. Work that bypasses a shim is invisible to all five. Trimmed jobs lose their history. The ratio is the open reporting gap: a reservation far above the real peak wastes queue time, and one below it is the failure this product exists to prevent, so it deserves one honest report instead of two joined by hand.
+These measures cover one host and retained data. External observations can
+expose gaps in coverage but do not reconstruct missing jobs. A sampled RSS
+peak may miss short spikes. Keep the sample count alongside any comparison.
 
 ## R36–R43 · Stabilization milestone
 
-No new surface. Eight rounds that make the existing promises true under interruption, churn and unattended operation. Wave 1 (R36, R38, R40, R42 and R43a) is integrated. Wave 2 carries R43b and the remaining rounds.
+Both waves shipped in 0.15.0. The verification ledger below records
+the follow-up tests and the remaining signing limitation.
 
 | Round | Operator question | Outcome | Metric it should move |
 | --- | --- | --- | --- |
@@ -27,12 +39,11 @@ No new surface. Eight rounds that make the existing promises true under interrup
 | R43a | Can I find what changed? | README as product guide, `CHANGELOG.md`, threat model for SQLite, adaptive admission and the update path. CI runs the duplicate and fairness smoke tests | None directly |
 | R43b | Can a timer install something nobody authenticated? | Unattended `apply` refuses a release without a verified minisign signature or build provenance. Every Action is pinned to a commit. A live Linux harness checks `--scope` limits and kernel OOM evidence | Pressure incidents (evidence), supply chain |
 
-Open at the end of this milestone, stated plainly:
+Release verification and limitations
 
 * No release signing key is provisioned. `PUFFKIP_PUBKEY` in `install.sh` is empty, so minisign verification is implemented and tested against synthetic tools only. Until a key is pinned, unattended apply depends on `gh` and build provenance.
-* No release has been published by the new workflow. Releases up to 0.14.0 carry neither a signature nor an attestation, so unattended apply refuses them by design.
-* `scripts/verify_live_scope_oom.py` has not run on a Linux host yet. Live OOM evidence stays unverified until its output is recorded in the ledger.
-* The `reserved / actual_peak` ratio has no report.
+* GitHub build provenance is available starting with 0.15.0. Earlier releases through 0.14.0 lack this evidence.
+* The Linux control and OOM checks are recorded in the R36–R43 acceptance follow-up.
 
 ## R22–R35 · Earlier rounds
 
@@ -489,12 +500,8 @@ for an operator. `scripts/package.py` built and smoke-tested a native archive
 that contains `CHANGELOG.md`. Action commits were resolved with
 `git ls-remote` against the upstream tags named in the workflow comments.
 
-Not verified. No real minisign binary or key was used. `gh attestation verify`
-was not run against a published release because none carries provenance yet.
-The signing and attestation steps of the release job have not executed.
-`scripts/verify_live_scope_oom.py` only reached its macOS `SKIP` path, so the
-128 MiB scope readback and the kernel `oom_kill` evidence remain to be
-recorded from a Linux host.
+The initial checks used synthetic signing fixtures. See the acceptance
+follow-up for real GitHub provenance and Linux scope evidence.
 
 ## R44–R51 · Host-local coverage and scheduling
 
@@ -572,3 +579,29 @@ and a job detail round trip. The utility report uses the same read
 transaction as the timeline and external counts. Synthetic tests exercise
 missing schemas, incomplete timings, malformed fields, overlapping short
 project codes and window boundaries.
+
+### Release acceptance through R51 · 2026-12-20
+
+| Version | Commit | macOS and Linux CI | Candidate packages | Isolated fixture groups per host |
+| --- | --- | --- | --- | --- |
+| 0.15.0 | 2c92f53 | 50703468291 | 50703469868 | 8 |
+| 0.16.0 | 6a51e4a | 50706522696 | 50706524249 | 9 |
+| 0.17.0 | 369216c | 50709531881 | 50708957738 | 11 |
+| 0.18.0 | 318ff45 | 50709913265 | 50709915505 | 11 |
+
+All four releases passed SHA-256 checks and GitHub workflow provenance
+verification for the installer and all three archives. Each published
+Apple Silicon and Linux amd64 executable matched the SHA-256 digest of
+the corresponding executable exercised on the two validation hosts.
+Linux arm64 was packaged and verified without a native host exercise.
+
+The last workspace run passed 832 tests. The bounded queue test runs
+separately in CI. The final host fixtures covered agent coverage,
+duplicates, fairness, performance, job labels, vitals, groups, detached
+children, scoped agent setup, admission and tab navigation. The tab
+fixture checks a real local job, the selected detail, forward and reverse
+navigation, attributed utility counts and absence of private canaries.
+
+All host tests used isolated state. Running installations and policy
+remained unchanged. A week of post-rollout measurements is still needed
+to assess the outcome metrics.
