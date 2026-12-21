@@ -18,7 +18,7 @@ def test(home):
         directory.mkdir(mode=0o700)
         assert directory.stat().st_mode & 0o777 == 0o700
     previous = root / "previous"
-    for src, version, link in [(CLI, "0.14.0", entry), (OLD, "0.10.0", previous)]:
+    for src, version, link in [(CLI, "0.15.0", entry), (OLD, "0.10.0", previous)]:
         digest = hashlib.sha256(src.read_bytes()).hexdigest()
         target = root / f"puffkip-{version}-{digest}"
         shutil.copy2(src, target)

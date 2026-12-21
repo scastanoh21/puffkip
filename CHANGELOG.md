@@ -2,7 +2,14 @@
 
 User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
 
-## Unreleased
+## 0.15.0 · 2026-12-20
+
+### Recovery, sizing and integration (R36–R43)
+
+* Recover verified dead launches, quarantine uncertain external builds and bound IPC waits. Preserve child exit codes.
+* Track memory through process churn, damp adaptive credits and expose peak RSS. Backfill now supports up to 4096 MiB.
+* Check individual tools with `herdr check --tools`. Recognize omp, more package managers and additional Cargo and Docker commands.
+* Unattended updates require verified provenance or a trusted signature. Manual installation remains available with checksums.
 
 ### Performance report (R42)
 
