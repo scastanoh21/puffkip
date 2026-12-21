@@ -10,12 +10,13 @@
 | R50–R51 | [0.18.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.18.0) | Dashboard navigation and resource statistics |
 | R52 | [0.19.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.19.0) | Sampled peak RSS for unclassified work and post-exit checks |
 | R53–R56 | [0.20.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.20.0) | Agent launchers, external incidents, learning and session visibility |
+| R57 | [0.21.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.21.0) | Live queue and execution times |
 
-## R57 · Live job clocks · Unreleased
+## R57 · Live job clocks
 
 The overview and Jobs list show running time since start or waiting time since submission. Open a running job with Enter to see both Elapsed and the wait before it started. Durations use MM:SS, then H:MM:SS, with a day count for runs over 999 hours. Missing, inconsistent or foreign timestamps leave the original status intact. Timers reuse the local timeline on phase changes without per-frame database reads or wire changes.
 
-[Linux and macOS verification](https://github.com/scastanoh21/puffkip/actions/runs/50872530421) passed on 7fce641. Rust tests cover clock boundaries and missing timestamps. The isolated terminal test observes a running and a waiting job ticking together. Production rollout is pending.
+[Linux and macOS verification](https://github.com/scastanoh21/puffkip/actions/runs/50872530421) passed on 7fce641. Rust tests cover clock boundaries and missing timestamps. The isolated terminal test observes a running and a waiting job ticking together.
 
 ## Outcome metrics
 
