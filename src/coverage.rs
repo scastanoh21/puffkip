@@ -421,7 +421,7 @@ pub(crate) fn render(v: &Value) -> Vec<String> {
         text("history")
     )));
     out.push(fit(
-        "Agent        Launcher  Live  OK Miss  ?    %  Jobs  Sessions",
+        "Agent        Context  Live  OK Missing   ?    %  Jobs  Sessions",
     ));
     if let Some(groups) = v["groups"].as_array() {
         if groups.is_empty() {
@@ -445,8 +445,8 @@ pub(crate) fn render(v: &Value) -> Vec<String> {
                 .as_u64()
                 .map_or_else(|| "?".into(), |n| n.to_string());
             out.push(fit(&format!(
-                "{agent:<12} {launcher:<8} {:>4} {:>3} {:>4} {:>3} {pct:>4} {jobs:>5} {sessions:>9}",
-                g["live"], g["covered"], g["missing"], g["unknown"]
+                "{agent:<12} {launcher:<8} {:>4} {:>3} {:>7} {:>3} {pct:>4} {jobs:>5} {sessions:>9}",
+                g["live"].to_string(), g["covered"].to_string(), g["missing"].to_string(), g["unknown"].to_string()
             )));
         }
     }

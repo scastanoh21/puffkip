@@ -4205,54 +4205,16 @@ fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             "AGENT PATH COVERAGE".to_owned(),
             theme.mint_bold(),
         )));
-        for line in &app.agent_summary {
-            lines.push(Line::styled(line.clone(), theme.text()));
-        }
-        let grouped = app.doctor.as_ref().is_some_and(|d| {
-            d.diagnostics
-                .iter()
-                .any(|line| line.starts_with("coverage_count "))
-        });
-        if grouped && !view.agents.is_empty() {
-            let mut rows = std::collections::BTreeMap::new();
-            for agent in &view.agents {
-                let counts = rows
-                    .entry((
-                        &agent.name,
-                        match (agent.herdr.as_str(), agent.orca) {
-                            ("yes", true) => "Both",
-                            ("yes", false) => "Herdr",
-                            (_, true) => "Orca",
-                            ("no", false) => "Other",
-                            _ => "Unknown",
-                        },
-                    ))
-                    .or_insert([0usize; 4]);
-                counts[match agent.path.as_str() {
-                    "covered" => 0,
-                    "missing" => 1,
-                    "broken" => 2,
-                    _ => 3,
-                }] += 1;
-            }
-            lines.push(Line::styled(
-                "  Agent       Context    OK  Missing  Broken  Unknown",
-                theme.muted(),
-            ));
-            for ((agent, herdr), [ok, missing, broken, unknown]) in rows {
-                let style = if missing + broken > 0 {
-                    theme.amber_bold()
-                } else if unknown > 0 {
-                    theme.muted()
+        if !app.agent_summary.is_empty() {
+            for line in &app.agent_summary {
+                let style = if line.starts_with("Agent ") {
+                    theme.cyan_bold()
+                } else if line.starts_with("- ") {
+                    theme.amber()
                 } else {
-                    theme.mint()
+                    theme.text()
                 };
-                lines.push(Line::styled(
-                    format!(
-                        "  {agent:<11} {herdr:<8} {ok:>4} {missing:>8} {broken:>7} {unknown:>8}"
-                    ),
-                    style,
-                ));
+                lines.push(Line::styled(line.clone(), style));
             }
             lines.push(Line::from(""));
             lines.push(Line::styled(
