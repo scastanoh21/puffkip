@@ -60,6 +60,7 @@ pub mod views;
 
 pub mod performance;
 mod timeline;
+mod utility;
 pub use timeline::show as show_timeline;
 
 mod checkout_names;

@@ -551,3 +551,24 @@ Published 0.15.0 and 0.16.0 archives and installers passed all four checksum
 and GitHub workflow attestation checks per version. The 0.16.0 tag CI passed.
 A separate macOS run exposed a race between socket availability and salt
 creation. R47 now opens the listener after database initialization and recovery.
+
+### R47–R49 acceptance
+
+Commit 2b0843b passed 819 workspace tests on Apple Silicon. Packages
+50708957738 passed eleven isolated groups each on Apple Silicon and Linux
+amd64, including policy, dependency generation changes, stable project
+totals and decision evidence. The policy test originally assumed an
+adaptive host always had three effective slots. Commit 369216c changes
+only that test, requiring the configured maximum, a bounded effective
+limit and a controller explanation for reductions. Serial still requires
+exactly one slot. The launch fixtures now wait for a connectable daemon
+instead of observing an intermediate migration file.
+
+### R50–R51 implementation
+
+The six-page dashboard preserves direct shortcuts and the editor's
+confirmation path. A synthetic PTY checks forward and backward navigation
+and a job detail round trip. The utility report uses the same read
+transaction as the timeline and external counts. Synthetic tests exercise
+missing schemas, incomplete timings, malformed fields, overlapping short
+project codes and window boundaries.

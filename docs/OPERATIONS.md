@@ -41,7 +41,7 @@ python3 -B scripts/formula.py "$ARCHIVE" "$OUTPUT_DIR/puffkip.rb"
 
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.17.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.18.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -634,3 +634,28 @@ use successful same-project workload durations and elapsed times, with at
 least three examples per modeled duration. Pressure, uncertain ordering and
 missing data can prevent estimates. Null means unknown. A deficit describes
 the current memory gap. Forecasts never grant capacity or promise start times.
+
+### Dashboard and utility
+
+Use Tab and Shift+Tab to change pages. Enter on Overview opens Jobs.
+Enter in Jobs toggles the selected ticket detail. PgUp and PgDn scroll
+the current panel. The Settings page summarizes daemon policy. Enter or
+the s shortcut opens the existing editor. Edits still require confirmation.
+
+The Learning table summarizes host samples. Use the CLI from a package
+to see dependency-specific evidence. Reopen History for a new 24-hour
+snapshot, or use `puffkip performance --hours 72 --json` for another window.
+All measurements come from retained local data. They do not measure
+counterfactual time savings.
+
+* Utility includes tickets that started in the window, including running jobs.
+  Its cumulative wait sums known queued-to-start intervals. Censored waits
+  are reported separately in the main report.
+* Groups count attributed starts and report aggregate wait and maximum
+  sampled RSS for up to six agents and six short project codes. Missing
+  attribution and truncation can make group totals smaller than starts.
+* Reservation error compares requested bytes with observed peak RSS.
+  Sampling can miss peaks. No measured peaks means no error estimate.
+* Pressure waits count affected starts, while incident counts use the time
+  of each recorded incident. External episodes have their own bounded ledger.
+  Missing legacy timestamps cannot place an incident inside a window.

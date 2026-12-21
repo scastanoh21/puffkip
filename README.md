@@ -23,7 +23,7 @@ Several coding agents on one laptop or server will happily start three type-chec
 
 ## Quickstart
 
-Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.17.0. Check the installed version before using features described here.
+Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.18.0. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -101,25 +101,29 @@ guide](docs/INTEGRATIONS.md) for Orca and Herdr.
 
 **Origins and duplicates.** Each ticket records the submitting agent, launcher, session, project, worktree and branch at enqueue time as salted digests with per-field confidence. `puffkip origin 42`, `status --mine`, grouped views (`g` in `puffkip top`) and optional private local names build on it. A [duplicate advisory](docs/INTEGRATIONS.md#duplicate-advisories) warns about similar live tickets without coupling their reservations.
 
-**History and performance.** History lives in a bundled SQLite database. `puffkip performance --hours 24 --json` reports, for the window:
+**History and performance.** History lives in a bundled SQLite database. `puffkip performance --hours 24 --json` reports, for the selected window.
 
-* wait percentiles for started jobs, plus `censored_wait_ms` for tickets that never started (still queued, cancelled, disconnected or rejected), so abandoned waits are not hidden;
-* `actual_concurrency` averaged over the whole window and `active_concurrency` averaged only over `active_ms`, the time when at least one job ran;
+* wait percentiles for started jobs, plus `censored_wait_ms` for tickets that never started (still queued, cancelled, disconnected or rejected), so abandoned waits are not hidden.
+* `actual_concurrency` averaged over the whole window and `active_concurrency` averaged only over `active_ms`, the time when at least one job ran.
 * cancellation reasons, the final blocker per ticket and `blocker_ms`, the time accumulated per blocker from each ticket's retained blocker history.
+* `utility` groups jobs started in the window by observed agent and short project code. It includes cumulative wait, pressure waits, sampled RSS peaks, reservation error and incidents.
+* `external` counts retained external episodes separately. An unavailable ledger is distinct from a measured zero.
 
 `puffkip timeline 42` shows one ticket's timing and blocker changes. Tickets from before the upgrade that introduced timelines have no timing data.
 
 ## Dashboard keys
 
-`puffkip top` (or `puffkip dashboard`) is read-only and pinned to the first host it sees. `NO_COLOR=1` gives monochrome output, and `puffkip top --demo --snapshot 80x24` renders the synthetic demo without a daemon.
+`puffkip top` (or `puffkip dashboard`) stays pinned to the first host it sees. Navigation is read-only. Settings opens a separate editor with confirmation. `NO_COLOR=1` gives monochrome output, and `puffkip top --demo --snapshot 80x24` renders the synthetic demo without a daemon.
 
 | Key | Action |
 | --- | --- |
+| `Tab` / `Shift+Tab` | Cycle Overview, Jobs, Agents, Learning, History and Settings |
+| `Enter` | Open Jobs from Overview, toggle job detail or open the Settings editor |
 | `↑`/`↓` or `k`/`j` | Select a job |
 | `Home` / `End` | First or last job |
 | `PgUp` / `PgDn` | Scroll the visible panel |
 | `g` | Groups by agent, session, project or worktree |
-| `s` | Settings: live policy, integrations and automatic updates |
+| `s` | Edit live policy, integrations and automatic updates |
 | `p` | Performance over the last 24 hours |
 | `e` | Agents, PATH coverage and external builds |
 | `d` | Diagnostics, full host and raw doctor output |
@@ -128,7 +132,7 @@ guide](docs/INTEGRATIONS.md) for Orca and Herdr.
 | `Esc` | Close the open panel, then quit |
 | `q` or `Ctrl-C` | Quit |
 
-Panels are exclusive: opening one closes any other. Queue status refreshes every second. Host vitals and the local process scan behind `e` and `d` refresh every ten seconds, or every second while one of those two panels is open.
+Queue status and host vitals refresh every second. The local process scan runs every ten seconds or every second while Agents or Diagnostics is open. Reopen History to refresh the snapshot.
 
 ## Operational reality and honest limits
 

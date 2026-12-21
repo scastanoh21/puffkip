@@ -72,10 +72,34 @@ pub fn report(hours: u32) -> io::Result<Value> {
     let mut conn = crate::database::reader()?;
     let transaction = conn.transaction().map_err(crate::database::err)?;
     let now_ms = unix_ms();
-    let value = load_snapshot(&transaction, hours, now_ms)?;
+    let mut value = load_snapshot(&transaction, hours, now_ms)?;
+    value["utility"] = crate::utility::report(
+        &transaction,
+        now_ms.saturating_sub(i64::from(hours) * 3600000),
+        now_ms,
+    );
+    value["external"] = crate::external::report(&transaction, u64::from(hours));
     // Explicitly end the read transaction; the snapshot is read-only.
     transaction.rollback().map_err(crate::database::err)?;
     Ok(value)
+}
+
+/// Full local snapshot for the CLI and scrollable History page.
+pub fn full_lines(v: &Value) -> Vec<String> {
+    let mut out = lines(v);
+    out.push(String::new());
+    out.push("RESOURCE USE   /   Jobs started in window".into());
+    out.extend(crate::utility::lines(&v["utility"]));
+    let episodes = if v["external"]["available"] == true {
+        v["external"]["count"].as_u64()
+    } else {
+        None
+    };
+    out.push(format!(
+        "External episodes  {}",
+        episodes.map_or("unavailable".into(), |n| n.to_string())
+    ));
+    out
 }
 
 /// Render a report as bounded plain text for the CLI and TUI.

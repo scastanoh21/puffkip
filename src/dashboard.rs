@@ -1,5 +1,8 @@
 //! Terminal dashboard for one pinned Puffkip host.
 mod labels;
+mod pages;
+mod tabs;
+use tabs::Tab;
 pub(crate) mod theme;
 
 use std::{
@@ -652,6 +655,8 @@ impl Overlay {
 }
 
 struct App {
+    page: Tab,
+    focused: bool,
     labels: labels::Labels,
     tick: u64,
     theme: Theme,
@@ -698,6 +703,8 @@ struct App {
 impl App {
     fn new(theme: Theme) -> Self {
         Self {
+            page: Tab::Overview,
+            focused: false,
             labels: labels::Labels::default(),
             theme,
             tick: 0,
@@ -783,6 +790,25 @@ fn handle_key_with_coverage(
             app.overlay = Overlay::None;
             KeyOutcome::Unchanged
         }
+        KeyCode::Tab | KeyCode::BackTab => {
+            let reverse =
+                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            pages::visit(app, pages::active(app).step(reverse))
+        }
+        KeyCode::Enter if app.overlay == Overlay::None => match app.page {
+            Tab::Settings => KeyOutcome::OpenSettings,
+            Tab::Overview => pages::visit(app, Tab::Jobs),
+            Tab::Jobs => {
+                app.focused = !app.focused;
+                KeyOutcome::Unchanged
+            }
+            _ => KeyOutcome::Unchanged,
+        },
+        KeyCode::Esc if app.focused => {
+            app.focused = false;
+            KeyOutcome::Unchanged
+        }
+        KeyCode::Esc if app.page != Tab::Overview => pages::visit(app, Tab::Overview),
         KeyCode::Esc => quit(app),
         KeyCode::Char('g') => KeyOutcome::OpenGroups,
         KeyCode::Char('s') => KeyOutcome::OpenSettings,
@@ -870,7 +896,7 @@ fn performance_lines(demo: bool) -> Vec<String> {
         return vec!["Demo · synthetic · peak 2 jobs · average 0.6".into()];
     }
     crate::performance::report(24)
-        .map(|value| crate::performance::lines(&value))
+        .map(|value| crate::performance::full_lines(&value))
         .unwrap_or_else(|_| {
             vec!["History unavailable · check the local daemon and database".into()]
         })
@@ -943,6 +969,9 @@ fn scroll_details(app: &mut App, delta: i32) {
         Overlay::Diagnostics => (&mut app.diagnostics_scroll, app.diagnostics_max_scroll),
         Overlay::Integrations => (&mut app.integrations_scroll, app.integrations_max_scroll),
         Overlay::Agents => (&mut app.agents_scroll, app.agents_max_scroll),
+        Overlay::None if matches!(app.page, Tab::Learning | Tab::Settings) => {
+            (&mut app.help_scroll, app.help_max_scroll)
+        }
         Overlay::None => (&mut app.detail_scroll, app.detail_max_scroll),
     };
     let requested = (i32::from(*scroll) + delta).max(0);
@@ -1581,15 +1610,21 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
         render_tiny(frame, app, area);
         return;
     }
-    let fish = area.width >= 80 && area.height >= 20;
+    let overview = app.page == Tab::Overview && app.overlay == Overlay::None;
+    let fish = overview && area.width >= 80 && area.height >= 20;
     let panel_width = if fish { area.width - 18 } else { area.width };
     let mut header_content = header_lines(app, panel_width);
     header_content[0] = header_brand_line(app, area.width);
+    if !overview {
+        header_content.truncate(1);
+    }
+    header_content.insert(1, pages::active(app).line(app.theme, area.width));
     let footer_h = 1u16;
     let max_header = area.height.saturating_sub(footer_h + 2).max(1);
     let header_h = (header_content.len() as u16).min(max_header);
     let remaining_after_header = area.height.saturating_sub(header_h + footer_h);
-    let show_vitals = area.width >= 56 && area.height >= 18 && remaining_after_header >= 12;
+    let show_vitals =
+        overview && area.width >= 56 && area.height >= 18 && remaining_after_header >= 12;
     let vitals_h = if show_vitals {
         let inner_target = if area.height >= 28 { 5 } else { 4 };
         (inner_target + 2).min(remaining_after_header.saturating_sub(4))
@@ -1631,7 +1666,16 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     if body_h > 0 {
         render_body(frame, app, body_area);
     }
-    let footer = Paragraph::new(footer_text(area.width, app.demo)).style(app.theme.muted());
+    let hint = match (app.overlay, app.page) {
+        (Overlay::None, Tab::Jobs) if app.focused => {
+            "Enter list · ↑↓ job · PgUp/PgDn scroll · q quit"
+        }
+        (Overlay::None, Tab::Jobs) => "Enter details · ↑↓ job · g groups · Esc overview · q quit",
+        (Overlay::None, Tab::Settings) => "Enter editor · Esc overview · q quit",
+        (Overlay::None, Tab::Learning) => "PgUp/PgDn scroll · Esc overview · q quit",
+        _ => &footer_text(area.width, app.demo),
+    };
+    let footer = Paragraph::new(hint).style(app.theme.muted());
     frame.render_widget(footer, footer_area);
 }
 
@@ -1642,6 +1686,12 @@ fn render_body(frame: &mut ratatui::Frame<'_>, app: &mut App, body_area: Rect) {
         Overlay::Integrations => return render_integrations(frame, app, body_area),
         Overlay::Agents => return render_agents(frame, app, body_area),
         Overlay::None => {}
+    }
+    match app.page {
+        Tab::Learning | Tab::Settings => return render_help(frame, app, body_area),
+        Tab::Jobs if app.focused => return render_details(frame, app, body_area),
+        Tab::Jobs => return render_jobs_list(frame, app, body_area),
+        _ => (),
     }
     if body_area.width >= 76 && body_area.height >= 8 {
         let fraction = if app.labels.visible() { 54 } else { 42 };
@@ -2567,6 +2617,8 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         title.push(Span::styled(
             if app.overlay == Overlay::Performance {
                 "  Performance · 24h ".to_owned()
+            } else if app.overlay == Overlay::None {
+                format!("  {:?} ", app.page)
             } else {
                 "  help & shortcuts ".to_owned()
             },
@@ -2588,7 +2640,9 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     }
     let content = inset_h(inner, 1);
     let mut lines = Vec::new();
-    if app.overlay == Overlay::Performance {
+    if app.overlay == Overlay::None {
+        lines = pages::summary(app);
+    } else if app.overlay == Overlay::Performance {
         let report = &app.performance;
         lines.push(Line::from(Span::styled(
             "LOCAL SNAPSHOT    p return · PgUp/PgDn scroll",
@@ -2596,9 +2650,20 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         )));
         lines.push(Line::from(""));
         for line in report {
-            lines.push(Line::from(Span::styled(line.clone(), theme.text())));
+            let style = if line.starts_with("RESOURCE USE") || line.starts_with("Performance:") {
+                theme.cyan_bold()
+            } else if line.starts_with("Top ") || line.starts_with("Peak simultaneous") {
+                theme.mint_bold()
+            } else {
+                theme.text()
+            };
+            lines.push(Line::from(Span::styled(line.clone(), style)));
         }
     } else {
+        lines.push(Line::from(Span::styled(
+            "Tab / Shift+Tab   Switch pages    Enter   Jobs, detail or editor",
+            theme.mint_bold(),
+        )));
         lines.push(Line::from(Span::styled(
             "p  Performance · last 24h snapshot · press again to return",
             theme.cyan_bold(),
@@ -2969,7 +3034,7 @@ fn render_job_card(
         );
         return;
     }
-    let show_header = inner.height >= 2;
+    let show_header = inner.height >= 2 && (inner.height > 2 || spec.indices.len() < 2);
     let rows_capacity = if show_header {
         usize::from(inner.height - 1)
     } else {

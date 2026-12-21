@@ -2,6 +2,11 @@
 
 User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
 
+## 0.18.0 · 2026-12-20
+
+* Navigate Overview, Jobs, Agents, Learning, History and Settings using Tab and Shift+Tab. Enter opens a focused job or the existing settings editor. Navigation never saves changes (R50).
+* Review cumulative wait, pressure waits, external episodes and sampled reservation error in History and `performance`. Compare activity by agent and short project code on the same host (R51).
+
 ## 0.17.0 · 2026-12-20
 
 * Separate Cargo and JavaScript dependency generations for learning while keeping project statistics together. Publish daemon readiness after database recovery (R47).

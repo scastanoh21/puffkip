@@ -324,7 +324,7 @@ fn run() -> io::Result<i32> {
             if cli.json {
                 println!("{value}");
             } else {
-                for line in puffkip::performance::lines(&value) {
+                for line in puffkip::performance::full_lines(&value) {
                     println!("{line}");
                 }
             }
