@@ -671,7 +671,8 @@ also ran the explicit bounded queue and native acceptance suites.
 passed checksum checks on separate ARM macOS and x86 Linux hosts. Both
 verified synthetic stale and repaired processes sharing one salted session,
 agent setup, admission, tabs, labels, duplicate jobs, vitals and grouping.
-Linux also passed fairness, performance, detached builds and peak tracking.
-Local macOS pressure delayed these additional cases. The new live-label
+Both hosts also passed fairness, performance, detached builds and peak
+tracking for 13 checks each. Local macOS pressure delayed the additional
+cases. They passed when native admission reopened without policy changes. The new live-label
 fixture uses an unprivileged sleeper on macOS and Python on Linux to avoid
 platform environment redaction and executable-name restrictions.
