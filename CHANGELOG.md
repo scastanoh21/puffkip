@@ -2,6 +2,13 @@
 
 User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
 
+## Unreleased
+
+* R53 adds verified agent launch recipes and `puffkip launcher AGENT` for executable-only profiles.
+* R54 recognizes known launcher labels on orphaned builds and remembers previously confirmed process identities across short scan gaps.
+* R55 reaches the existing Reduce target sooner for tightly clustered, fully trusted project samples.
+* R56 groups agent PATH warnings, shows salted session labels when available, and compares live RSS with the reservation in job details.
+
 ## 0.19.0 · 2026-12-20
 
 * Record sampled local process-tree peak RSS for unclassified commands in timeline and performance reports, independently of learning (R52).

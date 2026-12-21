@@ -6,7 +6,7 @@ use tabs::Tab;
 pub(crate) mod theme;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::{self, IsTerminal},
     time::{Duration, Instant},
 };
@@ -293,6 +293,29 @@ struct AgentInfo {
     name: String,
     path: String,
     herdr: String,
+    /// Only a strict display token (`S-` plus 12 lowercase hex digits) may be
+    /// retained from the additive field. Anything else stays hidden.
+    session: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PathGapCounts {
+    missing: usize,
+    broken: usize,
+}
+
+fn parse_session_token(value: &str) -> Option<String> {
+    let value = value.trim();
+    let suffix = value.strip_prefix("S-")?;
+    if suffix.len() == 12
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Some(value.to_owned())
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -364,6 +387,7 @@ fn parse_agent_line(line: &str) -> Option<AgentInfo> {
     let mut name = None;
     let mut path = None;
     let mut herdr = None;
+    let mut session = None;
     for token in line.split_whitespace() {
         let Some((key, value)) = token.split_once('=') else {
             continue;
@@ -375,6 +399,7 @@ fn parse_agent_line(line: &str) -> Option<AgentInfo> {
             "agent" => name = Some(value.to_owned()),
             "path" => path = Some(value.to_owned()),
             "herdr" => herdr = Some(value.to_owned()),
+            "session" => session = parse_session_token(value),
             _ => {}
         }
     }
@@ -384,6 +409,7 @@ fn parse_agent_line(line: &str) -> Option<AgentInfo> {
         name,
         path: path.unwrap_or_else(|| "unknown".to_owned()),
         herdr: herdr.unwrap_or_else(|| "unknown".to_owned()),
+        session,
     })
 }
 
@@ -454,11 +480,34 @@ impl DiagnosticView {
             .find(|usage| usage.ticket == ticket)
     }
 
-    fn broken_agents(&self) -> Vec<&AgentInfo> {
-        self.agents
-            .iter()
-            .filter(|agent| matches!(agent.path.as_str(), "missing" | "broken"))
-            .collect()
+    fn path_gaps(&self) -> BTreeMap<&str, PathGapCounts> {
+        let mut gaps: BTreeMap<&str, PathGapCounts> = BTreeMap::new();
+        for agent in &self.agents {
+            match agent.path.as_str() {
+                "missing" => {
+                    let counts = gaps.entry(agent.name.as_str()).or_default();
+                    counts.missing = counts.missing.saturating_add(1);
+                }
+                "broken" => {
+                    let counts = gaps.entry(agent.name.as_str()).or_default();
+                    counts.broken = counts.broken.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        gaps
+    }
+
+    fn path_warning_text(&self) -> Option<String> {
+        let gaps = self.path_gaps();
+        if gaps.is_empty() {
+            return None;
+        }
+        let parts = path_gap_details(&gaps);
+        Some(format!(
+            " ⚠ agent PATH {} · press e for details",
+            parts.join(" · ")
+        ))
     }
 
     fn daemon_version_label(&self) -> &str {
@@ -489,6 +538,35 @@ impl DiagnosticView {
             Some(_) => (listed > 0).then_some(listed),
             None => (listed > 0).then_some(listed),
         }
+    }
+}
+
+fn path_gap_details(gaps: &BTreeMap<&str, PathGapCounts>) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut broken = Vec::new();
+    for (name, counts) in gaps {
+        if counts.missing > 0 {
+            missing.push(path_gap_agent(name, counts.missing));
+        }
+        if counts.broken > 0 {
+            broken.push(path_gap_agent(name, counts.broken));
+        }
+    }
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!("missing: {}", missing.join(", ")));
+    }
+    if !broken.is_empty() {
+        parts.push(format!("broken: {}", broken.join(", ")));
+    }
+    parts
+}
+
+fn path_gap_agent(name: &str, count: usize) -> String {
+    if count > 1 {
+        format!("{name} ×{count}")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -1390,9 +1468,9 @@ fn demo_frame(scene: usize) -> DemoFrame {
         }
     ));
     diagnostics.push(format!("psi_io_bp={}", 42 + scene as u64 * 11));
-    diagnostics.push("agent=claude path=covered herdr=yes".into());
-    diagnostics.push("agent=codex path=partial herdr=unknown".into());
-    diagnostics.push("agent=opencode path=unknown herdr=no".into());
+    diagnostics.push("agent=claude path=covered herdr=yes session=S-0123456789ab".into());
+    diagnostics.push("agent=codex path=partial herdr=unknown session=S-abcdef012345".into());
+    diagnostics.push("agent=opencode path=unknown herdr=no orca=yes".into());
     if external_count >= 1 {
         diagnostics.push(format!("external=tsc rss_bytes={} agent=claude", 312 * MIB));
     }
@@ -1881,17 +1959,7 @@ fn append_header_warnings(lines: &mut Vec<Line<'static>>, app: &App, width: usiz
             theme.amber_bold(),
         )));
     }
-    let broken = app.diagnostic_view.broken_agents();
-    if !broken.is_empty() {
-        let mut statuses: Vec<&str> = broken.iter().map(|agent| agent.path.as_str()).collect();
-        statuses.sort_unstable();
-        statuses.dedup();
-        let names: Vec<&str> = broken.iter().map(|agent| agent.name.as_str()).collect();
-        let text = format!(
-            " ⚠ agent PATH {}: {} · press e for details",
-            statuses.join("/"),
-            names.join(", ")
-        );
+    if let Some(text) = app.diagnostic_view.path_warning_text() {
         lines.push(Line::from(Span::styled(
             fit_chars(&text, width),
             theme.amber_bold(),
@@ -2724,7 +2792,8 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         lines.push(Line::from(vec![
             Span::styled("e".to_owned(), theme.cyan_bold()),
             Span::styled(
-                "  agents & external builds (PATH coverage, Herdr, RSS; read-only)".to_owned(),
+                "  agents & external builds (PATH coverage, Herdr/Orca, session, RSS; read-only)"
+                    .to_owned(),
                 theme.text(),
             ),
         ]));
@@ -2771,7 +2840,7 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         "Host CPU sparkline, load 1/5/15 and Linux PSI CPU/memory/IO come from doctor diagnostics; scaled values are divided by 100 and unknown stays unknown. macOS shows notification/sysctl pressure levels and swap usage instead.",
     ));
         lines.push(Line::from(
-        "Selected job usage comes from active usage_ticket readings: tree then root CPU and RSS; CPU may exceed 100%.",
+        "Selected job usage comes from active usage_ticket readings: tree then root CPU and RSS; CPU may exceed 100% and RSS utilization divides live tree RSS by the reservation, or reads unknown when it cannot be computed.",
     ));
         lines.push(Line::from(
         "Blockers explain admission waits in plain language; the host margin is never overridden.",
@@ -2783,7 +2852,7 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         "Swap total, free and swap-out rate come from doctor diagnostics, and unknown values stay unknown.",
     ));
         lines.push(Line::from(
-        "An amber warning appears on the main view when external builds are detected or an agent PATH is missing/broken; press e for agent PATH coverage, Herdr status and per-build RSS.",
+        "An amber warning appears on the main view when external builds are detected or an agent PATH is missing/broken, grouped by agent with repeat counts; press e for agent PATH coverage, Herdr/Orca, session tokens, launcher remedies and per-build RSS.",
     ));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -3586,6 +3655,47 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
+fn rss_utilization_bp(actual: Option<u64>, reserved: u64) -> Option<u64> {
+    let actual = actual?;
+    if reserved == 0 {
+        return None;
+    }
+    let bp = u128::from(actual) * 10_000 / u128::from(reserved);
+    Some(bp.min(u128::from(u64::MAX)) as u64)
+}
+
+fn rss_utilization_line(
+    theme: Theme,
+    reserved_bytes: u64,
+    usage: Option<&JobUsage>,
+) -> Line<'static> {
+    let actual = usage.and_then(|usage| usage.rss_bytes);
+    let actual_text = actual
+        .map(|bytes| {
+            if bytes < MIB {
+                format_bytes(bytes)
+            } else {
+                format_mib(bytes)
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    let percent = rss_utilization_bp(actual, reserved_bytes)
+        .map(format_bp_percent)
+        .unwrap_or_else(|| "unknown".to_owned());
+    Line::from(vec![
+        Span::styled("RSS utilization: ".to_owned(), theme.muted()),
+        Span::styled(
+            format!(
+                "{actual_text} / {} MiB reserved",
+                format_mib(reserved_bytes)
+            ),
+            theme.text_bold(),
+        ),
+        Span::styled(" · ".to_owned(), theme.muted()),
+        Span::styled(percent, theme.text_bold()),
+    ])
+}
+
 fn push_usage_lines(theme: Theme, usage: &JobUsage, lines: &mut Vec<Line<'static>>) {
     let tree = Line::from(vec![
         Span::styled("Usage tree: CPU ".to_owned(), theme.muted()),
@@ -3732,6 +3842,12 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
                     format!("Blockers: {}", decision_blockers(decision)),
                     theme.amber(),
                 )));
+                if decision.outcome == Outcome::Wait && !decision.reasons.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("Wait reason: {}", decision_blockers(decision)),
+                        theme.amber(),
+                    )));
+                }
                 for reason in &decision.reasons {
                     lines.push(Line::from(Span::styled(
                         format!(
@@ -3824,6 +3940,11 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
                 theme.muted(),
             ))),
         }
+        lines.push(rss_utilization_line(
+            app.theme,
+            job.bytes,
+            app.diagnostic_view.usage_for(job.ticket),
+        ));
     } else if let Some(error) = &app.why_error {
         lines.push(Line::from(Span::styled(
             format!("Job: {}", listed.id),
@@ -3833,6 +3954,23 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
             format!("Why unavailable: {error}"),
             theme.amber(),
         )));
+        lines.push(Line::from(format!(
+            "Ticket: {}   Status: {}",
+            listed.ticket,
+            phase_display(&listed.phase)
+        )));
+        lines.push(Line::from(format!(
+            "Reservation: {} MiB",
+            format_mib(listed.bytes)
+        )));
+        if let Some(usage) = app.diagnostic_view.usage_for(listed.ticket) {
+            push_usage_lines(app.theme, usage, lines);
+        }
+        lines.push(rss_utilization_line(
+            app.theme,
+            listed.bytes,
+            app.diagnostic_view.usage_for(listed.ticket),
+        ));
     } else {
         lines.push(Line::from(Span::styled(
             "Loading why...".to_owned(),
@@ -3854,6 +3992,11 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
         if let Some(usage) = app.diagnostic_view.usage_for(listed.ticket) {
             push_usage_lines(app.theme, usage, lines);
         }
+        lines.push(rss_utilization_line(
+            app.theme,
+            listed.bytes,
+            app.diagnostic_view.usage_for(listed.ticket),
+        ));
     }
 }
 
@@ -4141,6 +4284,33 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
     frame.render_widget(paragraph, content);
 }
 
+fn launcher_label(agent: &AgentInfo) -> &'static str {
+    match (agent.herdr == "yes", agent.orca) {
+        (true, true) => "Herdr/Orca",
+        (true, false) => "Herdr",
+        (false, true) => "Orca",
+        (false, false) => "unknown",
+    }
+}
+
+fn launcher_remedy(agent: &AgentInfo) -> String {
+    let name = &agent.name;
+    if agent.path == "covered" {
+        return "verified PATH".to_string();
+    }
+    let launch = if agent.herdr == "yes" {
+        format!("puffkip herdr run -- {name}")
+    } else {
+        format!("puffkip agent -- {name}")
+    };
+    let check = if agent.orca {
+        format!("IDE script · puffkip launcher {name}")
+    } else {
+        format!("verify · puffkip herdr check -- {name}")
+    };
+    format!("new session · {launch} · {check}")
+}
+
 fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -4307,15 +4477,24 @@ fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
                 "No agent coverage reported.".to_owned(),
                 theme.muted(),
             )));
-        } else {
-            let broken = view.broken_agents();
-            if !broken.is_empty() {
+        }
+        if !view.agents.is_empty() {
+            let gaps = view.path_gaps();
+            if !gaps.is_empty() {
+                let details = path_gap_details(&gaps).join(" · ");
                 lines.push(Line::from(Span::styled(
                     format!(
-                        "  ⚠ {} agent PATH missing or broken — check coverage below",
-                        broken.len()
+                        "  ⚠ {} agent PATH missing or broken: {details} — check coverage below",
+                        gaps.len()
                     ),
                     theme.amber_bold(),
+                )));
+            }
+            if !app.agent_summary.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "OBSERVED AGENT PROCESSES".to_owned(),
+                    theme.mint_bold(),
                 )));
             }
             for agent in &view.agents {
@@ -4331,15 +4510,37 @@ fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
                 } else {
                     theme.muted()
                 };
+                let orca_style = if agent.orca {
+                    theme.mint()
+                } else {
+                    theme.muted()
+                };
+                let session_style = if agent.session.is_some() {
+                    theme.text_bold()
+                } else {
+                    theme.muted()
+                };
+                let session = agent.session.as_deref().unwrap_or("unknown");
                 lines.push(Line::from(vec![
                     Span::styled("  • ".to_owned(), theme.cyan()),
                     Span::styled(agent.name.clone(), theme.text_bold()),
-                    Span::styled("  ·  ".to_owned(), theme.slate()),
-                    Span::styled("PATH ".to_owned(), theme.muted()),
+                    Span::styled("  ·  session ".to_owned(), theme.muted()),
+                    Span::styled(session.to_owned(), session_style),
+                    Span::styled("  ·  PATH ".to_owned(), theme.muted()),
                     Span::styled(agent.path.clone(), path_style),
                     Span::styled("  ·  herdr ".to_owned(), theme.muted()),
                     Span::styled(agent.herdr.clone(), herdr_style),
+                    Span::styled("  ·  orca ".to_owned(), theme.muted()),
+                    Span::styled(if agent.orca { "yes" } else { "no" }.to_owned(), orca_style),
                 ]));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "    Launcher {} · {}",
+                        launcher_label(agent),
+                        launcher_remedy(agent)
+                    ),
+                    theme.slate(),
+                )));
             }
         }
     }
@@ -5780,12 +5981,14 @@ mod tests {
                     name: "claude".to_owned(),
                     path: "covered".to_owned(),
                     herdr: "yes".to_owned(),
+                    session: None,
                 },
                 AgentInfo {
                     orca: false,
                     name: "codex".to_owned(),
                     path: "unknown".to_owned(),
                     herdr: "unknown".to_owned(),
+                    session: None,
                 },
             ]
         );
@@ -6461,6 +6664,73 @@ mod tests {
     }
 
     #[test]
+    fn selected_detail_shows_rss_utilization_safely_and_clear_wait_reason() {
+        assert_eq!(rss_utilization_bp(Some(300 * MIB), 6144 * MIB), Some(488));
+        assert_eq!(rss_utilization_bp(None, 6144 * MIB), None);
+        assert_eq!(rss_utilization_bp(Some(300 * MIB), 0), None);
+        assert_eq!(rss_utilization_bp(Some(2 * MIB), MIB), Some(20_000));
+        assert_eq!(rss_utilization_bp(Some(u64::MAX), u64::MAX), Some(10_000));
+        assert_eq!(rss_utilization_bp(Some(u64::MAX), 1), Some(u64::MAX));
+        let zero = rss_utilization_line(
+            Theme::plain(),
+            0,
+            Some(&JobUsage {
+                ticket: 1,
+                rss_bytes: Some(300 * MIB),
+                ..JobUsage::default()
+            }),
+        );
+        let zero_text: String = zero
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(zero_text.contains("300 / 0 MiB reserved"));
+        assert!(zero_text.contains("unknown"));
+        assert!(!zero_text.contains("NaN"));
+
+        let mut fixture = Fixture::new(vec![job("check", 2, 6144, Phase::Queued)]).with_decision(
+            "check",
+            Some(Decision {
+                evidence: None,
+                outcome: Outcome::Wait,
+                reasons: vec![Reason::Pressure, Reason::InsufficientMemory],
+                pending_growth: 512 * MIB,
+                budget: 2048 * MIB,
+            }),
+        );
+        fixture.diagnostics = vec![
+            "usage_ticket=2 cpu_bp=100 rss_bytes=314572800 root_cpu_bp=50 root_rss_bytes=100"
+                .to_owned(),
+        ];
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("utilization refresh");
+        let text = render_text(&mut app, 120, 36);
+        assert!(text.contains("RSS utilization: 300 / 6144 MiB reserved · 4.88%"));
+        assert!(text.contains("Wait reason: memory pressure, insufficient memory"));
+        assert!(text.contains("Blockers: memory pressure, insufficient memory"));
+
+        fixture.diagnostics = vec![
+            "usage_ticket=2 cpu_bp=100 rss_bytes=unknown root_cpu_bp=50 root_rss_bytes=100"
+                .to_owned(),
+        ];
+        run_refresh(&mut app, &mut fixture).expect("unknown utilization refresh");
+        let unknown = render_text(&mut app, 120, 36);
+        assert!(unknown.contains("RSS utilization: unknown / 6144 MiB reserved · unknown"));
+        assert!(!unknown.to_ascii_lowercase().contains("nan"));
+
+        let mut zero_fixture = Fixture::new(vec![job("zero", 3, 0, Phase::Running)]);
+        zero_fixture.diagnostics = vec![
+            "usage_ticket=3 cpu_bp=100 rss_bytes=314572800 root_cpu_bp=50 root_rss_bytes=100"
+                .to_owned(),
+        ];
+        let mut zero_app = App::default();
+        run_refresh(&mut zero_app, &mut zero_fixture).expect("zero reservation refresh");
+        let zero_render = render_text(&mut zero_app, 120, 36);
+        assert!(zero_render.contains("RSS utilization: 300 / 0 MiB reserved · unknown"));
+    }
+
+    #[test]
     fn agent_path_missing_or_broken_alerts_on_main_and_agents_view() {
         let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
         fixture.diagnostics = vec![
@@ -6472,9 +6742,8 @@ mod tests {
         run_refresh(&mut app, &mut fixture).expect("agent alert refresh");
         let main = render_text(&mut app, 80, 24);
         assert!(main.contains("agent PATH"));
-        assert!(main.contains("missing"));
-        assert!(main.contains("broken"));
-        assert!(main.contains("codex, opencode"));
+        assert!(main.contains("missing: codex"));
+        assert!(main.contains("broken: opencode"));
         assert!(!main.contains("AGENT PATH COVERAGE"));
 
         handle_key(
@@ -6487,6 +6756,114 @@ mod tests {
         assert!(agents.contains("PATH covered"));
         assert!(agents.contains("PATH missing"));
         assert!(agents.contains("PATH broken"));
+    }
+
+    #[test]
+    fn agent_path_warning_deduplicates_by_agent_with_repeat_counts_and_kind() {
+        let view = DiagnosticView::parse(&[
+            "agent=claude path=missing herdr=yes".to_owned(),
+            "agent=claude path=missing herdr=yes".to_owned(),
+            "agent=claude path=missing herdr=yes".to_owned(),
+            "agent=codex path=missing herdr=no".to_owned(),
+            "agent=codex path=broken herdr=no".to_owned(),
+            "agent=opencode path=broken herdr=no".to_owned(),
+            "agent=opencode path=covered herdr=no".to_owned(),
+            "agent=opencode path=broken herdr=no".to_owned(),
+        ]);
+        let warning = view.path_warning_text().expect("path warning");
+        assert!(warning.contains("missing: claude ×3, codex"));
+        assert!(warning.contains("broken: codex, opencode ×2"));
+        assert!(!warning.contains("claude, claude"));
+
+        let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
+        fixture.diagnostics = vec![
+            "agent=claude path=missing herdr=yes".to_owned(),
+            "agent=claude path=missing herdr=yes".to_owned(),
+            "agent=claude path=missing herdr=yes".to_owned(),
+            "agent=opencode path=broken herdr=no".to_owned(),
+            "agent=opencode path=broken herdr=no".to_owned(),
+        ];
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("repeat warning refresh");
+        let main = render_text(&mut app, 120, 24);
+        assert!(main.contains("missing: claude ×3"));
+        assert!(main.contains("broken: opencode ×2"));
+        assert!(!main.contains("claude, claude"));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        );
+        let agents = render_text(&mut app, 140, 40);
+        assert!(agents.contains("2 agent PATH missing or broken"));
+        assert!(agents.contains("missing: claude ×3"));
+        assert!(agents.contains("broken: opencode ×2"));
+    }
+
+    #[test]
+    fn agent_sessions_are_strict_and_overlay_shows_launchers_and_remedies() {
+        assert_eq!(
+            parse_session_token("S-0123456789ab"),
+            Some("S-0123456789ab".to_owned())
+        );
+        for invalid in [
+            "S-0123456789AB",
+            "S-0123456789a",
+            "S-0123456789abc",
+            "s-0123456789ab",
+            "S-0123456789ag",
+            "raw-session-canary",
+            "",
+        ] {
+            assert_eq!(
+                parse_session_token(invalid),
+                None,
+                "invalid token {invalid}"
+            );
+        }
+        let view = DiagnosticView::parse(&[
+            "agent=claude path=covered herdr=yes orca=yes session=S-0123456789ab".to_owned(),
+            "agent=codex path=missing herdr=no session=raw-session-canary".to_owned(),
+            "agent=opencode path=broken herdr=unknown orca=yes".to_owned(),
+        ]);
+        assert_eq!(view.agents[0].session.as_deref(), Some("S-0123456789ab"));
+        assert!(view.agents[0].orca);
+        assert_eq!(view.agents[1].session, None);
+        assert_eq!(view.agents[2].session, None);
+
+        let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
+        fixture.diagnostics = vec![
+            "agent=claude path=covered herdr=yes orca=yes session=S-0123456789ab".to_owned(),
+            "agent=codex path=missing herdr=no session=raw-session-canary".to_owned(),
+            "agent=opencode path=broken herdr=unknown orca=yes".to_owned(),
+        ];
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("agent session refresh");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        );
+        let agents = render_text(&mut app, 140, 40);
+        assert!(agents.contains("session S-0123456789ab"));
+        assert!(agents.contains("session unknown"));
+        assert!(!agents.contains("raw-session-canary"));
+        assert!(agents.contains("herdr yes"));
+        assert!(agents.contains("orca yes"));
+        assert!(agents.contains("orca no"));
+        assert!(agents.contains("Launcher Herdr/Orca"));
+        assert!(agents.contains("Launcher Orca"));
+        assert!(agents.contains("Launcher unknown"));
+        assert!(agents.contains("verified PATH"));
+        assert!(agents.contains("puffkip agent -- codex"));
+        assert!(agents.contains("puffkip agent -- opencode"));
+        assert!(agents.contains("puffkip launcher opencode"));
+        assert!(agents.contains("puffkip herdr check -- codex"));
+
+        // The live coverage summary must not hide the per-process rows.
+        app.agent_summary = vec!["Coverage · read-only".to_owned()];
+        let with_summary = render_text(&mut app, 140, 40);
+        assert!(with_summary.contains("OBSERVED AGENT PROCESSES"));
+        assert!(with_summary.contains("session S-0123456789ab"));
+        assert!(with_summary.contains("Launcher Herdr/Orca"));
     }
 
     #[test]

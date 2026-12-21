@@ -54,6 +54,7 @@ const FAMILIES: [(&str, &[&str]); 5] = [
             "shims",
             "agent",
             "agents",
+            "launcher",
             "herdr",
             "adapters",
             "adapt",
@@ -176,6 +177,8 @@ enum Action {
         #[arg(long, default_value_t=24, value_parser=clap::value_parser!(u64).range(1..=720))]
         hours: u64,
     },
+    /// Print a POSIX launcher for an IDE that accepts only an executable path.
+    Launcher { agent: std::ffi::OsString },
     /// Execute an agent directly with verified shims, without a Herdr session.
     Agent {
         #[arg(last = true, required = true)]
@@ -334,6 +337,7 @@ fn run() -> io::Result<i32> {
         Action::Alias(args) => args.execute(cli.json),
         Action::Agents(cmd) => puffkip::agents::execute(cmd, cli.json),
         Action::External { hours } => puffkip::show_external(hours, cli.json),
+        Action::Launcher { agent } => puffkip::herdr::launcher(agent, cli.json),
         Action::Agent { argv } => {
             puffkip::herdr::execute(puffkip::herdr::Command::Exec { argv }, cli.json)
         }

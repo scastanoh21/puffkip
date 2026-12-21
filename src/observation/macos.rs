@@ -355,7 +355,7 @@ pub(super) fn executable(pid: c_int) -> Option<std::path::PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-pub(super) fn scan() -> io::Result<(Vec<super::Process>, bool)> {
+pub(super) fn scan(salt: Option<&[u8; 32]>) -> io::Result<(Vec<super::Process>, bool)> {
     let started = Instant::now();
     let (pids, mut partial) = list_pids()?;
     if pids.is_empty() {
@@ -462,6 +462,9 @@ pub(super) fn scan() -> io::Result<(Vec<super::Process>, bool)> {
         }
 
         let mut row = super::process(identity_before.clone(), &parsed.argv, rss, parsed.environ);
+        if let (Some(salt), Some(data), Some(agent)) = (salt, parsed.environ, row.agent) {
+            row.session = super::observed_session(data, salt, agent);
+        }
         if row.build.is_some() {
             if let Some(path) = executable(pid_c) {
                 row = super::identify_wrapper(row, &path);

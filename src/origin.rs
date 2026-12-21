@@ -220,7 +220,7 @@ impl Origin {
     }
 }
 
-fn identify(salt: &[u8; 32], get: impl Fn(&str) -> Option<String>) -> (Field, Field) {
+pub(crate) fn identify(salt: &[u8; 32], get: impl Fn(&str) -> Option<String>) -> (Field, Field) {
     use Evidence::*;
     let mut names = vec![];
     let mut sessions = vec![];

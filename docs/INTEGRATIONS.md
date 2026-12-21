@@ -382,3 +382,31 @@ coverage for a current process. Missing launchers remain unknown.
 from a 512-entry local ledger. Each records a timestamp, agent and tool
 categories and an optional RSS sample. A gap in observation or a restart
 can split a long build into multiple incidents. No process is stopped.
+
+## Agent PATH warnings and executable-only launchers
+
+A missing tool means the process would find a real tool before its managed
+shim. A broken link or a child losing coverage is reported separately.
+Check `puffkip agents check` and press `e` in `puffkip top`. A process count
+can include helpers belonging to the same session. MCP availability alone
+does not route commands through the queue.
+
+For a new session use `puffkip agent -- claude` directly or
+`puffkip herdr run -- claude` in Herdr Core. If a local IDE or Orca profile
+requires a single executable, generate a private POSIX launcher from a
+shell that can already find the real agent and has managed shims enabled.
+
+```sh
+umask 077
+mkdir -p "$HOME/.local/bin"
+puffkip launcher claude > "$HOME/.local/bin/puffkip-claude" &&
+  chmod 700 "$HOME/.local/bin/puffkip-claude"
+```
+
+Choose an unused filename distinct from the original executable. Select
+the resulting file as the agent program for new sessions. It contains local
+absolute paths. Keep it private and regenerate it if the agent moves.
+It forwards arguments and checks the shims on launch. Removing that file
+after reverting the profile undoes the change. Existing processes retain
+their environment. Use `puffkip run -- COMMAND` for individual heavy commands
+in existing shells or when a tool resets PATH.

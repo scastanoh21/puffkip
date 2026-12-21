@@ -87,6 +87,43 @@ fn run_command(
     Err(command.exec())
 }
 
+/// Resolve both programs now. GUI launchers may inherit a different PATH.
+/// The agent subcommand verifies managed links again on each invocation.
+pub fn launcher(token: OsString, json: bool) -> io::Result<i32> {
+    let current = current_executable()?;
+    let managed = managed_directory()?;
+    validate_shims(&managed, &current)?;
+    let name = agent_name(&token)?;
+    let agent = validate_agent(
+        name,
+        &token,
+        &managed,
+        env::var_os("PATH").as_deref(),
+        &current,
+    )?;
+    let cli = env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".local/bin/puffkip"))
+        .filter(|p| p.is_absolute() && adapters::same_executable(p, &current))
+        .unwrap_or(current);
+    let quote = |path: &Path| {
+        path.to_str()
+            .filter(|s| path.is_absolute() && !s.chars().any(char::is_control))
+            .map(|s| format!("'{}'", s.replace('\'', "'\\''")))
+            .ok_or_else(|| io::Error::other("expected an absolute printable executable path"))
+    };
+    let script = format!(
+        "#!/bin/sh\nexec {} agent -- {} \"$@\"\n",
+        quote(&cli)?,
+        quote(&agent)?
+    );
+    if json {
+        println!("{}", serde_json::json!({"agent":name,"script":script}));
+    } else {
+        io::stdout().write_all(script.as_bytes())?;
+    }
+    Ok(0)
+}
+
 fn exec_command(argv: Vec<OsString>) -> io::Result<i32> {
     let current = current_executable()?;
     let managed = managed_directory()?;
@@ -301,7 +338,7 @@ fn effective_path(managed: &Path, path_env: Option<&OsStr>) -> io::Result<OsStri
     env::join_paths(entries).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
-fn validate_shims(managed: &Path, current: &Path) -> io::Result<()> {
+pub(crate) fn validate_shims(managed: &Path, current: &Path) -> io::Result<()> {
     for &tool in shims::MANAGED {
         let required = shims::STANDARD.contains(&tool);
         let link = managed.join(tool);

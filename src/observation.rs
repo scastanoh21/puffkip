@@ -31,6 +31,8 @@ struct BuildMatch {
 }
 
 struct Process {
+    session: Option<String>,
+    declared: Option<&'static str>,
     orca: bool,
     id: Identity,
     build: Option<BuildMatch>,
@@ -1237,6 +1239,24 @@ fn classify_invocation(argv: &[OsString], depth: u8) -> Option<BuildMatch> {
 fn build_profile(argv: &[OsString]) -> Option<BuildMatch> {
     classify_invocation(argv, 0)
 }
+// Reuse submission-time attribution. Only the short salted label survives the scan.
+fn observed_session(data: &[u8], salt: &[u8; 32], agent: &str) -> Option<String> {
+    let (owner, session) = crate::origin::identify(salt, |key| {
+        let mut values = data
+            .split(|b| *b == 0)
+            .filter_map(|pair| pair.strip_prefix(key.as_bytes())?.strip_prefix(b"="));
+        let v = values.next()?;
+        if values.next().is_some() {
+            return Some(String::new());
+        }
+        Some(std::str::from_utf8(v).unwrap_or_default().to_owned())
+    });
+    if owner.value.as_deref().is_some_and(|name| name != agent) {
+        return None;
+    }
+    Some(format!("S-{}", session.value?.get(..12)?))
+}
+
 fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[u8]>) -> Process {
     let agent = agent_name(argv);
     let build = build_profile(argv);
@@ -1244,11 +1264,24 @@ fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[
     let mut tools = ToolCoverage::new();
     let mut herdr = "unknown";
     let mut orca = false;
+    let mut declared = None;
+    let mut conflict = false;
     if (agent.is_some() || build.is_some())
         && let Some(data) = environ
     {
         herdr = "no";
         for pair in data.split(|b| *b == 0) {
+            if build.is_some()
+                && let Some(raw) = pair
+                    .strip_prefix(b"PUFFKIP_LAUNCHED_AGENT=")
+                    .or_else(|| pair.strip_prefix(b"PUFFKIP_AGENT="))
+            {
+                let name = std::str::from_utf8(raw)
+                    .ok()
+                    .and_then(crate::origin::known_agent);
+                conflict |= name.is_none() || declared.is_some() && declared != name;
+                declared = name;
+            }
             if let Some(value) = pair.strip_prefix(b"ORCA_") {
                 orca |= [
                     b"STRUCTURED_SESSION=".as_slice(),
@@ -1275,6 +1308,8 @@ fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[
         }
     }
     Process {
+        session: None,
+        declared: if conflict { None } else { declared },
         orca,
         id,
         agent,
@@ -1316,9 +1351,9 @@ pub fn report(mut roots: impl FnMut() -> Option<Vec<Identity>>) -> Vec<String> {
         return unknown();
     };
     #[cfg(target_os = "linux")]
-    let scan = linux::scan(Path::new("/proc"));
+    let scan = linux::scan(Path::new("/proc"), crate::database::salt().ok().as_ref());
     #[cfg(target_os = "macos")]
-    let scan = macos::scan();
+    let scan = macos::scan(crate::database::salt().ok().as_ref());
     let Ok((rows, partial)) = scan else {
         return unknown();
     };
@@ -1341,11 +1376,12 @@ struct AgentCoverage {
 
 pub(crate) fn scan() -> Option<Scan> {
     #[cfg(target_os = "linux")]
-    let (rows, partial) = linux::scan(Path::new("/proc")).ok()?;
+    let (rows, partial) = linux::scan(Path::new("/proc"), None).ok()?;
     #[cfg(target_os = "macos")]
-    let (rows, partial) = macos::scan().ok()?;
+    let (rows, partial) = macos::scan(None).ok()?;
     Some(Scan(rows, partial))
 }
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Outside {
     pub id: Identity,
     pub agent: &'static str,
@@ -1444,7 +1480,7 @@ fn path_gap_action(agent: &str, path: &str) -> String {
             "Repair managed shims with puffkip shims enable standard --yes, then start new {agent} sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent}."
         ),
         "missing" => format!(
-            "Enable standard shims with puffkip shims enable standard --yes, then start new {agent} sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent} and verify with puffkip herdr check -- {agent} that each installed tool resolves to its shim."
+            "Check puffkip shims path. Enable standard shims only for a new setup with puffkip shims enable standard --yes, then start new {agent} sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent} and verify with puffkip herdr check -- {agent} that each installed tool resolves to its shim."
         ),
         _ => format!(
             "Verify shim coverage for a new {agent} child with puffkip herdr check -- {agent}, then start sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent} after enabling standard shims."
@@ -1469,13 +1505,13 @@ fn coverage_context_action(agent: &str, herdr: &str, counts: &CoverageCounts) ->
     let first = if counts.broken > 0 {
         "Repair managed shims with puffkip shims enable standard --yes"
     } else if counts.missing > 0 {
-        "Enable standard shims with puffkip shims enable standard --yes"
+        "Check puffkip shims path. Enable standard shims only for a new setup with puffkip shims enable standard --yes"
     } else {
         "Verify shim coverage in a new child shell with puffkip herdr check"
     };
     let launch = match herdr {
         "yes" => format!(
-            "restart new {agent} sessions in Herdr with puffkip herdr run -- {agent} or puffkip agent -- {agent}"
+            "start new {agent} sessions in Herdr with puffkip herdr run -- {agent} or puffkip agent -- {agent}"
         ),
         "no" => format!(
             "start new {agent} sessions with puffkip agent -- {agent} or wrap builds with puffkip run; missing Herdr evidence does not identify the launcher"
@@ -1592,6 +1628,11 @@ fn analyze(
             {
                 lost.insert(pid);
             }
+            // Prefer a verified ancestry chain. A known launcher label can
+            // fill a gap, but never override an observed ancestor.
+            if owner == "unknown" {
+                owner = top.declared.unwrap_or("unknown");
+            }
             // Sum RSS only for matched processes in the same build tree.
             let (_, _, rss) = builds.entry(top.id.pid).or_insert((
                 top.build.unwrap_or(profile).profile,
@@ -1683,7 +1724,10 @@ fn analyze(
         )
     }));
     for (pid, agent, path, herdr) in agents.iter().take(64) {
-        let marker = if rows[pid].orca { " orca=yes" } else { "" };
+        let mut marker = if rows[pid].orca { " orca=yes" } else { "" }.to_owned();
+        if let Some(code) = &rows[pid].session {
+            marker.push_str(&format!(" session={code}"));
+        }
         if lost.contains(pid) && *path == "covered" {
             out.push(format!("warning=child_path_lost agent={agent}"));
             out.push(format!(
@@ -2062,6 +2106,8 @@ mod tests {
     #[test]
     fn managed_roots_wrapper_and_reused_parent_do_not_inflate_external_count() {
         let row = |pid, parent, started| Process {
+            session: None,
+            declared: None,
             orca: false,
             id: Identity {
                 pid,
@@ -2322,6 +2368,8 @@ mod tests {
         build: Option<BuildMatch>,
     ) -> Process {
         Process {
+            session: None,
+            declared: None,
             orca: false,
             id: Identity {
                 pid,
@@ -2457,6 +2505,50 @@ mod tests {
             assert!(!line.contains('/'), "raw path leaked: {line}");
             assert!(!line.contains("secret"), "argv leaked: {line}");
         }
+    }
+
+    #[test]
+    fn external_root_uses_only_unambiguous_catalog_fallback() {
+        let id = Identity {
+            pid: 73,
+            parent: 1,
+            started: 1,
+            boot: "test".into(),
+            group: 73,
+        };
+        for (env, expected) in [
+            ("PUFFKIP_LAUNCHED_AGENT=claude", "claude"),
+            (
+                "PUFFKIP_AGENT=codex\0PUFFKIP_LAUNCHED_AGENT=claude",
+                "unknown",
+            ),
+            ("PUFFKIP_AGENT=private-label", "unknown"),
+        ] {
+            let build = process(
+                id.clone(),
+                &["vitest".into(), "run".into()],
+                Some(1024),
+                Some(env.as_bytes()),
+            );
+            let (lines, outside) = analyze(vec![build], &[], false);
+            assert_eq!(outside.len(), 1);
+            assert_eq!(outside[0].agent, expected);
+            assert!(!lines.join(" ").contains("private-label"));
+        }
+    }
+
+    #[test]
+    fn observed_labels_are_salted_and_conflicts_are_unknown() {
+        let data = b"CODEX_THREAD_ID=private-session\0";
+        let code = observed_session(data, &[1; 32], "codex").unwrap();
+        assert_eq!(code.len(), 14);
+        assert!(code.starts_with("S-") && !code.contains("private"));
+        assert_ne!(observed_session(data, &[2; 32], "codex"), Some(code));
+        assert_eq!(observed_session(data, &[1; 32], "claude"), None);
+        assert_eq!(
+            observed_session(b"CODEX_THREAD_ID=a\0CODEX_THREAD_ID=b", &[1; 32], "codex"),
+            None
+        );
     }
 
     #[test]

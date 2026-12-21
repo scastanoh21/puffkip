@@ -13,6 +13,11 @@ pub(super) const GLIDE_START_STREAK: usize = 5;
 pub(super) const CONVERGED_STREAK: usize = 10;
 const MIB: u64 = 1 << 20;
 const STEP_BYTES: u64 = 256 * MIB;
+/// Stable glide requires `max <= 1.15 * min` across the trailing peaks.
+const SPREAD_SCALE: u128 = 100;
+const SPREAD_LIMIT_PERCENT: u128 = 115;
+/// Tight, contiguous stable streaks advance glide progress twice as fast.
+const STABLE_GLIDE_ACCELERATION: u128 = 2;
 
 /// Context for evaluating project-scoped automatic sizing.
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +109,11 @@ pub(super) fn evaluate(rows: &[Sample], fixed: u64) -> Advice {
 ///   `streak = 5..=10`, reservations glide monotonically from `initial` (or
 ///   `fixed` after a recent failure) to the evidence target
 ///   `round_up_256mib(max(p90 * 1.5, max_peak * 1.25, high_water, class_floor))`.
+/// * When at least `GLIDE_START_STREAK` trusted positive peaks are retained
+///   contiguously with no failure or gap and their spread is tight
+///   (`max <= 1.15 * min`), glide progress advances twice as fast. This reaches
+///   the same existing target sooner without changing floors, target selection,
+///   early eligibility or unstable `5..=10` pacing.
 pub(super) fn evaluate_with(rows: &[Sample], host: &[Sample], ctx: Context) -> Advice {
     let initial = ctx.initial.min(ctx.fixed);
 
@@ -172,9 +182,22 @@ pub(super) fn evaluate_with(rows: &[Sample], host: &[Sample], ctx: Context) -> A
         initial
     };
 
+    let stable_streak = !has_failure
+        && !failed_at_tail
+        && streak == rows.len()
+        && streak >= GLIDE_START_STREAK
+        && tight_spread(&streak_peaks);
+
     let (mut bytes, mut reason) = if streak >= GLIDE_START_STREAK && target < anchor {
         let steps = (CONVERGED_STREAK - GLIDE_START_STREAK + 1) as u128;
-        let progress = (streak - GLIDE_START_STREAK + 1).min(steps as usize) as u128;
+        let base_progress = (streak - GLIDE_START_STREAK + 1).min(steps as usize) as u128;
+        let progress = if stable_streak {
+            base_progress
+                .saturating_mul(STABLE_GLIDE_ACCELERATION)
+                .min(steps)
+        } else {
+            base_progress
+        };
         let span = u128::from(anchor - target);
         let reduction = (span * progress) / steps;
         let candidate = anchor.saturating_sub(reduction as u64);
@@ -219,6 +242,28 @@ pub(super) fn with_quarter_margin(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(4))
 }
 
+/// Whether every retained peak is positive and lies within 15% of the min.
+///
+/// Cross-multiplication in `u128` keeps the ratio check exact and overflow-safe
+/// for all `u64` peaks.
+fn tight_spread(peaks: &[u64]) -> bool {
+    let Some(&first) = peaks.first() else {
+        return false;
+    };
+    if first == 0 {
+        return false;
+    }
+    let (mut min, mut max) = (first, first);
+    for &peak in &peaks[1..] {
+        if peak == 0 {
+            return false;
+        }
+        min = min.min(peak);
+        max = max.max(peak);
+    }
+    u128::from(max) * SPREAD_SCALE <= u128::from(min) * SPREAD_LIMIT_PERCENT
+}
+
 fn nearest_rank(values: &mut [u64], percentile: usize) -> Option<u64> {
     if values.is_empty() {
         return None;
@@ -257,6 +302,20 @@ mod tests {
 
     fn with_streak(count: usize, peak: u64) -> Vec<Sample> {
         vec![trusted(peak); count]
+    }
+
+    fn with_peaks(peaks: &[u64]) -> Vec<Sample> {
+        peaks.iter().copied().map(trusted).collect()
+    }
+
+    fn cargo_ctx() -> Context {
+        Context {
+            work: Work::Cargo,
+            fixed: BASE,
+            initial: BASE,
+            project_high_water: 0,
+            host_high_water: 0,
+        }
     }
 
     #[test]
@@ -504,5 +563,119 @@ mod tests {
         assert_eq!(value["reason"], "reduced");
         assert_eq!(value["p90_bytes"], 872 * MIB);
         assert!(format!("{advice:?}").contains("Advice"));
+    }
+
+    #[test]
+    fn stable_tight_streaks_accelerate_glide_to_the_existing_target() {
+        let ctx = cargo_ctx();
+        let mut prev = BASE;
+        for n in 0..=12 {
+            let advice = evaluate_with(&with_streak(n, 872 * MIB), &[], ctx);
+            assert!(
+                advice.bytes <= prev,
+                "regression at stable sample {n}: {} > {prev}",
+                advice.bytes >> 20
+            );
+            prev = advice.bytes;
+        }
+
+        // Two glide stages per sample once five tight trusted peaks exist:
+        // n=5 advances from 1/6 to 2/6, n=6 to 4/6, n=7 reaches the target.
+        assert_eq!(
+            evaluate_with(&with_streak(5, 872 * MIB), &[], ctx).bytes,
+            4096 * MIB
+        );
+        assert_eq!(
+            evaluate_with(&with_streak(6, 872 * MIB), &[], ctx).bytes,
+            2816 * MIB
+        );
+        let reached = evaluate_with(&with_streak(7, 872 * MIB), &[], ctx);
+        assert_eq!(reached.bytes, 1536 * MIB);
+        assert_eq!(reached.reason, "reduced");
+
+        // The floor and target are unchanged even for very low stable peaks.
+        let floor = evaluate_with(&with_streak(7, 64 * MIB), &[], ctx);
+        assert_eq!(floor.bytes, class_floor(Work::Cargo));
+    }
+
+    #[test]
+    fn tight_spread_boundary_is_exact_and_overflow_safe() {
+        assert!(!tight_spread(&[]));
+        assert!(!tight_spread(&[0, 0]));
+        assert!(!tight_spread(&[100, 0]));
+        assert!(tight_spread(&[100, 115]));
+        assert!(tight_spread(&[115, 100]));
+        assert!(!tight_spread(&[100, 116]));
+        assert!(!tight_spread(&[100, 86]));
+
+        // Values near u64::MAX must not overflow the cross-multiplied ratio.
+        assert!(tight_spread(&[u64::MAX, u64::MAX]));
+        assert!(!tight_spread(&[u64::MAX / 2, u64::MAX]));
+        let min = 100u64 << 50;
+        let max = 115u64 << 50;
+        assert!(tight_spread(&[min, max]));
+        assert!(!tight_spread(&[min, max + 1]));
+
+        // Exactly max == 1.15 * min accelerates; one MiB more keeps old pacing.
+        let ctx = cargo_ctx();
+        let boundary = with_peaks(&[800 * MIB, 800 * MIB, 800 * MIB, 800 * MIB, 920 * MIB]);
+        assert_eq!(evaluate_with(&boundary, &[], ctx).bytes, 4096 * MIB);
+        let above = with_peaks(&[800 * MIB, 800 * MIB, 800 * MIB, 800 * MIB, 921 * MIB]);
+        assert_eq!(evaluate_with(&above, &[], ctx).bytes, 4608 * MIB);
+    }
+
+    #[test]
+    fn unstable_spread_keeps_baseline_glide_pacing() {
+        let ctx = cargo_ctx();
+        let peaks = [800 * MIB, 1000 * MIB];
+        for (n, expected) in [
+            (5, 4608 * MIB),
+            (6, 4096 * MIB),
+            (7, 3328 * MIB),
+            (8, 2816 * MIB),
+            (9, 2304 * MIB),
+            (10, 1536 * MIB),
+        ] {
+            let rows: Vec<Sample> = (0..n).map(|i| trusted(peaks[i % 2])).collect();
+            let advice = evaluate_with(&rows, &[], ctx);
+            assert_eq!(advice.bytes, expected, "unstable streak {n}");
+        }
+    }
+
+    #[test]
+    fn retained_failure_or_gap_blocks_acceleration() {
+        let ctx = cargo_ctx();
+
+        let failed = Sample {
+            peak_bytes: Some(872 * MIB),
+            duration_ms: 1_500,
+            readings: 3,
+            complete: true,
+            success: false,
+        };
+        let mut after_failure = vec![failed];
+        after_failure.extend(with_streak(5, 872 * MIB));
+        let advice = evaluate_with(&after_failure, &[], ctx);
+        assert_eq!(advice.streak, 5);
+        assert_eq!(advice.bytes, 4608 * MIB);
+
+        after_failure.push(trusted(872 * MIB));
+        let advice = evaluate_with(&after_failure, &[], ctx);
+        assert_eq!(advice.streak, 6);
+        assert_eq!(advice.bytes, 4096 * MIB);
+
+        // Untrusted successful samples are gaps even when the trusted peaks
+        // themselves are tight and a full five-sample streak is present.
+        let mut leading_gap = vec![fast_clean(Some(200 * MIB), 350, 1)];
+        leading_gap.extend(with_streak(5, 872 * MIB));
+        let advice = evaluate_with(&leading_gap, &[], ctx);
+        assert_eq!(advice.streak, 5);
+        assert_eq!(advice.bytes, 4608 * MIB);
+
+        let mut trailing_gap = with_streak(5, 872 * MIB);
+        trailing_gap.push(fast_clean(Some(200 * MIB), 350, 1));
+        let advice = evaluate_with(&trailing_gap, &[], ctx);
+        assert_eq!(advice.streak, 5);
+        assert_eq!(advice.bytes, 4608 * MIB);
     }
 }

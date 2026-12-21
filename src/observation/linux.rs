@@ -29,7 +29,7 @@ fn resident(status: &[u8]) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-fn read(root: &Path, pid: u32) -> io::Result<Option<Process>> {
+fn read(root: &Path, pid: u32, salt: Option<&[u8; 32]>) -> io::Result<Option<Process>> {
     use crate::identity::linux::inspect_in;
     let dir = root.join(pid.to_string());
     // SAFETY: geteuid has no preconditions.
@@ -52,7 +52,10 @@ fn read(root: &Path, pid: u32) -> io::Result<Option<Process>> {
         None
     };
     let rss = bounded(&dir.join("status")).ok().and_then(|b| resident(&b));
-    let row = process(id.clone(), &argv, rss, env.as_deref());
+    let mut row = process(id.clone(), &argv, rss, env.as_deref());
+    if let (Some(salt), Some(data), Some(agent)) = (salt, env.as_deref(), row.agent) {
+        row.session = super::observed_session(data, salt, agent);
+    }
     let image = dir.join("exe");
     if row.build.is_some() {
         // Do not guess whether this is a managed shim when procfs hides exe.
@@ -65,7 +68,7 @@ fn read(root: &Path, pid: u32) -> io::Result<Option<Process>> {
     Ok(Some(row))
 }
 
-pub(super) fn scan(root: &Path) -> io::Result<(Vec<Process>, bool)> {
+pub(super) fn scan(root: &Path, salt: Option<&[u8; 32]>) -> io::Result<(Vec<Process>, bool)> {
     let start = Instant::now();
     let mut partial = false;
     let mut rows = Vec::new();
@@ -85,7 +88,7 @@ pub(super) fn scan(root: &Path) -> io::Result<(Vec<Process>, bool)> {
         else {
             continue;
         };
-        match read(root, pid) {
+        match read(root, pid, salt) {
             Ok(Some(p)) => rows.push(p),
             Ok(None) => {}
             Err(_) => partial = true,
@@ -132,7 +135,7 @@ mod tests {
         fixture(root, daemon + 2, 1, &["puffkip", "plan", "--mib", "32"]);
         // Simulate a transient CLI losing its procfs record mid-read.
         fs::remove_file(root.join((daemon + 2).to_string()).join("cmdline")).unwrap();
-        let (rows, partial) = scan(root).unwrap();
+        let (rows, partial) = scan(root, None).unwrap();
         assert!(partial);
         let (seen, covered) = super::super::Scan(rows, partial).outside(&[]);
         assert!(covered && seen.is_empty());
@@ -164,7 +167,7 @@ mod tests {
         fixture(root, 14, 21, &["pnpm", "typecheck"]);
         fixture(root, 15, 13, &["pnpm", "exec", "tsc", "--watch"]);
         fixture(root, 16, 1, &["agy"]);
-        let (mut lost, _) = scan(root).unwrap();
+        let (mut lost, _) = scan(root, None).unwrap();
         for r in &mut lost {
             match r.id.pid {
                 10 => r.path = "covered",
@@ -176,11 +179,15 @@ mod tests {
             summarize(lost, &[], false)
                 .contains(&"warning=child_path_lost agent=claude".to_owned())
         );
-        let (rows, partial) = scan(root).unwrap();
+        let (rows, partial) = scan(root, None).unwrap();
         assert!(!partial);
         let mut leader = rows.iter().find(|r| r.id.pid == 11).unwrap().id.clone();
         let second = rows.iter().find(|r| r.id.pid == 14).unwrap().id.clone();
-        let both = summarize(scan(root).unwrap().0, &[leader.clone(), second], false);
+        let both = summarize(
+            scan(root, None).unwrap().0,
+            &[leader.clone(), second],
+            false,
+        );
         assert!(both.contains(&"external_builds=0".to_owned()));
         let lines = summarize(rows, &[], partial).join("\n");
         assert!(lines.contains("external_builds=2"), "{lines}");
@@ -191,12 +198,12 @@ mod tests {
         for value in ["secret", "private", "t45", "TOKEN"] {
             assert!(!lines.contains(value));
         }
-        let run = |id| summarize(scan(root).unwrap().0, &[id], false).join("\n");
+        let run = |id| summarize(scan(root, None).unwrap().0, &[id], false).join("\n");
         assert!(run(leader.clone()).contains("external_builds=1"));
         leader.started -= 1;
         assert!(run(leader).contains("external_builds=2"));
         fs::write(root.join("11/cmdline"), vec![1; 131073]).unwrap();
-        assert!(scan(root).unwrap().1);
+        assert!(scan(root, None).unwrap().1);
     }
     #[test]
     fn rss_never_invents_zero() {

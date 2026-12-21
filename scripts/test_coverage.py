@@ -197,7 +197,7 @@ def test_agent_and_herdr_check(binary):
         base = Path(directory).resolve()
         home = base / "home with spaces & punctuation"
         home.mkdir(mode=0o700)
-        tools = home / "tools bin"
+        tools = home / "tool's bin"
         tools.mkdir()
         project = home / "project dir & such"
         project.mkdir()
@@ -254,6 +254,15 @@ def test_agent_and_herdr_check(binary):
             managed=managed,
             binary=binary,
         )
+
+        generated = run_command([binary, "launcher", AGENT], home, stale_env, cwd=project)
+        expect_ok(generated, "launcher")
+        launcher = project / "wrapped-codex"
+        write_executable(launcher, generated.stdout)
+        wrapped = run_command([launcher, *weird_args], home, stale_env, cwd=project)
+        parse_fake_codex(wrapped, cwd=project, env_value="value with spaces",
+                         expected_path=[managed, *stale_path], args=weird_args,
+                         exit_code=23, managed=managed, binary=binary)
 
         duplicate_path = [
             tools,
