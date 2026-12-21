@@ -782,8 +782,19 @@ where
         );
         return Ok(code);
     }
+    // A group member can be exiting while the platform enumerates it.
+    // Retry only the read, after MainExit. Keep the reservation until a
+    // fresh probe confirms the group is gone or hand off to reconciliation.
+    let mut retries = 3;
     loop {
-        let group_alive = env.group_alive(&identity)?;
+        let group_alive = match env.group_alive(&identity) {
+            Err(e) if retries > 0 && e.kind() == io::ErrorKind::PermissionDenied => {
+                retries -= 1;
+                env.sleep(WAIT_POLL_INTERVAL);
+                continue;
+            }
+            result => result?,
+        };
         if !group_alive {
             let populated = match &scope {
                 Some(scope) => match scope.populated() {
@@ -2236,7 +2247,7 @@ mod tests {
             state.pid = pid;
             state.wait_code = 42;
             state.group_alive_results =
-                VecDeque::from([Ok::<bool, io::ErrorKind>(true), Ok(false)]);
+                VecDeque::from([Ok(true), Err(io::ErrorKind::PermissionDenied), Ok(false)]);
         }
         let code = run_job(
             &path,
@@ -2257,8 +2268,8 @@ mod tests {
         assert_eq!(state.wait_calls, 1);
         assert_eq!(state.oom_calls, 0);
         assert_eq!(state.populated_checks, 0);
-        assert_eq!(state.group_checks, 2);
-        assert_eq!(state.sleeps, vec![WAIT_POLL_INTERVAL]);
+        assert_eq!(state.group_checks, 3);
+        assert_eq!(state.sleeps, vec![WAIT_POLL_INTERVAL; 2]);
         drop(state);
         server.join().expect("synthetic server");
     }
@@ -2844,7 +2855,7 @@ mod tests {
         );
         let env = MockEnvironment::new();
         env.state.borrow_mut().group_alive_results =
-            VecDeque::from([Err::<bool, io::ErrorKind>(io::ErrorKind::PermissionDenied)]);
+            VecDeque::from([Err::<bool, io::ErrorKind>(io::ErrorKind::PermissionDenied); 4]);
         let error = run_job(
             &path,
             id,
@@ -2857,7 +2868,8 @@ mod tests {
         .expect_err("group liveness error");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         let state = env.state.borrow();
-        assert_eq!(state.group_checks, 1);
+        assert_eq!(state.group_checks, 4);
+        assert_eq!(state.sleeps, vec![WAIT_POLL_INTERVAL; 3]);
         drop(state);
         server.join().expect("synthetic server");
 

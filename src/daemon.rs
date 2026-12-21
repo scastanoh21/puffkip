@@ -66,6 +66,22 @@ fn respond(socket: &mut UnixStream, host: &str, result: Reply) -> bool {
     .is_ok()
 }
 
+// Save sampled telemetry even on disconnect. An uncertain launch may
+// reconcile later. A peak never supplies evidence that the launch stopped.
+fn flush_peak(
+    state: &mut State,
+    usage: &mut crate::usage::Tracker,
+    ticket: u64,
+    captured: Option<u64>,
+) {
+    let tree = usage
+        .take_peak(ticket)
+        .filter(|_| state.launches.get(&ticket).is_some_and(|l| !l.external));
+    if let Some(peak) = captured.max(tree) {
+        state.record_peak(ticket, peak);
+    }
+}
+
 impl Queue {
     fn read_only(&self, host: &str, query: crate::integration::Query) -> Reply {
         use crate::integration::Query;
@@ -700,6 +716,7 @@ impl Queue {
                                 .insert(i, (since, Request::Finish { id, ticket, code }));
                             continue;
                         }
+                        flush_peak(&mut self.state, &mut self.usage, ticket, None);
                         self.state.transition(i, Phase::Uncertain)?;
                         respond(
                             &mut socket.try_clone()?,
@@ -753,22 +770,19 @@ impl Queue {
                         self.book.record(capture, ok);
                         peak
                     });
-                    // Even an unclassified command can have valid tree samples.
-                    // An external launcher is not the resource owner of the remote work.
-                    let tree_peak = self.usage.take_peak(ticket).filter(|_| {
-                        self.state
-                            .launches
-                            .get(&ticket)
-                            .is_some_and(|l| !l.external)
-                    });
-                    if let Some(peak) = captured_peak.or(observed_peak).max(tree_peak) {
-                        self.state.record_peak(ticket, peak);
-                    }
+                    flush_peak(
+                        &mut self.state,
+                        &mut self.usage,
+                        ticket,
+                        captured_peak.or(observed_peak),
+                    );
                     self.state.transition(i, phase)?;
                     respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
                 } else if !self.state.launches.contains_key(&job.ticket) {
                     self.state.cancel(i, "never_started")?;
                 } else {
+                    let ticket = job.ticket;
+                    flush_peak(&mut self.state, &mut self.usage, ticket, None);
                     self.state.transition(i, Phase::Uncertain)?;
                 }
                 self.streams.remove(&i);

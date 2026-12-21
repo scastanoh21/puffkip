@@ -9,6 +9,9 @@ Cargo, SSH, live host state or unrelated process signals are used.
 """
 from pathlib import Path
 import argparse
+import re
+import subprocess
+import time
 import sys
 import tempfile
 
@@ -161,6 +164,55 @@ def exercise_no_scan(home, python):
     print("No-scan unclassified workload leaves peak and ratio unknown: OK")
 
 
+def exercise_disconnect(home, python):
+    """Disconnect only our wrapper while the bounded child is still resident."""
+    env = term.env_for(home)
+    env.pop("PUFFKIP_NO_PROCESS_SCAN", None)
+    workload = """import time
+from pathlib import Path
+buf = bytearray(b'x') * (24 * 1024 * 1024)
+for _ in range(150):
+    if Path("release").exists():
+        break
+    time.sleep(0.1)
+Path("done").touch()
+"""
+    with term.isolated_daemon(home, env):
+        proc = subprocess.Popen(
+            [term.BINARY, "run", "--id", "lost", "--mib", "64", "--",
+             python, "-S", "-c", workload], cwd=home, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        )
+        try:
+            for _ in range(50):
+                assert proc.poll() is None
+                reading = term.run_cli(env, home, "doctor").stdout
+                match = re.search(r"usage_ticket=1 cpu_bp=\S+ rss_bytes=(\d+)", reading)
+                if match and int(match[1]) >= TOUCHED:
+                    break
+                time.sleep(0.15)
+            else:
+                raise AssertionError("no resident sample")
+            proc.kill()
+            proc.wait(timeout=3)
+            for _ in range(30):
+                report = term.cli_json(env, home, "--json", "timeline", "1")
+                if report["peak_rss_bytes"]:
+                    break
+                time.sleep(0.1)
+            assert (report["peak_rss_bytes"] or 0) >= TOUCHED, report
+            job = term.cli_json(env, home, "--json", "why", "lost")["result"]["Job"]["job"]
+            assert job["phase"] == "Uncertain", job
+        finally:
+            (home / "release").touch()
+            term.stop_process(proc)
+            for _ in range(30):
+                if (home / "done").exists():
+                    break
+                time.sleep(0.1)
+    print("Disconnected wrapper retains sampled RSS and uncertainty: OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="puffkip executable under test")
@@ -175,6 +227,9 @@ def main():
         noscan_home = root / "noscan"
         noscan_home.mkdir(mode=0o700)
         exercise_no_scan(noscan_home, python)
+        lost = root / "disconnect"
+        lost.mkdir(mode=0o700)
+        exercise_disconnect(lost, python)
 
 
 if __name__ == "__main__":
