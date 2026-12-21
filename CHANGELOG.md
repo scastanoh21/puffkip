@@ -2,7 +2,7 @@
 
 User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
 
-## Unreleased
+## 0.19.0 · 2026-12-20
 
 * Record sampled local process-tree peak RSS for unclassified commands in timeline and performance reports, independently of learning (R52).
 * Retain measured peaks on client disconnect. Retry transient permission failures during post-exit process-group checks without rerunning the command or releasing its reservation early.

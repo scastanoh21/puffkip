@@ -23,7 +23,7 @@ Several coding agents on one laptop or server will happily start three type-chec
 
 ## Quickstart
 
-Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.18.0. Check the installed version before using features described here.
+Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.19.0. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
