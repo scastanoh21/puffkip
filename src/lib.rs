@@ -63,3 +63,41 @@ mod timeline;
 pub use timeline::show as show_timeline;
 
 mod checkout_names;
+
+pub mod agents;
+mod coverage;
+mod external;
+
+pub fn show_external(hours: u64, json: bool) -> std::io::Result<i32> {
+    let value = external::report(&database::reader()?, hours);
+    if json {
+        println!("{value}");
+    } else {
+        if value["available"] == true {
+            println!(
+                "External builds · last {hours} h · {} confirmed",
+                value["count"]
+            );
+            for row in value["latest"].as_array().into_iter().flatten() {
+                let rss = row["rss_bytes"]
+                    .as_u64()
+                    .map(|n| format!("{} MiB", n >> 20))
+                    .unwrap_or_else(|| "unknown".into());
+                println!(
+                    "  {} · {} · RSS {rss}",
+                    row["agent"].as_str().unwrap_or("unknown"),
+                    row["profile"].as_str().unwrap_or("unknown")
+                );
+            }
+        }
+        for tip in value["recommendations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str())
+        {
+            println!("{tip}");
+        }
+    }
+    Ok(0)
+}

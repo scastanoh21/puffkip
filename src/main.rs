@@ -36,6 +36,7 @@ const FAMILIES: [(&str, &[&str]); 5] = [
             "history",
             "stats",
             "incidents",
+            "external",
             "origin",
             "alias",
         ],
@@ -52,6 +53,7 @@ const FAMILIES: [(&str, &[&str]); 5] = [
             "integrations",
             "shims",
             "agent",
+            "agents",
             "herdr",
             "adapters",
             "adapt",
@@ -166,6 +168,14 @@ enum Action {
     /// Inspect or manage local client connections and optional guidance.
     #[command(subcommand)]
     Integrations(integrations::Command),
+    /// Detect agent coverage and preview launcher setup or repair.
+    #[command(subcommand)]
+    Agents(puffkip::agents::Command),
+    /// List confirmed local builds outside the queue.
+    External {
+        #[arg(long, default_value_t=24, value_parser=clap::value_parser!(u64).range(1..=720))]
+        hours: u64,
+    },
     /// Execute an agent directly with verified shims, without a Herdr session.
     Agent {
         #[arg(last = true, required = true)]
@@ -289,6 +299,9 @@ fn run() -> io::Result<i32> {
         &cli.command,
         Action::Daemon { .. }
             | Action::Init(_)
+            | Action::Agents(
+                puffkip::agents::Command::Setup { .. } | puffkip::agents::Command::Repair { .. }
+            )
             | Action::Integrations(integrations::Command::Enable { .. })
             | Action::Shims(integrations::ShimCommand::Enable { .. })
             | Action::Install { .. }
@@ -319,6 +332,8 @@ fn run() -> io::Result<i32> {
         }
         Action::Origin { ticket } => puffkip::origin::execute(ticket, cli.json),
         Action::Alias(args) => args.execute(cli.json),
+        Action::Agents(cmd) => puffkip::agents::execute(cmd, cli.json),
+        Action::External { hours } => puffkip::show_external(hours, cli.json),
         Action::Agent { argv } => {
             puffkip::herdr::execute(puffkip::herdr::Command::Exec { argv }, cli.json)
         }

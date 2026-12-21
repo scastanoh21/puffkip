@@ -665,6 +665,7 @@ struct App {
     /// Client-side process-scan diagnostics captured by the last fresh scan,
     /// overlaid onto intermediate daemon `Doctor` refreshes.
     scan_lines: Vec<String>,
+    agent_summary: Vec<String>,
     diagnostic_view: DiagnosticView,
     metrics: Metrics,
     history: VecDeque<SamplePoint>,
@@ -706,6 +707,7 @@ impl App {
             doctor: None,
             scan_at: None,
             scan_lines: Vec::new(),
+            agent_summary: Vec::new(),
             diagnostic_view: DiagnosticView::default(),
             metrics: Metrics::default(),
             history: VecDeque::new(),
@@ -1084,6 +1086,9 @@ fn refresh(
     });
     let metrics = Metrics::from_diagnostics(doctor.available, &doctor.diagnostics);
     app.diagnostic_view = DiagnosticView::parse(&doctor.diagnostics);
+    if app.overlay == Overlay::Agents && fresh_scan && !app.demo {
+        app.agent_summary = crate::coverage::panel(&doctor.diagnostics);
+    }
     app.doctor = Some(doctor);
     app.metrics = metrics;
     record_sample(app, metrics);
@@ -4200,6 +4205,9 @@ fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             "AGENT PATH COVERAGE".to_owned(),
             theme.mint_bold(),
         )));
+        for line in &app.agent_summary {
+            lines.push(Line::styled(line.clone(), theme.text()));
+        }
         let grouped = app.doctor.as_ref().is_some_and(|d| {
             d.diagnostics
                 .iter()

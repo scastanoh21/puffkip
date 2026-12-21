@@ -23,7 +23,7 @@ Several coding agents on one laptop or server will happily start three type-chec
 
 ## Quickstart
 
-Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.15.0. Check the installed version before using features described here.
+Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.16.0. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -62,6 +62,25 @@ puffkip agent -- agy             # without Herdr
 ```
 
 Watch the queue with `puffkip top`. Press `?` for help.
+
+## Cover an agent
+
+```sh
+puffkip agents detect
+puffkip agents setup --scope project          # preview
+puffkip agents setup --scope project --yes
+source .puffkip/activate.sh
+puffkip agents check
+puffkip external --hours 24
+```
+
+Project setup installs shared user shims and a local activation script.
+Source it in a trusted checkout before starting an agent. The shell keeps
+that PATH until you change it or close the shell. For future interactive
+shells use `--scope global --shell zsh` or `--shell bash`. Manual mode prints
+recipes. Use `agents repair` with the same scope to preview missing-file
+repairs. Existing sessions keep their environment. See the [integration
+guide](docs/INTEGRATIONS.md) for Orca and Herdr.
 
 ## Core concepts
 

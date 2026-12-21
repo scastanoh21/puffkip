@@ -51,7 +51,18 @@ pub(crate) fn lock(dir: &Path) -> io::Result<File> {
     Ok(lock)
 }
 pub fn bind(dir: &Path) -> io::Result<(File, UnixListener)> {
-    let lock = lock(dir)?;
+    // A concurrent fork can briefly retain the previous daemon's descriptor
+    // until exec. Never touch the socket until we hold the exclusive lock.
+    let mut retries = 10;
+    let lock = loop {
+        match lock(dir) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && retries > 0 => {
+                retries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => break result?,
+        }
+    };
     let socket = dir.join("socket");
     match socket.symlink_metadata() {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,

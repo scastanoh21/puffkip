@@ -529,3 +529,10 @@ actual incidents CLI and keeps the observer alive through systemd cleanup.
 Review changes cover nonoverlapping reclaimable pages, retained p90 floors,
 removed cgroups, incremental bounded IPC frames, tool coverage compatibility,
 MCP agent filtering and fresh dashboard vitals between process scans.
+
+The reviewed 0.15.0 commit passed 783 Rust tests plus the bounded queue
+test, CI 50703468291 and packages 50703469868. Both hosts repeated all
+eight isolated fixtures. The 128 MiB control and OOM checks also passed on
+Linux after review. One macOS release runner encountered a transient
+WouldBlock during synthetic restart. Five concurrent restart cases passed
+five iterations locally with the bounded lock retry in the next candidate.

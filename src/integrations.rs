@@ -35,6 +35,21 @@ case ":${PATH-}:" in
 esac
 # puffkip shims end
 "#;
+const ACTIVATE: &str = r#"# Managed by Puffkip. Source this file from bash or zsh in this project:
+#   source .puffkip/activate.sh
+if _puffkip_shims=$(puffkip shims path 2>/dev/null) && [ -n "$_puffkip_shims" ]; then
+  case ":${PATH-}:" in
+    ":$_puffkip_shims:"*) ;;
+    *) export PATH="$_puffkip_shims${PATH:+:$PATH}" ;;
+  esac
+else
+  printf '%s\n' 'puffkip: could not verify the managed shim path' >&2
+fi
+unset _puffkip_shims
+"#;
+const ACTIVATE_PATH: &str = ".puffkip/activate.sh";
+const MARKER_PATH: &str = ".puffkip/managed-activation-v1";
+const MARKER: &str = "puffkip managed project activation v1\n";
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 pub enum Client {
@@ -80,7 +95,7 @@ pub enum Command {
     },
     Disable(Selection),
 }
-#[derive(ValueEnum, Clone, Copy, Debug)]
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     /// pnpm, cargo, tsc, vite, vitest, docker and docker-compose.
     Standard,
@@ -984,6 +999,196 @@ pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
         };
     plan.finish(apply && !options.dry_run, json)
 }
+fn profile_name(profile: Profile) -> &'static str {
+    if profile == Profile::Standard {
+        "standard"
+    } else {
+        "extended"
+    }
+}
+fn profile_tools(profile: Profile) -> &'static [&'static str] {
+    if profile == Profile::Standard {
+        shims::STANDARD
+    } else {
+        shims::MANAGED
+    }
+}
+fn project_files(plan: &mut Plan, cwd: &Path, repair: bool) -> io::Result<()> {
+    let script = cwd.join(ACTIVATE_PATH);
+    let marker = cwd.join(MARKER_PATH);
+    let current_script = changes::read(&script)?;
+    let current_marker = changes::read(&marker)?;
+    let script_file = Node::File(ACTIVATE.as_bytes().to_vec());
+    let marker_file = Node::File(MARKER.as_bytes().to_vec());
+    let script_exact = current_script == script_file;
+    let marker_exact = current_marker == marker_file;
+    if repair {
+        if marker_exact && current_script == Node::Missing {
+            plan.changes.push(Change {
+                path: script,
+                before: Node::Missing,
+                after: script_file,
+            });
+            plan.notes
+                .push(format!("Restore project activation {ACTIVATE_PATH}"));
+            return Ok(());
+        }
+        if marker_exact && script_exact {
+            return Ok(());
+        }
+        if current_marker == Node::Missing && current_script == Node::Missing {
+            return Ok(());
+        }
+        return Err(io::Error::other(format!(
+            "project activation marker or script is not managed or differs, preserving existing {ACTIVATE_PATH} and {MARKER_PATH}"
+        )));
+    }
+    if current_script == Node::Missing && current_marker == Node::Missing {
+        plan.changes.push(Change {
+            path: marker,
+            before: Node::Missing,
+            after: marker_file,
+        });
+        plan.changes.push(Change {
+            path: script,
+            before: Node::Missing,
+            after: script_file,
+        });
+        plan.notes
+            .push(format!("Enable project marker {MARKER_PATH}"));
+        plan.notes
+            .push(format!("Enable project activation {ACTIVATE_PATH}"));
+        return Ok(());
+    }
+    if script_exact && marker_exact {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "project activation is partial or differs, preserving existing {ACTIVATE_PATH} and {MARKER_PATH}"
+    )))
+}
+fn manual_recipes(profile: Profile) -> Vec<String> {
+    let p = profile_name(profile);
+    let mut recipes = vec![
+        "puffkip agent -- <agent>".into(),
+        "puffkip herdr run -- <agent>".into(),
+        "puffkip shims exec -- <command>".into(),
+        "export PATH=\"$(puffkip shims path)${PATH:+:$PATH}\"".into(),
+    ];
+    for shell in ["bash", "zsh"] {
+        recipes.push(format!("puffkip shims enable {p} --shell {shell} --yes"));
+    }
+    recipes
+}
+fn validate_agents_scope(scope: &str, shell: Option<&str>) -> io::Result<()> {
+    if scope == "global" && !matches!(shell, Some("bash" | "zsh")) {
+        return Err(io::Error::other(
+            "global scope requires --shell bash or zsh",
+        ));
+    }
+    Ok(())
+}
+fn manual_agents(profile: Profile, json: bool) -> io::Result<i32> {
+    let recipes = manual_recipes(profile);
+    if json {
+        println!(
+            "{}",
+            json!({"applied":false,"scope":"manual","profile":profile_name(profile),"changes":[],"recipes":recipes})
+        );
+    } else {
+        println!(
+            "Manual agent setup · no files changed\n{}",
+            recipes.join("\n")
+        );
+    }
+    Ok(0)
+}
+fn agents_configure(
+    mut plan: Plan,
+    scope: &str,
+    shell: Option<&str>,
+    profile: Profile,
+    repair: bool,
+    cwd: Option<&Path>,
+) -> io::Result<Plan> {
+    let shell_key = shell.map(|s| format!("path.{s}"));
+    if repair {
+        let keys = plan.manifest.entries.keys().cloned().collect::<Vec<_>>();
+        for key in keys {
+            let relevant = key.starts_with("shim.")
+                || (scope == "global" && shell_key.as_deref() == Some(key.as_str()));
+            if relevant {
+                plan.change(&key, true, false, None)?;
+            }
+        }
+    } else {
+        for &tool in profile_tools(profile) {
+            plan.change(&format!("shim.{tool}"), true, false, None)?;
+        }
+        if let Some(key) = &shell_key {
+            plan.change(key, true, false, None)?;
+        }
+    }
+    if scope == "project"
+        && let Some(cwd) = cwd
+    {
+        project_files(&mut plan, cwd, repair)?;
+    }
+    if plan.notes.is_empty() {
+        plan.notes.push("No changes".into());
+    }
+    let home = plan.home.display().to_string();
+    for note in &mut plan.notes {
+        *note = note.replace(&home, "~");
+    }
+    let mut notes = if scope == "project" {
+        vec![
+            format!(
+                "Disclosure · project scope uses shared managed shim links in ~/{DIR} · other projects and shells share them"
+            ),
+            "Disclosure · project scope leaves shell rc files, MCP registrations and instruction files unchanged".into(),
+            "Activation · source .puffkip/activate.sh from bash or zsh in this project; it prepends only the path verified by 'puffkip shims path' and is safe to source repeatedly".into(),
+        ]
+    } else {
+        let mut lines = vec![format!(
+            "Disclosure · global scope changes only managed shims and the ~/.{}rc PATH block · no instruction or MCP entries are changed",
+            shell.unwrap_or("selected")
+        )];
+        if profile == Profile::Standard {
+            lines.push("Disclosure · standard profile adds Standard shims and keeps any broader managed profile in place".into());
+        }
+        lines
+    };
+    if repair {
+        notes.push("Repair · restores missing managed entries only; edited, differing or unowned files are never overwritten".into());
+    }
+    notes.append(&mut plan.notes);
+    plan.notes = notes;
+    Ok(plan)
+}
+pub(crate) fn agents_plan(
+    scope: &str,
+    shell: Option<&str>,
+    profile: Profile,
+    apply: bool,
+    json: bool,
+    repair: bool,
+) -> io::Result<i32> {
+    if scope == "manual" {
+        return manual_agents(profile, json);
+    }
+    if !matches!(scope, "global" | "project") {
+        return Err(io::Error::other("expected scope manual, global or project"));
+    }
+    validate_agents_scope(scope, shell)?;
+    if apply {
+        crate::onboard::require_single()?;
+    }
+    let plan = Plan::open()?;
+    let cwd = (scope == "project").then(env::current_dir).transpose()?;
+    let plan = agents_configure(plan, scope, shell, profile, repair, cwd.as_deref())?;
+    plan.finish(apply, json)
+}
 pub fn repair(apply: bool, json: bool) -> io::Result<i32> {
     if apply {
         crate::onboard::require_single()?;
@@ -1006,4 +1211,313 @@ pub fn cleanup(apply: bool) -> io::Result<()> {
     }
     plan.finish(apply, false)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn plan_for(home: &Path, exe: &Path, manifest: Manifest, state: Node) -> Plan {
+        let mut targets = BTreeMap::new();
+        for &tool in shims::MANAGED {
+            let path = home.join(DIR).join(tool);
+            targets.insert(
+                format!("shim.{tool}"),
+                Target {
+                    path,
+                    kind: Kind::Link(exe.to_path_buf()),
+                },
+            );
+        }
+        for shell in ["bash", "zsh"] {
+            let path = home.join(format!(".{shell}rc"));
+            targets.insert(
+                format!("path.{shell}"),
+                Target {
+                    path,
+                    kind: Kind::Block(PATH_BLOCK),
+                },
+            );
+        }
+        Plan {
+            _lock: File::open(home).unwrap(),
+            home: home.to_path_buf(),
+            exe: exe.to_path_buf(),
+            targets,
+            clients: vec![],
+            inactive: false,
+            state,
+            manifest,
+            changes: vec![],
+            notes: vec![],
+        }
+    }
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, cwd) = (dir.path().join("home"), dir.path().join("project"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let exe = dir.path().join("puffkip");
+        std::fs::write(&exe, b"synthetic").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, home, cwd, exe)
+    }
+    fn empty_manifest() -> Manifest {
+        Manifest {
+            version: 1,
+            entries: BTreeMap::new(),
+        }
+    }
+    fn loaded_plan(home: &Path, exe: &Path) -> Plan {
+        let state = changes::read(&home.join(STATE)).unwrap();
+        let manifest: Manifest = serde_json::from_str(text(&state).unwrap()).unwrap();
+        plan_for(home, exe, manifest, state)
+    }
+    #[test]
+    fn manual_recipes_and_global_shell_validation_are_explicit() {
+        let recipes = manual_recipes(Profile::Standard);
+        assert!(
+            recipes
+                .iter()
+                .any(|r| r.contains("puffkip agent -- <agent>"))
+        );
+        assert!(recipes.iter().any(|r| r.contains("puffkip shims path")));
+        assert!(ACTIVATE.contains("\":$_puffkip_shims:\"*) ;;"));
+        assert!(!ACTIVATE.contains("*\":$_puffkip_shims:\"*"));
+        assert!(validate_agents_scope("global", None).is_err());
+        assert!(validate_agents_scope("global", Some("fish")).is_err());
+        assert!(validate_agents_scope("global", Some("zsh")).is_ok());
+        assert!(validate_agents_scope("project", None).is_ok());
+        assert!(agents_plan("other", None, Profile::Standard, false, true, false).is_err());
+    }
+    #[test]
+    fn project_setup_writes_shared_links_and_marker_without_rc_or_global_state_paths() {
+        let (_dir, home, cwd, exe) = fixture();
+        let mut manifest = empty_manifest();
+        manifest.entries.insert(
+            "shim.node".into(),
+            Record {
+                path: home.join(DIR).join("node"),
+                hash: "keep".into(),
+                created: false,
+                newline: false,
+                host: None,
+            },
+        );
+        let plan = plan_for(&home, &exe, manifest, Node::Missing);
+        let plan =
+            agents_configure(plan, "project", None, Profile::Standard, false, Some(&cwd)).unwrap();
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("shared managed shim links"))
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|n| n.contains(&home.display().to_string()))
+        );
+        assert!(plan.manifest.entries.contains_key("shim.node"));
+        assert!(
+            !plan
+                .manifest
+                .entries
+                .keys()
+                .any(|k| k.starts_with("project."))
+        );
+        plan.finish(true, true).unwrap();
+        assert!(
+            std::fs::symlink_metadata(home.join(DIR).join("pnpm"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!home.join(DIR).join("rustc").exists());
+        assert_eq!(
+            std::fs::read_to_string(cwd.join(ACTIVATE_PATH)).unwrap(),
+            ACTIVATE
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join(MARKER_PATH)).unwrap(),
+            MARKER
+        );
+        assert!(
+            ACTIVATE.contains("source .puffkip/activate.sh")
+                && ACTIVATE.contains("puffkip shims path")
+        );
+        assert!(!home.join(".zshrc").exists() && !home.join(".bashrc").exists());
+        let state = std::fs::read_to_string(home.join(STATE)).unwrap();
+        assert!(state.contains("shim.node"));
+        assert!(
+            !state.contains("activate")
+                && !state.contains("project.")
+                && !state.contains(&cwd.display().to_string())
+        );
+    }
+    #[test]
+    fn global_setup_only_manages_selected_shell_and_shims() {
+        let (_dir, home, _cwd, exe) = fixture();
+        std::fs::write(home.join(".zshrc"), "KEEP=1\n").unwrap();
+        let plan = plan_for(&home, &exe, empty_manifest(), Node::Missing);
+        let plan =
+            agents_configure(plan, "global", Some("zsh"), Profile::Standard, false, None).unwrap();
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("keeps any broader managed profile"))
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|n| n.contains(&home.display().to_string()))
+        );
+        assert!(plan.notes.iter().any(|n| n.contains("~/.zshrc")));
+        plan.finish(true, true).unwrap();
+        let rc = std::fs::read_to_string(home.join(".zshrc")).unwrap();
+        assert!(rc.starts_with("KEEP=1\n") && rc.contains("# puffkip shims begin"));
+        assert!(!home.join(".bashrc").exists());
+        assert!(
+            std::fs::symlink_metadata(home.join(DIR).join("pnpm"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let state = std::fs::read_to_string(home.join(STATE)).unwrap();
+        assert!(!state.contains("instructions") && !state.contains(".mcp"));
+    }
+    #[test]
+    fn project_refuses_unowned_differing_and_symlink_activation_and_marker() {
+        let (_dir, home, cwd, exe) = fixture();
+        let activate = cwd.join(ACTIVATE_PATH);
+        let marker = cwd.join(MARKER_PATH);
+        std::fs::create_dir_all(activate.parent().unwrap()).unwrap();
+        std::fs::write(&activate, "user owned\n").unwrap();
+        let plan = plan_for(&home, &exe, empty_manifest(), Node::Missing);
+        assert!(
+            agents_configure(plan, "project", None, Profile::Standard, false, Some(&cwd)).is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&activate).unwrap(), "user owned\n");
+        assert!(!marker.exists() && !home.join(DIR).join("pnpm").exists());
+        std::fs::remove_file(&activate).unwrap();
+        std::fs::write(cwd.join("target"), "outside\n").unwrap();
+        symlink("target", &activate).unwrap();
+        let plan = plan_for(&home, &exe, empty_manifest(), Node::Missing);
+        assert!(
+            agents_configure(plan, "project", None, Profile::Standard, false, Some(&cwd)).is_err()
+        );
+        assert!(
+            std::fs::symlink_metadata(&activate)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!marker.exists() && !home.join(DIR).join("pnpm").exists());
+        std::fs::remove_file(&activate).unwrap();
+        std::fs::write(&marker, "foreign marker\n").unwrap();
+        let plan = plan_for(&home, &exe, empty_manifest(), Node::Missing);
+        assert!(
+            agents_configure(plan, "project", None, Profile::Standard, false, Some(&cwd)).is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "foreign marker\n"
+        );
+        assert!(!activate.exists() && !home.join(DIR).join("pnpm").exists());
+        std::fs::write(&marker, MARKER).unwrap();
+        let plan = plan_for(&home, &exe, empty_manifest(), Node::Missing);
+        assert!(
+            agents_configure(plan, "project", None, Profile::Standard, false, Some(&cwd)).is_err()
+        );
+        assert!(!activate.exists());
+    }
+    #[test]
+    fn repair_restores_missing_script_only_with_exact_marker_and_preserves_foreign_files() {
+        let (_dir, home, cwd, exe) = fixture();
+        let plan = plan_for(&home, &exe, empty_manifest(), Node::Missing);
+        agents_configure(plan, "project", None, Profile::Standard, false, Some(&cwd))
+            .unwrap()
+            .finish(true, true)
+            .unwrap();
+        let marker = cwd.join(MARKER_PATH);
+        let script = cwd.join(ACTIVATE_PATH);
+        std::fs::remove_file(home.join(DIR).join("pnpm")).unwrap();
+        std::fs::remove_file(&script).unwrap();
+        let plan = agents_configure(
+            loaded_plan(&home, &exe),
+            "project",
+            None,
+            Profile::Standard,
+            false,
+            Some(&cwd),
+        );
+        assert!(plan.is_err() && !script.exists());
+        let plan = agents_configure(
+            loaded_plan(&home, &exe),
+            "project",
+            None,
+            Profile::Extended,
+            true,
+            Some(&cwd),
+        )
+        .unwrap();
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("missing managed entries only"))
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("Restore project activation"))
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|n| n.contains(&home.display().to_string()))
+        );
+        plan.finish(true, true).unwrap();
+        assert!(
+            std::fs::symlink_metadata(home.join(DIR).join("pnpm"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), ACTIVATE);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), MARKER);
+        assert!(!home.join(DIR).join("rustc").exists());
+        std::fs::write(&marker, "foreign marker\n").unwrap();
+        std::fs::remove_file(&script).unwrap();
+        assert!(
+            agents_configure(
+                loaded_plan(&home, &exe),
+                "project",
+                None,
+                Profile::Standard,
+                true,
+                Some(&cwd)
+            )
+            .is_err()
+        );
+        assert!(
+            !script.exists() && std::fs::read_to_string(&marker).unwrap() == "foreign marker\n"
+        );
+        std::fs::write(&marker, MARKER).unwrap();
+        std::fs::write(&script, "user edit\n").unwrap();
+        assert!(
+            agents_configure(
+                loaded_plan(&home, &exe),
+                "project",
+                None,
+                Profile::Standard,
+                true,
+                Some(&cwd)
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "user edit\n");
+    }
 }

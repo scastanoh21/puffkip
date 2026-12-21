@@ -349,3 +349,36 @@ tracked block, for example `puffkip shims enable standard --shell bash`
 to preview and add `--yes` after review. Launch a new session and check
 `puffkip doctor`. Already running agents keep their inherited environment.
 Use explicit `puffkip run --` for commands invoked by absolute path.
+
+## Agent coverage
+
+Run `puffkip agents detect --json` on each execution host. It checks known
+config locations and executable names without invoking clients. MCP access
+is independent. Preview `puffkip agents setup` with one scope.
+
+* Manual (default) prints invocation recipes and writes nothing.
+* Project creates shared user shims plus `.puffkip/activate.sh` and its marker
+  in the current directory. Source the reviewed file in a trusted project.
+  Remove these two local files to retire activation. Other projects may
+  still use the shared links.
+* Global requires `--shell bash` or `--shell zsh`. It adds a managed PATH
+  block to the selected rc file. Only new shells read it automatically.
+
+Use `--yes` after preview. Extended is the default profile. Standard keeps
+existing extended entries. Repair targets managed entries only. These
+operations leave MCP, client instructions and existing sessions unchanged.
+For Herdr use `puffkip herdr run -- claude`. In Orca set the local launcher
+PATH with the directory from `puffkip shims path` first, or start a CLI
+through `puffkip agent -- codex`. Check again from that environment.
+
+In `puffkip top` press `e`, or run `puffkip agents check --json`. Live
+counts are processes. PATH percentage uses all observed processes, including
+unknowns in the denominator. Jobs counts attributed started executions in
+retained history. Sessions counts distinct available session digests per
+group. These are separate observations. A past execution does not establish
+coverage for a current process. Missing launchers remain unknown.
+
+`puffkip external --hours 24 --json` shows up to eight recent confirmations
+from a 512-entry local ledger. Each records a timestamp, agent and tool
+categories and an optional RSS sample. A gap in observation or a restart
+can split a long build into multiple incidents. No process is stopped.

@@ -134,8 +134,8 @@ mod tests {
         fs::remove_file(root.join((daemon + 2).to_string()).join("cmdline")).unwrap();
         let (rows, partial) = scan(root).unwrap();
         assert!(partial);
-        let (seen, covered) = super::super::Scan(rows, partial).root(&[]);
-        assert!(covered && seen.is_none());
+        let (seen, covered) = super::super::Scan(rows, partial).outside(&[]);
+        assert!(covered && seen.is_empty());
     }
     #[test]
     fn concurrent_escapes_and_managed_subtrees() {

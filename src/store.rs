@@ -362,6 +362,13 @@ impl State {
             .as_ref()
             .ok_or_else(|| io::Error::other("read-only state"))
     }
+    pub(crate) fn record_external(&self, build: &crate::observation::Outside) {
+        if let Ok(c) = self.conn()
+            && crate::external::record(c, build.agent, &build.profile, build.rss).is_err()
+        {
+            eprintln!("puffkip: external history unavailable");
+        }
+    }
     pub fn save(&self) -> io::Result<()> {
         self.save_work(None, None)
     }

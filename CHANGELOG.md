@@ -2,6 +2,13 @@
 
 User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
 
+## 0.16.0 · 2026-12-20
+
+* Detect agents, preview launcher setup and repair missing managed files in manual, project or global workflows (R44).
+* Inspect PATH, launcher, attributed executions and distinct session counts with `agents check` or the Agents panel (R45).
+* Review confirmed outside builds and memory snapshots with `external`. Observe records local evidence. Guard also holds new grants (R46).
+* Allow up to 100 ms for a previous daemon lock to clear during restart. Exclusive ownership is still required.
+
 ## 0.15.0 · 2026-12-20
 
 ### Recovery, sizing and integration (R36–R43)

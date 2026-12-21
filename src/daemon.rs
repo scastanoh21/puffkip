@@ -1052,10 +1052,7 @@ fn serve_inner(
             }
             queue.update_cpu(now);
             queue.reconcile()?;
-            if queue.protection.enabled()
-                && monitor.native()
-                && std::env::var_os("PUFFKIP_NO_PROCESS_SCAN").is_none()
-            {
+            if monitor.native() && std::env::var_os("PUFFKIP_NO_PROCESS_SCAN").is_none() {
                 let roots = queue
                     .state
                     .jobs
@@ -1069,7 +1066,9 @@ fn serve_inner(
                             .map(|l| l.leader.clone())
                     })
                     .collect();
-                queue.protection.poll(now, roots);
+                queue
+                    .protection
+                    .poll(now, roots, |build| queue.state.record_external(build));
             }
             last = now;
         }

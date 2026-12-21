@@ -64,6 +64,7 @@ pub(crate) struct Protection {
     pending: Option<Pending>,
     next: u64,
     tracked: Vec<Identity>,
+    outside: Vec<(Identity, u64, bool)>,
     evidence: Option<&'static str>,
     last_key: Option<Key>,
 }
@@ -94,7 +95,7 @@ impl Protection {
         self.mode == Mode::Guard
     }
     pub fn reason(&self) -> Option<&'static str> {
-        self.guard.reason()
+        self.enabled().then(|| self.guard.reason()).flatten()
     }
     pub fn control(&mut self, cmd: Command, now: u64) -> io::Result<serde_json::Value> {
         if let Command::Set { mode, yes } = cmd {
@@ -210,10 +211,39 @@ impl Protection {
         }
         self.guard.external(now, sample);
     }
-    pub fn poll(&mut self, now: u64, roots: Option<Vec<Identity>>) {
-        if !self.enabled() {
-            return;
+    // Per-root confirmation prevents repeated samples from inflating history.
+    // Identities remain in memory. An unavailable scan never proves departure.
+    fn confirmed(
+        &mut self,
+        now: u64,
+        rows: &[observation::Outside],
+        mut record: impl FnMut(&observation::Outside),
+    ) {
+        let mut next = Vec::new();
+        for row in rows {
+            let previous = self
+                .outside
+                .iter()
+                .find(|(id, _, _)| identity::same_process(id, &row.id));
+            let (start, done) = match previous {
+                Some((_, _, true)) => (now, true),
+                Some((_, at, false)) if (1000..=4000).contains(&now.saturating_sub(*at)) => {
+                    record(row);
+                    (now, true)
+                }
+                Some((_, at, false)) if now >= *at && now - *at < 1000 => (*at, false),
+                _ => (now, false),
+            };
+            next.push((row.id.clone(), start, done));
         }
+        self.outside = next;
+    }
+    pub fn poll(
+        &mut self,
+        now: u64,
+        roots: Option<Vec<Identity>>,
+        record: impl FnMut(&observation::Outside),
+    ) {
         if let Some(p) = self.pending.take() {
             if !p.handle.is_finished() {
                 self.pending = Some(p);
@@ -225,7 +255,9 @@ impl Protection {
                 && roots.as_ref() == Some(&p.roots)
                 && now.saturating_sub(p.start) <= 1500
             {
-                let (seen, covered) = rows.root(&p.roots);
+                let (builds, covered) = rows.outside(&p.roots);
+                self.confirmed(now, &builds, record);
+                let seen = builds.first().map(|b| b.id.clone());
                 let missing = !covered && seen.is_none();
                 self.observe(now, seen, covered, identity::inspect);
                 if missing {
@@ -275,8 +307,28 @@ mod tests {
         }
     }
     #[test]
-    fn partial_scan_needs_positive_direct_departure_and_continuous_calm() {
+    fn observe_records_once_per_identity_without_closing_admission() {
         let mut p = Protection::default();
+        let mut count = 0;
+        for (now, start) in [(0, 1), (2000, 1), (4000, 1), (6000, 2), (8000, 2)] {
+            let build = observation::Outside {
+                id: root(start),
+                profile: "cargo".into(),
+                agent: "codex",
+                rss: Some(1024),
+            };
+            p.confirmed(now, &[build], |_| count += 1);
+            p.observe(now, Some(root(start)), true, |_| Ok(None));
+            assert_eq!(p.reason(), None);
+        }
+        assert_eq!(count, 2);
+    }
+    #[test]
+    fn partial_scan_needs_positive_direct_departure_and_continuous_calm() {
+        let mut p = Protection {
+            mode: Mode::Guard,
+            ..Default::default()
+        };
         for ms in [0, 2000] {
             p.observe(ms, Some(root(7)), true, |_| unreachable!());
         }
@@ -301,7 +353,10 @@ mod tests {
     }
     #[test]
     fn second_build_keeps_gate_closed_and_frequent_queries_do_not_extend_calm() {
-        let mut p = Protection::default();
+        let mut p = Protection {
+            mode: Mode::Guard,
+            ..Default::default()
+        };
         let mut second = root(8);
         second.pid += 1;
         for tick in 0..=140 {
@@ -324,7 +379,10 @@ mod tests {
     }
     #[test]
     fn absent_and_reused_processes_do_not_impersonate_a_confirmed_root() {
-        let mut p = Protection::default();
+        let mut p = Protection {
+            mode: Mode::Guard,
+            ..Default::default()
+        };
         p.observe(0, Some(root(1)), true, |_| unreachable!());
         let mut other = root(1);
         other.boot = "other".into();

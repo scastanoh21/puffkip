@@ -41,7 +41,7 @@ python3 -B scripts/formula.py "$ARCHIVE" "$OUTPUT_DIR/puffkip.rb"
 
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.15.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.16.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -498,7 +498,7 @@ For an isolated native smoke test, run `python3 -B scripts/test_fairness.py PATH
 
 ## Local prevention
 
-The default is observation on demand. Check `puffkip doctor` and the dashboard's `e` view for external builds and agent PATH coverage. Let existing work finish. Check the actual child shell with `command -v pnpm` before starting more work. For new agents use `puffkip agent -- agy` or `puffkip herdr run -- claude` with Standard shims enabled. An unknown scan cannot establish that the host is clear.
+Observe mode records confirmed trees locally without gating admission. Set PUFFKIP_NO_PROCESS_SCAN=1 in the daemon environment to disable scanning. Check `puffkip doctor` and the dashboard's `e` view for external builds and agent PATH coverage. Let existing work finish. Check the actual child shell with `command -v pnpm` before starting more work. For new agents use `puffkip agent -- agy` or `puffkip herdr run -- claude` with Standard shims enabled. An unknown scan cannot establish that the host is clear.
 
 The local daemon applies the selected mode immediately. Only the guard preference persists in `prevention.json`. Commands require a running 0.8 daemon.
 
@@ -509,7 +509,7 @@ puffkip plan -- pnpm typecheck
 puffkip why JOB_ID --json
 ```
 
-* Guard mode samples same-user processes about every two seconds with one background scan at a time. Each pass has a 4096-entry and 350 ms collection budget. Puffkip excludes known launcher binaries and managed descendants. Two observations of the same external build root one to four seconds apart pause new grants. Short bursts, escaped groups and inaccessible processes can escape classification.
+* Both modes sample same-user processes about every two seconds with one background scan at a time. Each pass has a 4096-entry and 350 ms collection budget. Puffkip excludes known launcher binaries and managed descendants. Two observations of the same external build root one to four seconds apart create a local incident. Guard also pauses new grants. Host available memory already reflects external usage, so Puffkip avoids subtracting RSS twice. Short bursts, escaped groups and inaccessible processes can escape classification.
 * External recovery requires ten seconds of valid observations without a detected build, at most four seconds apart. A partial scan can count when the daemon itself is visible and the scanner directly confirms each tracked root has disappeared or changed identity using boot, PID and start time. If identity checks fail, the daemon keeps the root and interrupts recovery. `no_match_in_scope` describes the observed scope only. A second external build keeps the gate closed. A scan failure, changing managed roots or a stale result interrupts calm. Check for `tracked_alive` when a previously seen process survives, or `identity_unavailable` when a direct check fails. `scan_failed`, `scan_stale`, `scope_unavailable` and `managed_roots_changed` indicate insufficient scan evidence. Polling status does not advance the clock used for recovery.
 * Five seconds of CPU at or above 90% or closed memory pressure activates the additional pressure gate. Ten seconds of CPU at or below 65% with open memory and no gap over 1.5 seconds clear it. Existing memory, swap, optional adaptive CPU and drain checks remain independent. Check `blocked`, `external_evidence` and `calm_ms` in prevention status. The calm counter advances only on observed readings.
 * Two completed ordinary failures with codes 1–124 within 60 seconds or one confirmed scope OOM impose a 30-second cooldown on that command identity. The private key hashes the working directory, executable, arguments and workload mode. Only the digest crosses local IPC. Up to 128 failure records live in memory. Executable spellings and arguments matter. Older clients without a key cannot participate in identity matching. A successful completion clears pending failure history. Signals, unconfirmed exits and launch errors never imply OOM.

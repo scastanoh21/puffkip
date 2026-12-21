@@ -1,5 +1,5 @@
 //! Local, advisory process observations. Never persist or export command lines,
-//! environments or process identities. Only the opt-in guard uses repeated observations.
+//! environments or process identities. Only the opt-in guard can pause admission.
 use crate::{
     adapters,
     calibration::Profile,
@@ -1333,6 +1333,12 @@ fn summarize(rows: Vec<Process>, managed: &[Identity], partial: bool) -> Vec<Str
     analyze(rows, managed, partial).0
 }
 pub(crate) struct Scan(Vec<Process>, bool);
+struct AgentCoverage {
+    path: &'static str,
+    herdr: &'static str,
+    processes: u32,
+}
+
 pub(crate) fn scan() -> Option<Scan> {
     #[cfg(target_os = "linux")]
     let (rows, partial) = linux::scan(Path::new("/proc")).ok()?;
@@ -1340,19 +1346,19 @@ pub(crate) fn scan() -> Option<Scan> {
     let (rows, partial) = macos::scan().ok()?;
     Some(Scan(rows, partial))
 }
+pub(crate) struct Outside {
+    pub id: Identity,
+    pub agent: &'static str,
+    pub profile: String,
+    pub rss: Option<u64>,
+}
 impl Scan {
-    pub(crate) fn root(self, managed: &[Identity]) -> (Option<Identity>, bool) {
+    pub(crate) fn outside(self, managed: &[Identity]) -> (Vec<Outside>, bool) {
         let covered = self.0.iter().any(|r| r.id.pid == std::process::id());
-        let (_, id) = analyze(self.0, managed, self.1);
-        (id, covered)
+        let (_, builds) = analyze(self.0, managed, self.1);
+        (builds, covered)
     }
 }
-struct AgentCoverage {
-    path: &'static str,
-    herdr: &'static str,
-    processes: u32,
-}
-
 #[derive(Default)]
 struct CoverageCounts {
     covered: usize,
@@ -1511,7 +1517,7 @@ fn analyze(
     rows: Vec<Process>,
     managed: &[Identity],
     mut partial: bool,
-) -> (Vec<String>, Option<Identity>) {
+) -> (Vec<String>, Vec<Outside>) {
     let rows: BTreeMap<_, _> = rows.into_iter().map(|p| (p.id.pid, p)).collect();
     let mut agents = Vec::new();
     let mut builds = BTreeMap::new();
@@ -1697,11 +1703,18 @@ fn analyze(
             ));
         }
     }
-    let root = builds
-        .keys()
-        .next()
-        .and_then(|pid| rows.get(pid))
-        .map(|r| r.id.clone());
+    let outside = builds
+        .iter()
+        .take(64)
+        .filter_map(|(pid, (profile, agent, rss))| {
+            Some(Outside {
+                id: rows.get(pid)?.id.clone(),
+                agent,
+                profile: format!("{profile:?}").to_lowercase(),
+                rss: *rss,
+            })
+        })
+        .collect();
     if !builds.is_empty() {
         out.push("external_action=Check child PATH and start new agents with puffkip agent or puffkip herdr run. Let existing work finish.".into());
     }
@@ -1844,7 +1857,7 @@ fn analyze(
             agents.len()
         ));
     }
-    (out, root)
+    (out, outside)
 }
 
 /// Only redacted counts and fixed guidance are exposed to agents.

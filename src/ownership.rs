@@ -316,7 +316,7 @@ mod tests {
             .join(".local")
             .join("opt")
             .join(SLUG)
-            .join(format!("{SLUG}-0.15.0-{}", digest(bytes)));
+            .join(format!("{SLUG}-0.16.0-{}", digest(bytes)));
         write_executable(&target, bytes)?;
         let entry = home.join(".local").join("bin").join(SLUG);
         fs::create_dir_all(entry.parent().expect("release parent"))?;
@@ -405,7 +405,7 @@ mod tests {
     fn forged_release_digest_is_not_release() -> io::Result<()> {
         let home = home_with_space();
         let root = home.path().join(".local").join("opt").join(SLUG);
-        let target = root.join(format!("{SLUG}-0.15.0-{}", "0".repeat(64)));
+        let target = root.join(format!("{SLUG}-0.16.0-{}", "0".repeat(64)));
         write_executable(&target, b"real bytes")?;
         let entry = home.path().join(".local").join("bin").join(SLUG);
         fs::create_dir_all(entry.parent().expect("bin"))?;
