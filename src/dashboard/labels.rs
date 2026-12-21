@@ -1,5 +1,5 @@
 //! Local presentation only. Never copy labels into a Job or a wire reply.
-use super::{Job, Span};
+use super::{Job, Phase, Span};
 use crate::{
     aliases, database as db,
     origin::{self, Origin},
@@ -7,9 +7,42 @@ use crate::{
 use clap::ValueEnum;
 use std::{collections::BTreeMap, io};
 
+type CacheKey = (String, Vec<(u64, String, Phase)>);
+
+#[derive(Default, Clone, Copy)]
+struct Times {
+    queued: Option<u64>,
+    started: Option<u64>,
+    ended: Option<u64>,
+}
+
+fn duration(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match h {
+        0 => format!("{m:02}:{s:02}"),
+        1..=999 => format!("{h}:{m:02}:{s:02}"),
+        _ => format!("{}d", h / 24),
+    }
+}
+impl Times {
+    fn elapsed(self, phase: &Phase, now: u64) -> Option<String> {
+        if self.ended.is_some() {
+            return None;
+        }
+        let from = match phase {
+            Phase::Running => self.started?,
+            Phase::Queued if self.started.is_none() => self.queued?,
+            _ => return None,
+        };
+        now.checked_sub(from).map(duration)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Labels {
-    key: (String, Vec<(u64, String)>),
+    key: CacheKey,
+    times: BTreeMap<u64, Times>,
     rows: BTreeMap<u64, Row>,
     names: BTreeMap<String, String>,
 }
@@ -24,6 +57,21 @@ pub(super) struct Row {
 }
 
 impl Labels {
+    pub fn elapsed(&self, job: &Job) -> Option<String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis();
+        self.times
+            .get(&job.ticket)?
+            .elapsed(&job.phase, now.try_into().ok()?)
+    }
+
+    pub fn waited(&self, job: &Job) -> Option<String> {
+        let t = self.times.get(&job.ticket)?;
+        Some(duration(t.started?.checked_sub(t.queued?)?))
+    }
+
     pub fn visible(&self) -> bool {
         !self.rows.is_empty()
     }
@@ -41,16 +89,24 @@ impl Labels {
             .map(|d| crate::checkout_names::labels(&d))
             .unwrap_or_default();
         // Origin and work class are immutable. Re-read only on a new set of
-        // visible tickets or a local name change, never for animation frames.
+        // visible tickets, a phase change or a local name change, never for animation frames.
         let key = (
             host.to_owned(),
-            jobs.iter().map(|j| (j.ticket, j.id.clone())).collect(),
+            jobs.iter()
+                .map(|j| (j.ticket, j.id.clone(), j.phase.clone()))
+                .collect(),
         );
         if self.key == key && self.names == names {
             return;
         }
-        *self = match load(host, jobs, &names) {
-            Ok(rows) => Self { key, rows, names },
+        let mut times = BTreeMap::new();
+        *self = match load(host, jobs, &names, &mut times) {
+            Ok(rows) => Self {
+                key,
+                rows,
+                names,
+                times,
+            },
             Err(_) => Self::default(),
         }
     }
@@ -60,6 +116,7 @@ fn load(
     host: &str,
     jobs: &[Job],
     names: &BTreeMap<String, String>,
+    times: &mut BTreeMap<u64, Times>,
 ) -> io::Result<BTreeMap<u64, Row>> {
     let mut c = db::reader()?;
     let tx = c.transaction().map_err(db::err)?;
@@ -69,13 +126,25 @@ fn load(
     if local != host {
         return Err(io::Error::other("host mismatch"));
     }
-    let mut query = tx
-        .prepare("SELECT attribution,work FROM jobs WHERE ticket=? AND json_extract(data,'$.id')=?")
+    let mut query = tx.prepare("SELECT attribution,work,queued_ms,started_ms,ended_ms FROM jobs LEFT JOIN timeline USING(ticket) WHERE ticket=? AND json_extract(data,'$.id')=?")
+        .or_else(|_| {
+            tx.prepare(
+                "SELECT attribution,work FROM jobs WHERE ticket=? AND json_extract(data,'$.id')=?",
+            )
+        })
         .map_err(db::err)?;
     let mut records = Vec::new();
     for job in jobs {
         let (raw, work): (Option<String>, Option<String>) = query
             .query_row(rusqlite::params![job.ticket, job.id], |r| {
+                times.insert(
+                    job.ticket,
+                    Times {
+                        queued: r.get(2).ok(),
+                        started: r.get(3).ok(),
+                        ended: r.get(4).ok(),
+                    },
+                );
                 Ok((r.get(0)?, r.get(1)?))
             })
             .map_err(db::err)?;
@@ -214,5 +283,30 @@ mod tests {
         for width in 0..20 {
             assert_eq!(Span::raw(column("東京 / app", width)).width(), width);
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    #[test]
+    fn elapsed_uses_phase_and_never_guesses_start() {
+        let mut t = Times {
+            queued: Some(1000),
+            ..Times::default()
+        };
+        assert_eq!(t.elapsed(&Phase::Queued, 66000).as_deref(), Some("01:05"));
+        assert_eq!(t.elapsed(&Phase::Running, 66000), None);
+        t.started = Some(66000);
+        assert_eq!(t.elapsed(&Phase::Queued, 67000), None);
+        assert_eq!(t.elapsed(&Phase::Running, 67000).as_deref(), Some("00:01"));
+        assert_eq!(
+            t.elapsed(&Phase::Running, 3667000).as_deref(),
+            Some("1:00:01")
+        );
+        assert_eq!(t.elapsed(&Phase::Running, 65000), None);
+        assert_eq!(t.elapsed(&Phase::Uncertain, 67000), None);
+        t.ended = Some(68000);
+        assert_eq!(t.elapsed(&Phase::Running, 69000), None);
     }
 }

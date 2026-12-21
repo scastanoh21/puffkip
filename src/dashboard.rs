@@ -3226,7 +3226,7 @@ fn job_header_line(theme: Theme, name_width: usize, labeled: bool) -> Line<'stat
             "Job"
         },
         "MiB",
-        "Status",
+        "Status/Time",
         ticket = TICKET_WIDTH,
         name = name_width,
         memory = MEMORY_WIDTH,
@@ -3250,9 +3250,21 @@ fn job_row_line(
     let row = labels.get(job.ticket);
     let text = row.map(|r| r.summary(name_width, &job.id));
     let id = labels::column(text.as_deref().unwrap_or(&job.id), name_width);
+    let display = match labels.elapsed(job) {
+        Some(clock) if clock.len() <= 5 => format!(
+            "{} {clock}",
+            if job.phase == Phase::Queued {
+                "Wait"
+            } else {
+                "Run"
+            }
+        ),
+        Some(clock) => format!("{} {clock}", phase_symbol(&job.phase)),
+        None => phase_display(&job.phase),
+    };
     let status = format!(
         "{:<width$}",
-        fit_chars(&phase_display(&job.phase), STATUS_WIDTH),
+        fit_chars(&display, STATUS_WIDTH),
         width = STATUS_WIDTH
     );
     let text = format!(" {ticket} {id} {mib} {status}");
@@ -3789,6 +3801,18 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
         lines.push(Line::from("Selected job is no longer listed."));
         return;
     };
+    if let Some(clock) = app.labels.elapsed(listed) {
+        let text = if listed.phase == Phase::Queued {
+            format!("Wait {clock}")
+        } else {
+            let wait = app
+                .labels
+                .waited(listed)
+                .unwrap_or_else(|| "unknown".into());
+            format!("Elapsed {clock}  ·  Wait {wait}")
+        };
+        lines.push(Line::styled(text, theme.mint_bold()));
+    }
     if let Some(row) = app.labels.get(listed.ticket) {
         lines.push(Line::styled(row.source.clone(), theme.cyan_bold()));
         lines.push(Line::from(format!(

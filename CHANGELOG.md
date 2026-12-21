@@ -2,6 +2,10 @@
 
 User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
 
+## Unreleased
+
+* R57 shows live run and queue durations in the job list. Selected running jobs also show their original queue wait.
+
 ## 0.20.0 · 2026-12-21
 
 * R53 adds verified agent launch recipes and `puffkip launcher AGENT` for executable-only profiles.

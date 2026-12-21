@@ -7,6 +7,7 @@ privacy canaries. No Cargo, SSH, live host state or unrelated process signals
 are used.
 """
 from pathlib import Path
+import re
 import argparse
 import json
 import subprocess as sp
@@ -165,6 +166,30 @@ def exercise(home, binary):
             assert app.proc.poll() is None
             app.send(b"q")
             app.finish()
+        # Default serial policy. Both clocks must tick in the same live list.
+        children = []
+        try:
+            for name in ("clock-a", "clock-b"):
+                children.append(sp.Popen(
+                    [binary, "run", "--id", name, "--mib", "1", "--", "/bin/sleep", "6"],
+                    cwd=cwd, env=submit_env, stdout=sp.DEVNULL, stderr=sp.PIPE))
+            with term.terminal(home, pty_env, ["top"], width=140, height=40) as app:
+                term.dashboard(app)
+                app.send(TAB)
+                app.until_screen(
+                    lambda t: re.search(r"Run 00:0[1-9]", t) and re.search(r"Wait 00:0[1-9]", t),
+                    "running and queued clocks", timeout=10)
+                app.send(b"q")
+                app.finish()
+            for proc in children:
+                _, err = proc.communicate(timeout=18)
+                assert proc.returncode == 0, err
+        finally:
+            for proc in children:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+
     print("Dashboard tabs, reverse Shift+Tab and performance utility/external JSON passed")
 
 
