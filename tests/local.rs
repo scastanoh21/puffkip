@@ -89,7 +89,7 @@ impl Host {
             worker: Some(worker),
         };
         let start = Instant::now();
-        while !host.dir.path().join("state.json").exists() {
+        while std::os::unix::net::UnixStream::connect(host.dir.path().join("socket")).is_err() {
             assert!(start.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(5));
         }
@@ -1681,6 +1681,12 @@ fn project_stats_explain_and_reduced_launch_match_the_current_root() {
     let selected = explain(&child);
     let reduced = 1024u64 << 20;
     assert_eq!(selected["automatic_bytes"], reduced);
+    let lock = root.join("Cargo.lock");
+    std::fs::write(&lock, "changed").unwrap();
+    assert_eq!(explain(&child)["automatic_bytes"], base);
+    assert_eq!(call(&child, &["stats", "--project", "."])["total_jobs"], 1);
+    std::fs::remove_file(lock).unwrap();
+    assert_eq!(explain(&child)["automatic_bytes"], reduced);
     assert_eq!(explain(&other)["automatic_bytes"], base);
     assert_eq!(
         call(&child, &["plan", "--", "pnpm", "typecheck"])["result"]["Plan"]["evidence"]["requested"],

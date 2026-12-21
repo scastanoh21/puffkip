@@ -46,6 +46,9 @@ pub struct Hint {
     pub explicit: bool,
     #[serde(default)]
     pub project: Option<[u8; 32]>,
+    /// Stable project for /stats. Learning uses the dependency-specific key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<[u8; 32]>,
     #[serde(default)]
     pub unclassified: bool,
 }
@@ -73,6 +76,7 @@ impl Hint {
             work,
             explicit,
             project: None,
+            root: None,
             unclassified: false,
         }
     }
@@ -180,6 +184,25 @@ impl Book {
     pub fn enabled(&self) -> bool {
         self.data.mode != Setting::Off
     }
+    pub(crate) fn recent_peak(&self, work: Work) -> Option<u64> {
+        if self.failed || !matches!(self.mode(), Setting::Apply | Setting::Reduce) {
+            return None;
+        }
+        let peaks: Vec<_> = self
+            .data
+            .history
+            .rows(work)
+            .iter()
+            .rev()
+            .take(8)
+            .filter(|s| reduction::is_trusted(s))
+            .filter_map(|s| s.peak_bytes)
+            .collect();
+        if peaks.len() < 3 {
+            return None;
+        }
+        peaks.into_iter().max().map(reduction::with_quarter_margin)
+    }
     pub fn capacity(&mut self, total: Option<u64>, margin: u64, slots: usize) {
         self.capacity = total.map(|total| (total, margin, slots));
     }
@@ -231,6 +254,7 @@ impl Book {
             explicit: false,
             project,
             unclassified: false,
+            ..
         }) = hint
         else {
             return bytes;
@@ -289,6 +313,7 @@ impl Book {
                     work: profile,
                     explicit: false,
                     project,
+                    root: None,
                     unclassified: false,
                 };
                 let (rows, proj_profile) = match (project, self.db.as_ref()) {
@@ -332,7 +357,7 @@ impl Book {
                 let report = self.data.history.recommend(profile, fixed);
                 let empirical_bytes = report.p90_bytes.map(|n| n.saturating_add(n.div_ceil(4)));
                 return Ok(
-                    json!({"mode":self.data.mode,"profile":profile,"fixed_bytes":fixed,"empirical_bytes":empirical_bytes,"automatic_bytes":self.bytes(fixed,Some(Hint{work:profile,explicit:false,project:None,unclassified:false})),"qualified":self.data.qualified.contains(&profile),"report":report,"rows":self.data.history.rows(profile)}),
+                    json!({"mode":self.data.mode,"profile":profile,"fixed_bytes":fixed,"empirical_bytes":empirical_bytes,"automatic_bytes":self.bytes(fixed,Some(Hint{work:profile,explicit:false,project:None,root:None,unclassified:false})),"qualified":self.data.qualified.contains(&profile),"report":report,"rows":self.data.history.rows(profile)}),
                 );
             }
             Command::Status => (),
@@ -462,6 +487,7 @@ mod tests {
                 work: Work::Typecheck,
                 explicit,
                 project: None,
+                root: None,
                 unclassified: false,
             })
         };
@@ -505,6 +531,7 @@ mod project_tests {
         Hint {
             work: Work::Typecheck,
             explicit: false,
+            root: None,
             unclassified: false,
             project: Some([project; 32]),
         }
@@ -687,6 +714,7 @@ mod project_tests {
         let hint_work = |project: u8, work: Work| Hint {
             work,
             explicit: false,
+            root: None,
             unclassified: false,
             project: Some([project; 32]),
         };

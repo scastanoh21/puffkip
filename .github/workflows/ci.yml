@@ -47,6 +47,7 @@ jobs:
           python3 scripts/test_updates.py
           python3 -B scripts/test_coverage.py target/debug/puffkip
           python3 -B scripts/test_agents.py target/debug/puffkip
+          python3 -B scripts/test_admission.py target/debug/puffkip
           python3 scripts/test_shims.py
           python3 scripts/package.py
           for mask in 0002 0077; do

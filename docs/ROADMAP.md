@@ -536,3 +536,18 @@ eight isolated fixtures. The 128 MiB control and OOM checks also passed on
 Linux after review. One macOS release runner encountered a transient
 WouldBlock during synthetic restart. Five concurrent restart cases passed
 five iterations locally with the bounded lock retry in the next candidate.
+
+### R44–R46 acceptance
+
+The 0.16.0 candidate passed 802 Rust tests, workflow 50706522696 and
+packages 50706524249. Nine isolated fixture groups passed on Apple Silicon
+and Linux amd64. The agents fixture now creates private directories even
+under umask 0002. Setup previews default to manual. Project activation uses
+shared user shims but changes neither shell startup nor MCP configuration.
+Coverage separates PATH evidence from observed starts. The external ledger
+retains 512 episodes. Observation alone does not block admission.
+
+Published 0.15.0 and 0.16.0 archives and installers passed all four checksum
+and GitHub workflow attestation checks per version. The 0.16.0 tag CI passed.
+A separate macOS run exposed a race between socket availability and salt
+creation. R47 now opens the listener after database initialization and recovery.

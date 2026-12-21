@@ -76,6 +76,12 @@ pub struct FairEvidence {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Evidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<crate::forecast::Forecast>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fairness: Option<FairEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prevention: Option<String>,
@@ -105,4 +111,27 @@ pub struct Evidence {
     pub head: u64,
     pub cpu_bp: Option<u64>,
     pub pressure: Option<String>,
+}
+
+impl crate::forecast::Forecast {
+    pub fn summary(&self) -> String {
+        let wait = self.wait_ms.map_or_else(
+            || "unknown".to_owned(),
+            |ms| {
+                if ms == 0 {
+                    "now".into()
+                } else {
+                    format!("~{}s", ms.div_ceil(1000))
+                }
+            },
+        );
+        let gap = self.deficit_bytes.map_or_else(
+            || "unknown".into(),
+            |bytes| format!("{} MiB", bytes.div_ceil(1 << 20)),
+        );
+        format!(
+            "ETA {wait} · {} ({}) · short {gap}",
+            self.confidence, self.basis
+        )
+    }
 }

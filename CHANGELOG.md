@@ -2,6 +2,12 @@
 
 User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
 
+## 0.17.0 · 2026-12-20
+
+* Separate Cargo and JavaScript dependency generations for learning while keeping project statistics together. Publish daemon readiness after database recovery (R47).
+* Reduce adaptive slots under sustained CPU or memory pressure and recover gradually within the configured maximum (R48).
+* Show estimated queue delay, evidence and memory deficit in plan and ticket decisions. Missing history and unstable scheduling order can leave the estimate unknown (R49).
+
 ## 0.16.0 · 2026-12-20
 
 * Detect agents, preview launcher setup and repair missing managed files in manual, project or global workflows (R44).

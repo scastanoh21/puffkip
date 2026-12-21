@@ -3686,6 +3686,17 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
                     format_mib(decision.pending_growth)
                 )));
                 if let Some(e) = &decision.evidence {
+                    if let Some(f) = &e.forecast {
+                        lines.push(Line::styled(f.summary(), theme.cyan_bold()));
+                    }
+                    if let Some(max) = e.configured_limit
+                        && max != e.limit
+                    {
+                        lines.push(Line::from(format!(
+                            "Ceiling {max} · {}",
+                            e.slot_reason.as_deref().unwrap_or("unknown")
+                        )));
+                    }
                     lines.push(Line::from(format!(
                         "Slots {} / {} · head #{}",
                         e.active, e.limit, e.head

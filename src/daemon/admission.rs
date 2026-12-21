@@ -37,6 +37,19 @@ impl Queue {
             .find_map(|s| s.strip_prefix("cpu_bp=")?.parse().ok())
     }
     pub(super) fn update_cpu(&mut self, now: u64) {
+        let recent_peak = self
+            .hints
+            .iter()
+            .find(|(i, h)| !h.unclassified && self.state.jobs[**i].phase == Phase::Queued)
+            .and_then(|(_, h)| self.book.recent_peak(h.work));
+        self.elastic.update(
+            now,
+            &self.config,
+            self.reading.sample,
+            self.cpu_bp(),
+            self.margin,
+            recent_peak,
+        );
         self.protection.pressure(
             now,
             self.cpu_bp(),
@@ -111,7 +124,7 @@ impl Queue {
                 sample: self.reading.sample,
                 margin: self.margin,
                 active: &active,
-                max_active: self.config.max_active,
+                max_active: self.elastic.limit(&self.config),
                 head_ticket: if backfill { ticket } else { head },
                 ticket,
                 requested: bytes,
@@ -134,6 +147,8 @@ impl Queue {
                 .find_map(|s| s.strip_prefix("pressure_reason="))
                 .map(str::to_owned);
             e.adaptive = self.config.adaptive;
+            e.configured_limit = Some(self.config.max_active);
+            e.slot_reason = Some(self.elastic.reason().into());
             e.uncertain = uncertain;
             e.cpu_blocked = cpu_blocked;
             e.backfill = backfill;
@@ -273,6 +288,7 @@ mod tests {
                 max_active: 3,
                 ..Default::default()
             },
+            elastic: Default::default(),
             cpu: Default::default(),
             overtakes: Default::default(),
             usage: Default::default(),

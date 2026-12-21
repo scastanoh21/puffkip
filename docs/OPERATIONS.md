@@ -41,7 +41,7 @@ python3 -B scripts/formula.py "$ARCHIVE" "$OUTPUT_DIR/puffkip.rb"
 
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.16.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.17.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -614,3 +614,23 @@ and `coverage_gap` for missing shims or direct Node and runtime invocations.
 A partial scan cannot establish complete coverage. Prefer explicit
 `puffkip run -- <command>` for builds that bypass a shim. Scans are local,
 sampled and advisory. The guard can defer new grants on sustained evidence.
+
+### Interpreting a reservation
+
+Run `puffkip learning explain typecheck` from the package directory. The
+nearest Cargo or JS package and project root contribute manifest and lock
+contents to the private learning key. Changes start a separate generation.
+Restoring the same inputs can recover retained evidence. Statistics still
+group by root. Missing inputs retain the original key. Unsafe or unreadable
+inputs, files over 4 MiB or inputs over 12 MiB together disable local advice.
+
+With adaptive scheduling, compare `limit`, `configured_limit` and
+`slot_reason` in decision evidence. Sustained CPU load, pressure and low
+headroom can lower admission. Recovery adds at most one slot per five calm
+seconds. Existing work keeps running. Serial stays at one.
+
+Use `puffkip --json plan -- cargo build` or `puffkip why TICKET`. Forecasts
+use successful same-project workload durations and elapsed times, with at
+least three examples per modeled duration. Pressure, uncertain ordering and
+missing data can prevent estimates. Null means unknown. A deficit describes
+the current memory gap. Forecasts never grant capacity or promise start times.

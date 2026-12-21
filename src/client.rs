@@ -131,7 +131,7 @@ pub fn execute(mut command: ClientCommand, json: bool) -> io::Result<i32> {
     {
         *project = std::env::current_dir()
             .ok()
-            .and_then(|p| crate::database::key(&p).ok());
+            .and_then(|p| crate::dependencies::generation(&p, crate::database::key(&p).ok()?).ok());
     }
     let mode = match &command {
         ClientCommand::Run { mode, .. } | ClientCommand::Plan { mode, .. } => *mode,
@@ -325,6 +325,7 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
     let Some(profile) = command_profile(argv) else {
         return project.map(|id| crate::learning::Hint {
             project: Some(id),
+            root: None,
             explicit: true,
             unclassified: true,
             work: crate::learning::Work::Build,
@@ -336,7 +337,11 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
         None
     };
     let mut hint = crate::learning::Hint::classify(profile, mode, script, explicit);
-    hint.project = project;
+    hint.root = project;
+    hint.project = project.and_then(|stable| {
+        let path = std::env::current_dir().ok()?;
+        crate::dependencies::generation(&path, stable).ok()
+    });
     Some(hint)
 }
 
@@ -1238,6 +1243,17 @@ fn write_decision(out: &mut impl Write, decision: &crate::policy::Decision) -> i
         writeln!(out)?;
     }
     if let Some(e) = &decision.evidence {
+        if let Some(f) = &e.forecast {
+            writeln!(out, "{}", f.summary())?;
+        }
+        if let Some(ceiling) = e.configured_limit {
+            writeln!(
+                out,
+                "effective slots {} of {ceiling} · {}",
+                e.limit,
+                e.slot_reason.as_deref().unwrap_or("unknown")
+            )?;
+        }
         if let Some(reason) = &e.prevention {
             writeln!(
                 out,

@@ -23,7 +23,7 @@ Several coding agents on one laptop or server will happily start three type-chec
 
 ## Quickstart
 
-Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.16.0. Check the installed version before using features described here.
+Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.17.0. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -46,7 +46,8 @@ puffkip init --auto --dry-run   # non-interactive preview for scripts
 Schedule a heavy command and inspect the decision:
 
 ```sh
-puffkip plan -- cargo build              # preview the reservation and current blockers
+puffkip plan -- cargo build              # preview reservation, blockers and wait estimate
+puffkip learning explain typecheck       # inspect current dependency evidence
 puffkip run --id E43 -- cargo build      # wait for a grant, then run unchanged
 puffkip run --mib 512 -- pnpm exec tsc -b
 puffkip status --json

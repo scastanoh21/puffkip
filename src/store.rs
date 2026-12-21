@@ -357,6 +357,19 @@ impl State {
     fn next_seq(&self) -> u64 {
         self.events.last().map_or(1, |e| e.seq.saturating_add(1))
     }
+    pub(crate) fn forecast(
+        &self,
+        d: &crate::policy::Decision,
+        ticket: u64,
+    ) -> Option<crate::forecast::Forecast> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .try_into()
+            .ok()?;
+        Some(crate::forecast::estimate(self.conn().ok()?, d, ticket, now))
+    }
     fn conn(&self) -> io::Result<&Connection> {
         self.db
             .as_ref()
@@ -456,7 +469,7 @@ impl State {
             let label = hint
                 .filter(|h| !h.unclassified)
                 .map(|h| serde_json::to_value(h.work).unwrap_or_default());
-            c.execute("INSERT INTO jobs(ticket,phase,bytes,created,work,data,launch,attribution,recovered,project) VALUES(?,?,?,CASE WHEN ? THEN NULL ELSE unixepoch() END,?,?,?,?,?,?) ON CONFLICT(ticket) DO UPDATE SET phase=excluded.phase,data=excluded.data,launch=excluded.launch,recovered=excluded.recovered WHERE data<>excluded.data OR launch IS NOT excluded.launch OR recovered<>excluded.recovered",params![t,phase(&j.phase),j.bytes.to_string(),legacy,label.as_ref().and_then(|v|v.as_str()),serde_json::to_string(j)?,self.launches.get(&t).map(serde_json::to_string).transpose()?,self.attributions.get(&t).map(serde_json::to_string).transpose()?,self.recovered.contains(&t),hint.and_then(|h|h.project).map(db::hex)]).map_err(err)?;
+            c.execute("INSERT INTO jobs(ticket,phase,bytes,created,work,data,launch,attribution,recovered,project) VALUES(?,?,?,CASE WHEN ? THEN NULL ELSE unixepoch() END,?,?,?,?,?,?) ON CONFLICT(ticket) DO UPDATE SET phase=excluded.phase,data=excluded.data,launch=excluded.launch,recovered=excluded.recovered WHERE data<>excluded.data OR launch IS NOT excluded.launch OR recovered<>excluded.recovered",params![t,phase(&j.phase),j.bytes.to_string(),legacy,label.as_ref().and_then(|v|v.as_str()),serde_json::to_string(j)?,self.launches.get(&t).map(serde_json::to_string).transpose()?,self.attributions.get(&t).map(serde_json::to_string).transpose()?,self.recovered.contains(&t),hint.and_then(|h|h.root.or(h.project)).map(db::hex)]).map_err(err)?;
         }
         if legacy {
             for (id, t) in &self.nested {

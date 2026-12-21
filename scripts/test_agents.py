@@ -10,8 +10,8 @@ from test_origin import CLI, CANARY, daemon
 def exercise(home):
     tools = home / "bin"
     cwd = home / CANARY
-    cwd.mkdir()
-    tools.mkdir()
+    cwd.mkdir(mode=0o700)
+    tools.mkdir(mode=0o700)
     (tools / "puffkip").symlink_to(CLI)
     for name in ("claude", "codex", "omp", "hc", "orca"):
         fake = tools / name
@@ -21,6 +21,7 @@ def exercise(home):
     activate = cwd / ".puffkip/activate.sh"
     rc = home / ".zshrc"
     rc.write_text("# user\n")
+    rc.chmod(0o600)
 
     def ask(*args, where=cwd, fail=False):
         result = sp.run([CLI, *args, "--json"], cwd=where, env=env,

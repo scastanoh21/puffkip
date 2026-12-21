@@ -41,6 +41,7 @@ struct Queue {
     hints: BTreeMap<usize, crate::learning::Hint>,
     ignore_before: usize,
     config: crate::adaptive::Config,
+    elastic: crate::elastic::Elastic,
     cpu: crate::cpu_gate::Gate,
     overtakes: BTreeMap<u64, u32>,
     usage: crate::usage::Tracker,
@@ -97,7 +98,8 @@ impl Queue {
                 let Some(j) = jobs.iter().find(|j| j.ticket == ticket) else {
                     return Reply::Error("unknown ticket".into());
                 };
-                let decision = (j.phase == Phase::Queued).then(|| self.decision(j.bytes, j.ticket));
+                let decision = (j.phase == Phase::Queued)
+                    .then(|| self.explain(self.decision(j.bytes, j.ticket), j.ticket));
                 let launch = self.state.launches.get(&ticket);
                 json!({"host":host,"job":summary(j),"decision":decision,
                     "external":launch.map(|l|l.external),"oom":launch.and_then(|l|l.oom),
@@ -149,9 +151,17 @@ impl Queue {
             .earlier(job.ticket, self.now(), &self.state.jobs);
         job
     }
+    fn explain(&self, mut d: Decision, ticket: u64) -> Decision {
+        let forecast = self.state.forecast(&d, ticket);
+        if let Some(e) = &mut d.evidence {
+            e.forecast = forecast;
+        }
+        d
+    }
     fn view(&self, i: usize) -> Reply {
         let job = self.annotated(&self.state.jobs[i]);
-        let decision = (job.phase == Phase::Queued).then(|| self.decision(job.bytes, job.ticket));
+        let decision = (job.phase == Phase::Queued)
+            .then(|| self.explain(self.decision(job.bytes, job.ticket), job.ticket));
         Reply::Job { job, decision }
     }
 
@@ -445,7 +455,7 @@ impl Queue {
                     .collect(),
                 available: self.reading.sample.map(|s| s.available),
             },
-            Request::Plan { bytes,hint,key } => Reply::Plan(self.preview(self.book.bytes(bytes,hint),key)),
+            Request::Plan { bytes,hint,key } => Reply::Plan(self.explain(self.preview(self.book.bytes(bytes,hint),key),u64::MAX)),
             Request::Why { id } => jobs
                 .iter()
                 .position(|j| j.id == id)
@@ -983,10 +993,10 @@ fn serve_inner(
     stop: &AtomicBool,
     load: impl FnOnce() -> io::Result<crate::adaptive::Config>,
 ) -> io::Result<()> {
-    let (_lock, listener) = runtime::bind(dir)?;
+    let _lock = runtime::prepare(dir)?;
     let config = load()?;
     config.validate()?;
-    listener.set_nonblocking(true)?;
+
     let start = Instant::now();
     let mut metrics = crate::metrics::Meter::default();
     let mut reading = monitor.read(0);
@@ -1007,6 +1017,7 @@ fn serve_inner(
         hints: Default::default(),
         ignore_before: 0,
         config,
+        elastic: Default::default(),
         cpu: Default::default(),
         overtakes: Default::default(),
         usage: Default::default(),
@@ -1023,6 +1034,10 @@ fn serve_inner(
     };
     queue.update_cpu(0);
     queue.reconcile()?;
+    // Clients resolve project and origin salts before submitting. Socket
+    // readiness must imply SQLite migration and recovery have completed.
+    let listener = UnixListener::bind(dir.join("socket"))?;
+    listener.set_nonblocking(true)?;
     let mut last = 0;
     while !stop.load(Ordering::Acquire) {
         let now = start.elapsed().as_millis() as u64;
@@ -1105,6 +1120,7 @@ mod tests {
             hints: Default::default(),
             ignore_before: 0,
             config: Default::default(),
+            elastic: Default::default(),
             cpu: Default::default(),
             overtakes: Default::default(),
             usage: Default::default(),

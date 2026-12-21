@@ -71,7 +71,7 @@ impl Host {
             worker: Some(worker),
         };
         let start = Instant::now();
-        while !host.dir.path().join("state.json").exists() {
+        while std::os::unix::net::UnixStream::connect(host.dir.path().join("socket")).is_err() {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "isolated daemon did not start"

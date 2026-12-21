@@ -51,6 +51,10 @@ pub(crate) fn lock(dir: &Path) -> io::Result<File> {
     Ok(lock)
 }
 pub fn bind(dir: &Path) -> io::Result<(File, UnixListener)> {
+    let lock = prepare(dir)?;
+    Ok((lock, UnixListener::bind(dir.join("socket"))?))
+}
+pub(crate) fn prepare(dir: &Path) -> io::Result<File> {
     // A concurrent fork can briefly retain the previous daemon's descriptor
     // until exec. Never touch the socket until we hold the exclusive lock.
     let mut retries = 10;
@@ -70,11 +74,18 @@ pub fn bind(dir: &Path) -> io::Result<(File, UnixListener)> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    Ok((lock, UnixListener::bind(socket)?))
+    Ok(lock)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preparing_does_not_advertise_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock = super::prepare(dir.path()).unwrap();
+        assert!(!dir.path().join("socket").exists());
+        assert!(super::lock(dir.path()).is_err());
+    }
     #[test]
     fn only_lock_owner_can_replace_socket() {
         let dir = tempfile::tempdir().unwrap();

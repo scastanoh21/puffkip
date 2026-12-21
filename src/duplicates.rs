@@ -194,6 +194,7 @@ mod tests {
             work,
             explicit: false,
             project: None,
+            root: None,
             unclassified: false,
         }
     }

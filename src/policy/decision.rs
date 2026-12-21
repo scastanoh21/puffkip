@@ -103,6 +103,9 @@ pub fn decide_with_ceiling(input: Input<'_>, ancestor_limit_bytes: Option<u64>) 
 
     Decision {
         evidence: Some(super::Evidence {
+            forecast: None,
+            configured_limit: None,
+            slot_reason: None,
             fairness: None,
             prevention: None,
             cooldown_ms: None,

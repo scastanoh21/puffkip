@@ -49,7 +49,7 @@ fn hash_root(root: &Path, salt: &[u8; 32]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn project_root(start: &Path) -> PathBuf {
+pub(crate) fn project_root(start: &Path) -> PathBuf {
     find_upward(start, has_git_marker)
         .or_else(|| find_upward(start, has_pnpm_workspace))
         .or_else(|| find_upward(start, has_manifest_marker))
