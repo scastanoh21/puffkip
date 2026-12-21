@@ -15,7 +15,7 @@ def exercise(binary, home):
     (tools / "pnpm").symlink_to("/usr/bin/true")
     # macOS may redact the environment of platform binaries. Use a
     # locally compiled sleeper there, supplied explicitly by the caller.
-    sleeper = Path(sys.argv[2]).resolve() if sys.platform == "darwin" else Path("/bin/sleep")
+    sleeper = Path(sys.argv[2]).resolve() if sys.platform == "darwin" else Path(sys.executable)
     (tools / "codex").symlink_to(sleeper)
     env = dict(HOME=str(home), PATH=f"{tools}:/usr/bin:/bin")
     private = "private-session-canary"
@@ -32,7 +32,7 @@ def exercise(binary, home):
         procs = []
         try:
             for program in ("codex", str(wrapper)):
-                procs.append(sp.Popen([program, "20"], env=child, cwd=home))
+                procs.append(sp.Popen([program, "-S", "-c", "import time; time.sleep(20)"], env=child, cwd=home))
             for _ in range(12):
                 report = cli("doctor")
                 assert private not in report

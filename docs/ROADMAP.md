@@ -643,3 +643,35 @@ the corrected runs. CPU thresholds govern new grants. Already running
 compilers may still push host utilization above the threshold.
 
 CI 50720605982 passed on macOS and Ubuntu, including the bounded queue check.
+
+## R53–R56 · Agent coverage, incident identity and reservation feedback
+
+* R53 validates installed links before recommending a PATH refresh. The
+  executable-only launcher resolves programs at generation and checks shims
+  again at startup. Existing processes keep their inherited environment.
+* R54 retains up to 512 confirmed identities in memory for 60 seconds after
+  last sighting. Distinct roots and reused PIDs remain separate. A known
+  launcher label can supply missing external attribution. The cache is local
+  to one daemon lifetime and never merges historical rows.
+* R55 advances Reduce twice as fast when all retained measurements are
+  trusted, at least five peaks exist and max is at most 115% of min.
+  Stable samples reach the same target at seven instead of ten. Apply,
+  explicit requests, high-water marks and class floors are unchanged.
+* R56 groups missing and broken PATH reports by agent. The e panel keeps
+  individual processes and short host-salted session labels where supported.
+  Selected jobs show current tree RSS relative to the reservation and
+  actionable wait reasons. Missing evidence stays unknown.
+
+### Verification · 2026-12-21
+
+Candidate 194e978 passed formatting, strict Clippy and 851 local Rust tests.
+[CI on macOS and Ubuntu](https://github.com/scastanoh21/puffkip/actions/runs/50827051986)
+also ran the explicit bounded queue and native acceptance suites.
+[Candidate archives](https://github.com/scastanoh21/puffkip/actions/runs/50827056503)
+passed checksum checks on separate ARM macOS and x86 Linux hosts. Both
+verified synthetic stale and repaired processes sharing one salted session,
+agent setup, admission, tabs, labels, duplicate jobs, vitals and grouping.
+Linux also passed fairness, performance, detached builds and peak tracking.
+Local macOS pressure delayed these additional cases. The new live-label
+fixture uses an unprivileged sleeper on macOS and Python on Linux to avoid
+platform environment redaction and executable-name restrictions.
