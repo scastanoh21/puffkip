@@ -552,9 +552,13 @@ fn check_in(
             effective: tool_covered(tool, effective.as_os_str(), managed),
         })
         .collect();
+    // The original `inherited` and `effective` arrays stay limited to the
+    // seven standard tools even when an extended profile links more shims.
+    // Per-tool `--tools` output still covers every linked managed shim.
     let covered = |effective: bool| {
         tools
             .iter()
+            .filter(|state| shims::STANDARD.contains(&state.tool))
             .filter(|state| {
                 if effective {
                     state.effective
@@ -635,10 +639,10 @@ fn render_report(report: &CheckReport, json: bool, detailed: bool) -> String {
             "Agent: {}\nInherited coverage: {}/{} ({})\nEffective coverage: {}/{} ({})\nReal pnpm: {}\n",
             report.agent,
             report.inherited.len(),
-            report.tools.len(),
+            shims::STANDARD.len(),
             list(report.inherited.as_slice()),
             report.effective.len(),
-            report.tools.len(),
+            shims::STANDARD.len(),
             list(report.effective.as_slice()),
             if report.pnpm {
                 "available"
@@ -1482,6 +1486,8 @@ mod tests {
         }
         // docker is reached before the shims, cargo and go after them. yarn
         // has no linked shim and npm has no real tool, so neither is measured.
+        // The default arrays remain limited to standard even though go and
+        // npm are linked managed shims.
         let inherited = path_env(&[
             early.as_path(),
             fixture.managed.as_path(),
@@ -1501,11 +1507,22 @@ mod tests {
         assert_eq!(report.measured(false), (2, 3));
         assert_eq!(report.measured(true), (3, 3));
         assert_eq!(coverage_status(report.measured(false)), "partial");
-        assert!(!report.inherited.contains(&"docker"));
+        let expected_inherited: Vec<&str> = shims::STANDARD
+            .iter()
+            .copied()
+            .filter(|tool| *tool != "docker")
+            .collect();
+        assert_eq!(report.inherited, expected_inherited);
+        assert_eq!(report.effective, shims::STANDARD.to_vec());
+        assert!(!report.inherited.contains(&"go"));
+        assert!(!report.inherited.contains(&"npm"));
+        assert!(!report.effective.contains(&"go"));
+        assert!(!report.effective.contains(&"npm"));
         assert!(report.effective.contains(&"docker"));
 
         let text = render_report(&report, false, true);
-        assert!(text.contains("Inherited coverage: 8/9"));
+        assert!(text.contains("Inherited coverage: 6/7"));
+        assert!(text.contains("Effective coverage: 7/7"));
         assert!(text.contains("Real tools: 3/9 (cargo, docker, go)"));
         assert!(
             text.contains(
@@ -1514,6 +1531,8 @@ mod tests {
         );
         let value: serde_json::Value =
             serde_json::from_str(&render_report(&report, true, true)).expect("json check report");
+        assert_eq!(value["inherited"], serde_json::json!(expected_inherited));
+        assert_eq!(value["effective"], serde_json::json!(shims::STANDARD));
         assert_eq!(value["coverage"]["inherited"]["status"], "partial");
         assert_eq!(value["real"], serde_json::json!(["cargo", "docker", "go"]));
         assert!(!text.contains(&fixture.root.display().to_string()));
@@ -1530,5 +1549,123 @@ mod tests {
         .expect_err("self go");
         assert!(error.to_string().contains("recursive"));
         assert!(error.to_string().contains("real go"));
+    }
+
+    #[test]
+    fn default_check_arrays_stay_standard_with_extended_profile_while_tools_lists_managed() {
+        let fixture = Fixture::new();
+        for &tool in shims::MANAGED {
+            if !shims::STANDARD.contains(&tool) {
+                symlink(&fixture.current, fixture.managed.join(tool)).expect("extended shim");
+            }
+            fixture.executable(&fixture.tools, tool);
+        }
+        fixture.executable(&fixture.agent_dir, "omp");
+        let argv = vec![OsString::from("omp")];
+
+        let inherited = path_env(&[fixture.agent_dir.as_path(), fixture.tools.as_path()]);
+        let report = check_in(
+            &argv,
+            &fixture.managed,
+            Some(inherited.as_os_str()),
+            &fixture.current,
+        )
+        .expect("extended check");
+        assert_eq!(report.tools.len(), shims::MANAGED.len());
+        assert_eq!(report.measured(false), (0, shims::MANAGED.len()));
+        assert_eq!(
+            report.measured(true),
+            (shims::MANAGED.len(), shims::MANAGED.len())
+        );
+        assert!(report.inherited.is_empty());
+        assert_eq!(report.effective, shims::STANDARD.to_vec());
+
+        let json_output = render_report(&report, true, false);
+        let value: serde_json::Value =
+            serde_json::from_str(&json_output).expect("json check report");
+        assert_eq!(value.as_object().expect("report object").len(), 4);
+        assert_eq!(value["agent"], "omp");
+        assert_eq!(value["inherited"], serde_json::json!([]));
+        assert_eq!(value["effective"], serde_json::json!(shims::STANDARD));
+        assert_eq!(value["pnpm"], serde_json::Value::Bool(true));
+
+        let default_text = render_report(&report, false, false);
+        assert_eq!(
+            default_text,
+            format!(
+                "Agent: omp\nInherited coverage: 0/7 (none)\nEffective coverage: 7/7 ({})\nReal pnpm: available\n",
+                shims::STANDARD.join(", ")
+            )
+        );
+
+        let detailed: serde_json::Value =
+            serde_json::from_str(&render_report(&report, true, true)).expect("detailed report");
+        assert_eq!(detailed["agent"], "omp");
+        assert_eq!(detailed["inherited"], serde_json::json!([]));
+        assert_eq!(detailed["effective"], serde_json::json!(shims::STANDARD));
+        assert_eq!(detailed["shims"], shims::MANAGED.len());
+        assert_eq!(detailed["real"], serde_json::json!(shims::MANAGED));
+        assert_eq!(
+            detailed["tools"].as_array().expect("tool rows").len(),
+            shims::MANAGED.len()
+        );
+        assert_eq!(
+            detailed["tools"][shims::STANDARD.len()],
+            serde_json::json!({"tool":"node","real":true,"inherited":false,"effective":true})
+        );
+        assert_eq!(
+            detailed["coverage"],
+            serde_json::json!({
+                "inherited": {"covered": 0, "total": 13, "status": "missing"},
+                "effective": {"covered": 13, "total": 13, "status": "covered"},
+            })
+        );
+
+        let detailed_text = render_report(&report, false, true);
+        assert!(detailed_text.contains("Inherited coverage: 0/7"));
+        assert!(detailed_text.contains("Effective coverage: 7/7"));
+        assert!(detailed_text.contains(&format!(
+            "Real tools: 13/13 ({})",
+            shims::MANAGED.join(", ")
+        )));
+        assert!(detailed_text.contains(
+            "Installed tool coverage: inherited 0/13 (missing), effective 13/13 (covered)"
+        ));
+
+        // Even when every extended shim wins on inherited PATH, the legacy
+        // arrays and default counts stay limited to the seven standard tools.
+        let managed_first = path_env(&[
+            fixture.managed.as_path(),
+            fixture.tools.as_path(),
+            fixture.agent_dir.as_path(),
+        ]);
+        let report = check_in(
+            &argv,
+            &fixture.managed,
+            Some(managed_first.as_os_str()),
+            &fixture.current,
+        )
+        .expect("managed-first extended check");
+        assert_eq!(report.inherited, shims::STANDARD.to_vec());
+        assert_eq!(report.effective, shims::STANDARD.to_vec());
+        assert_eq!(report.measured(false), (13, 13));
+        let text = render_report(&report, false, true);
+        assert_eq!(text.lines().next().expect("agent line"), "Agent: omp");
+        assert!(text.contains(&format!(
+            "Inherited coverage: 7/7 ({})",
+            shims::STANDARD.join(", ")
+        )));
+        assert!(text.contains(&format!(
+            "Effective coverage: 7/7 ({})",
+            shims::STANDARD.join(", ")
+        )));
+        let detailed: serde_json::Value =
+            serde_json::from_str(&render_report(&report, true, true)).expect("detailed report");
+        assert_eq!(detailed["inherited"], serde_json::json!(shims::STANDARD));
+        assert_eq!(detailed["effective"], serde_json::json!(shims::STANDARD));
+        assert_eq!(
+            detailed["coverage"]["inherited"],
+            serde_json::json!({"covered": 13, "total": 13, "status": "covered"})
+        );
     }
 }

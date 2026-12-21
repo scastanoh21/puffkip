@@ -6,11 +6,11 @@ Rounds are judged by what operators observe on a real host over a week, not by f
 
 | Outcome | Target direction | Where to read it today |
 | --- | --- | --- |
-| Weekly `Uncertain` events | Down, and none left for an operator to resolve by hand | `puffkip reports incidents --since 7d --json`, rows with `kind` `uncertain`. Compare with events whose reason is `reconciled_dead` or `quarantine_expired`, which closed without an operator |
+| Weekly `Uncertain` events | Down, and none left for an operator to resolve by hand | `puffkip incidents --since 7d --json`, rows with `kind` `uncertain`. Compare with events whose reason is `reconciled_dead` or `quarantine_expired`, which closed without an operator |
 | Per-tool coverage % | Up, per agent and per tool | `puffkip herdr check --tools --json -- AGENT`, `coverage.effective.covered / total`, and the `e` panel of `puffkip top` for observed processes |
 | p95 wait, with censored waits | Down, and never by hiding abandoned tickets | `puffkip performance --hours 168 --json`: `wait_ms.p95` for started jobs beside `censored_wait_ms.p95`, `count` and `waiting` for tickets that never started |
-| `reserved / actual_peak` ratio | Toward 1 from above, never below 1 | Reserved bytes per ticket from `puffkip reports history`, sampled peaks from the learning history. No single command reports the ratio yet |
-| Pressure incidents | Down to zero | `scope_oom` rows in `puffkip reports incidents`, and `blocker_ms.by_reason.pressure` in `puffkip performance` for time admission stayed closed |
+| `reserved / actual_peak` ratio | Toward 1 from above, never below 1 | Reserved bytes per ticket from `puffkip history`, sampled peaks from the learning history. No single command reports the ratio yet |
+| Pressure incidents | Down to zero | `scope_oom` rows in `puffkip incidents`, and `blocker_ms.by_reason.pressure` in `puffkip performance` for time admission stayed closed |
 
 Limits of these numbers. They cover retained scheduler records on one host. Work that bypasses a shim is invisible to all five. Trimmed jobs lose their history. The ratio is the open reporting gap: a reservation far above the real peak wastes queue time, and one below it is the failure this product exists to prevent, so it deserves one honest report instead of two joined by hand.
 
@@ -495,3 +495,37 @@ The signing and attestation steps of the release job have not executed.
 `scripts/verify_live_scope_oom.py` only reached its macOS `SKIP` path, so the
 128 MiB scope readback and the kernel `oom_kill` evidence remain to be
 recorded from a Linux host.
+
+## R44–R51 · Host-local coverage and scheduling
+
+Each batch uses synthetic, isolated state on Apple Silicon and Linux amd64.
+Release acceptance is separate from changing a running installation. Compare
+the weekly outcomes above after rollout. Short fixtures prove behavior only.
+
+| Round | Operator outcome | Acceptance evidence |
+| --- | --- | --- |
+| R44 | Detect agents and launchers, preview setup or repair, check effective coverage | Synthetic executables, explicit scopes, no unmanaged edits |
+| R45 | See which agent sessions have shims and which jobs actually ran | Mixed, missing and unknown coverage plus job attribution |
+| R46 | Understand the impact of external builds | Managed exclusions, bounded incident and resource evidence, guard behavior without signals |
+| R47 | Size work from relevant project history | Stable learning, failure rebound and dependency changes |
+| R48 | Adapt concurrent admission below an explicit ceiling | CPU, pressure, memory, history and serial invariants |
+| R49 | Understand queue delay and the missing resource | Bounded estimate, evidence quality and honest unknown values |
+| R50 | Navigate Overview, Jobs, Agents, Learning, History and Settings | Keyboard flows, narrow and wide layouts, preserved shortcuts |
+| R51 | Compare utility, delays and resource use | Windowed statistics, legacy data, privacy and incident counts |
+
+### R36–R43 acceptance follow-up
+
+The initial Apple Silicon workspace run passed 767 tests. A patch-upgrade
+fixture was pinned to an earlier minor version. Deriving it from CURRENT
+restored both CI lanes (50702320068). Candidate artifacts from 50701957421
+passed archive checksums, coverage, duplicate, fairness, performance, job
+label, vitals, group and detached fixtures on Apple Silicon and Linux amd64.
+On Linux, the isolated live scope harness read back all three 128 MiB
+limits and child membership, then observed one kernel OOM kill and one
+matching scope_oom incident. The clean control produced no incident.
+The harness now avoids blocking on a live daemon's stderr, calls the
+actual incidents CLI and keeps the observer alive through systemd cleanup.
+
+Review changes cover nonoverlapping reclaimable pages, retained p90 floors,
+removed cgroups, incremental bounded IPC frames, tool coverage compatibility,
+MCP agent filtering and fresh dashboard vitals between process scans.

@@ -16,6 +16,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,12 @@ const HEADER_LEN: usize = 4 + 1 + 4;
 /// encoded JSON payload would exceed [`MAX_FRAME_BYTES`]. Transport failures are
 /// returned as their underlying `io::Error`.
 pub fn send<T: serde::Serialize>(stream: &mut UnixStream, value: &T) -> io::Result<()> {
+    let frame = encode(value)?;
+    stream.write_all(&frame)?;
+    stream.flush()
+}
+
+fn encode<T: serde::Serialize>(value: &T) -> io::Result<Vec<u8>> {
     let payload = serde_json::to_vec(value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if payload.len() > MAX_FRAME_BYTES {
@@ -44,14 +51,12 @@ pub fn send<T: serde::Serialize>(stream: &mut UnixStream, value: &T) -> io::Resu
         ));
     }
 
-    let mut header = [0u8; HEADER_LEN];
-    header[..4].copy_from_slice(&MAGIC);
-    header[4] = VERSION;
-    header[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-
-    stream.write_all(&header)?;
-    stream.write_all(&payload)?;
-    stream.flush()
+    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
+    frame.extend_from_slice(&MAGIC);
+    frame.push(VERSION);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
 }
 
 /// Read exactly one framed message from `stream` and deserialize it as `T`.
@@ -65,9 +70,17 @@ pub fn receive<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> io::R
 }
 
 pub(crate) fn readable(stream: &UnixStream, deadline: Instant) -> io::Result<bool> {
+    poll_ready(stream, libc::POLLIN, deadline)
+}
+
+fn writable(stream: &UnixStream, deadline: Instant) -> io::Result<bool> {
+    poll_ready(stream, libc::POLLOUT, deadline)
+}
+
+fn poll_ready(stream: &UnixStream, events: libc::c_short, deadline: Instant) -> io::Result<bool> {
     let mut fd = libc::pollfd {
         fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
     loop {
@@ -106,29 +119,76 @@ pub fn receive_with_deadline<T: serde::de::DeserializeOwned>(
     decode(&mut Reader(stream, deadline))
 }
 
+fn send_by_deadline<T: serde::Serialize>(
+    stream: &mut UnixStream,
+    value: &T,
+    deadline: Instant,
+) -> io::Result<()> {
+    let frame = encode(value)?;
+    let mut written = 0;
+    while written < frame.len() {
+        if !writable(stream, deadline)? {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(&frame[written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write IPC frame",
+                ));
+            }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Send one framed request to the daemon socket at `path` and receive its reply.
+///
+/// `timeout` must be positive and bounds the whole exchange with one total
+/// deadline covering the connect attempt, sending the request and receiving
+/// the reply. The socket must be a socket, not a symlink.
 pub fn exchange_timeout(
     path: &std::path::Path,
     req: &crate::protocol::Request,
     timeout: Duration,
 ) -> io::Result<crate::protocol::Response> {
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "exchange timeout must be positive",
+        ));
+    }
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(io::ErrorKind::InvalidInput)?;
+    if !path.symlink_metadata()?.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local daemon socket is not a socket",
+        ));
+    }
     let mut stream = UnixStream::connect(path)?;
     authenticate(&stream)?;
-    stream.set_write_timeout(Some(
-        deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(io::ErrorKind::TimedOut)?,
-    ))?;
-    send(&mut stream, req)?;
+    send_by_deadline(&mut stream, req, deadline)?;
     receive_with_deadline(&mut stream, deadline)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
-    let mut header = [0u8; HEADER_LEN];
-    stream.read_exact(&mut header)?;
-
+fn payload_len(header: &[u8]) -> io::Result<usize> {
     if header[..4] != MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -150,6 +210,83 @@ fn decode<T: serde::de::DeserializeOwned>(stream: &mut impl Read) -> io::Result<
         ));
     }
 
+    Ok(length)
+}
+
+/// Read at most one frame across event-loop turns. An idle active job has
+/// no deadline until its first byte. A partial message cannot stall peers.
+#[derive(Default)]
+pub(crate) struct Incoming {
+    bytes: Vec<u8>,
+    started: Option<Instant>,
+}
+impl Incoming {
+    pub(crate) fn poll<T: serde::de::DeserializeOwned>(
+        &mut self,
+        mut stream: &UnixStream,
+    ) -> io::Result<Option<T>> {
+        if self
+            .started
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut buf = [0; 4096];
+        loop {
+            let end = if self.bytes.len() < HEADER_LEN {
+                HEADER_LEN
+            } else {
+                HEADER_LEN + payload_len(&self.bytes)?
+            };
+            let need = (end - self.bytes.len()).min(buf.len());
+            if need == 0 {
+                let frame = std::mem::take(self);
+                return decode(&mut frame.bytes.as_slice()).map(Some);
+            }
+            match stream.read(&mut buf[..need]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    self.started.get_or_insert_with(Instant::now);
+                    self.bytes.extend_from_slice(&buf[..n]);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_frames_survive_ticks_and_never_consume_the_next() {
+    let (mut tx, rx) = UnixStream::pair().unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let mut input = Incoming::default();
+    tx.write_all(&MAGIC).unwrap();
+    assert_eq!(input.poll::<bool>(&rx).unwrap(), None);
+    tx.write_all(&[VERSION, 0, 0, 0, 4]).unwrap();
+    tx.write_all(b"true").unwrap();
+    send(&mut tx, &false).unwrap();
+    assert_eq!(input.poll::<bool>(&rx).unwrap(), Some(true));
+    assert_eq!(input.poll::<bool>(&rx).unwrap(), Some(false));
+    input.started = Some(Instant::now() - Duration::from_secs(3));
+    assert_eq!(
+        input.poll::<bool>(&rx).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+}
+
+fn decode<T: serde::de::DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
+    let mut header = [0u8; HEADER_LEN];
+    stream.read_exact(&mut header)?;
+
+    let length = payload_len(&header)?;
     let mut payload = vec![0u8; length];
     stream.read_exact(&mut payload)?;
     serde_json::from_slice(&payload).map_err(|error| {
@@ -572,5 +709,88 @@ mod tests {
         assert_eq!(peer_pid(1).unwrap(), 1);
         assert_eq!(peer_pid(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(peer_pid(-1).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn exchange_timeout_rejects_zero_and_non_socket_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("socket");
+        assert_eq!(
+            exchange_timeout(&missing, &crate::protocol::Request::Status, Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            exchange_timeout(
+                &missing,
+                &crate::protocol::Request::Status,
+                Duration::from_millis(50)
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            exchange_timeout(
+                &file,
+                &crate::protocol::Request::Status,
+                Duration::from_millis(50)
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let socket = dir.path().join("real-socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let link = dir.path().join("link-socket");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        assert_eq!(
+            exchange_timeout(
+                &link,
+                &crate::protocol::Request::Status,
+                Duration::from_millis(50)
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn exchange_timeout_uses_one_total_deadline_for_trickled_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: crate::protocol::Request = receive(&mut stream).unwrap();
+            let payload = serde_json::to_vec(&crate::protocol::Response {
+                host: "h".to_string(),
+                result: crate::protocol::Reply::Ok,
+            })
+            .unwrap();
+            let frame = raw_frame(VERSION, &payload);
+            for chunk in frame.chunks(8) {
+                thread::sleep(Duration::from_millis(55));
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let error = exchange_timeout(
+            &path,
+            &crate::protocol::Request::Status,
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server.join().unwrap();
     }
 }

@@ -128,7 +128,7 @@ pub(crate) fn before_install() -> io::Result<()> {
 fn shim_status(home: &Path, active: &Path) -> (&'static str, usize) {
     let dir = home.join(".local/share/puffkip/shims");
     let mut n = 0;
-    for tool in shims::EXTENDED {
+    for tool in shims::MANAGED {
         let file = dir.join(tool);
         match file.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -142,7 +142,7 @@ fn shim_status(home: &Path, active: &Path) -> (&'static str, usize) {
     }
     let status = if n == 0 {
         "absent"
-    } else if n == shims::EXTENDED.len() {
+    } else if n == shims::MANAGED.len() {
         "extended"
     } else if n == shims::STANDARD.len() && shims::STANDARD.iter().all(|t| dir.join(t).is_file()) {
         "standard"
@@ -261,4 +261,63 @@ pub fn execute(options: Options, json: bool) -> io::Result<i32> {
         crate::setup::cleanup(true)?;
     }
     Ok(if conflict { 2 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    fn link_tools(shims: &Path, active: &Path, tools: &[&str]) {
+        for &tool in tools {
+            symlink(active, shims.join(tool)).expect("synthetic shim link");
+        }
+    }
+
+    #[test]
+    fn shim_status_counts_all_managed_tools_including_polyglot_links() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let root = dir.path().canonicalize().expect("canonical temporary root");
+        let home = root.join("home");
+        let shims_dir = home.join(".local/share/puffkip/shims");
+        fs::create_dir_all(&shims_dir).expect("synthetic shim directory");
+        let active = root.join("puffkip");
+        fs::write(&active, b"synthetic executable").expect("synthetic executable");
+
+        assert_eq!(shim_status(&home, &active), ("absent", 0));
+
+        link_tools(&shims_dir, &active, shims::STANDARD);
+        assert_eq!(
+            shim_status(&home, &active),
+            ("standard", shims::STANDARD.len())
+        );
+
+        link_tools(&shims_dir, &active, shims::POLYGLOT);
+        // Standard plus every polyglot link is partial until node and rustc exist.
+        assert_eq!(
+            shim_status(&home, &active),
+            ("partial", shims::STANDARD.len() + shims::POLYGLOT.len())
+        );
+
+        link_tools(&shims_dir, &active, &["node", "rustc"]);
+        assert_eq!(
+            shim_status(&home, &active),
+            ("extended", shims::MANAGED.len())
+        );
+
+        fs::remove_file(shims_dir.join("go")).expect("remove go shim");
+        assert_eq!(
+            shim_status(&home, &active),
+            ("partial", shims::MANAGED.len() - 1)
+        );
+
+        let other = root.join("other");
+        fs::write(&other, b"synthetic other executable").expect("synthetic other");
+        symlink(&other, shims_dir.join("go")).expect("stale go link");
+        assert_eq!(
+            shim_status(&home, &active),
+            ("foreign_or_stale", shims::MANAGED.len() - 1)
+        );
+    }
 }

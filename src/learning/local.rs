@@ -5,7 +5,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::io;
 
-const MIN_TRUSTED_P90: usize = 5;
+// Match reduction.rs: once a project has three trusted local samples the
+// reduction evaluator applies its p90 floor, so persistence must retain that
+// floor before later churn can evict those rows.
+const MIN_TRUSTED_P90: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ProjectProfile {
@@ -187,4 +190,60 @@ pub(super) fn clear(c: &Connection) -> io::Result<()> {
     UPDATE jobs SET project=NULL,work=NULL WHERE project IS NOT NULL OR work IS NOT NULL;",
     )
     .map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn database() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE projects(project TEXT PRIMARY KEY, updated INTEGER NOT NULL);
+             CREATE TABLE profiles(project TEXT, work TEXT, data TEXT NOT NULL, PRIMARY KEY(project, work));
+             CREATE TABLE samples(project TEXT, work TEXT, slot INTEGER, data TEXT NOT NULL, PRIMARY KEY(project, work, slot));",
+        )
+        .unwrap();
+        c
+    }
+
+    fn trusted(peak: u64) -> Sample {
+        Sample {
+            peak_bytes: Some(peak),
+            duration_ms: 1_500,
+            readings: 3,
+            complete: true,
+            success: true,
+        }
+    }
+
+    #[test]
+    fn p90_floor_persists_with_three_or_four_trusted_samples_and_survives_eviction() {
+        for count in [3usize, 4] {
+            let c = database();
+            let id = [7u8; 32];
+            let work = Work::Typecheck;
+
+            for _ in 0..count {
+                record(&c, id, work, trusted(1_000)).unwrap();
+            }
+            let prof = profile(&c, id, work).unwrap();
+            // p90 1_000 + 50% margin = 1_500, above max 1_000 + 25% = 1_250.
+            assert_eq!(prof.high_water, Some(1_500), "count={count}");
+            assert_eq!(prof.max_peak, Some(1_000), "count={count}");
+
+            // Trusted light churn evicts the original heavy rows from the 32-row window.
+            for _ in 0..35 {
+                record(&c, id, work, trusted(100)).unwrap();
+            }
+            let retained = rows(&c, id, work).unwrap();
+            assert_eq!(retained.len(), 32);
+            assert!(retained.iter().all(|s| s.peak_bytes == Some(100)));
+            let prof = profile(&c, id, work).unwrap();
+            assert_eq!(prof.samples, 32);
+            assert_eq!(prof.max_peak, Some(1_000), "count={count}");
+            assert_eq!(prof.high_water, Some(1_500), "count={count}");
+        }
+    }
 }

@@ -367,7 +367,10 @@ fn run() -> io::Result<i32> {
                 puffkip::dashboard::demo()?;
             } else {
                 // Check the TTY before opening a socket or reading any host state.
-                puffkip::dashboard::run(status_query)?;
+                let mut query = DashboardQuery::default();
+                puffkip::dashboard::run_with_scan(|request, fresh_scan| {
+                    query.query(request, fresh_scan)
+                })?;
             }
             Ok(0)
         }
@@ -493,6 +496,67 @@ fn status_query(request: protocol::Request) -> io::Result<protocol::Response> {
         }));
     }
     Ok(response)
+}
+
+/// Dashboard-specific query helper. Daemon `Doctor` vitals are read fresh on
+/// every tick; the client-side observation scan is cached per host and reused
+/// unless the dashboard asks for a fresh scan. The general CLI `status_query`
+/// stays fresh for every caller.
+#[derive(Default)]
+struct DashboardQuery {
+    scan: Option<(String, Vec<String>)>,
+}
+
+impl DashboardQuery {
+    fn query(
+        &mut self,
+        request: protocol::Request,
+        fresh_scan: bool,
+    ) -> io::Result<protocol::Response> {
+        if !matches!(request, protocol::Request::Doctor) {
+            return status_query(request);
+        }
+        let mut response = protocol::local(&request)?;
+        let host = response.host.clone();
+        if let protocol::Reply::Doctor { diagnostics, .. } = &mut response.result {
+            diagnostics.push(format!("cli_version={}", puffkip::brand::VERSION));
+            let cached = if fresh_scan {
+                None
+            } else {
+                self.scan
+                    .as_ref()
+                    .filter(|(cached_host, _)| cached_host == &host)
+                    .map(|(_, lines)| lines.clone())
+            };
+            let lines = match cached {
+                Some(lines) => lines,
+                None => {
+                    let lines = dashboard_scan_lines(&host, diagnostics.as_slice());
+                    self.scan = Some((host, lines.clone()));
+                    lines
+                }
+            };
+            diagnostics.extend(lines);
+        }
+        Ok(response)
+    }
+}
+
+fn dashboard_scan_lines(host: &str, diagnostics: &[String]) -> Vec<String> {
+    let supported = protocol::Hello::from_doctor(diagnostics).supports(protocol::CAP_PROCESS_ROOTS);
+    puffkip::observation::report(|| {
+        if !supported {
+            return None;
+        }
+        let r = status_query(puffkip::protocol::Request::ProcessRoots).ok()?;
+        if r.host != host {
+            return None;
+        }
+        match r.result {
+            puffkip::protocol::Reply::ProcessRoots(roots) => Some(roots),
+            _ => None,
+        }
+    })
 }
 
 fn guard_service_change() -> io::Result<()> {

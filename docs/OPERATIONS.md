@@ -340,7 +340,7 @@ Since R36 the daemon re-examines every uncertain launch at startup and on each s
 * **External builder.** A Docker or Compose build runs outside the process group, so a dead client proves nothing about the builder. The ticket is held for 90 seconds from the moment it became uncertain, with reason `external_quarantine`. After that it closes as `quarantine_expired` only if the process group is dead and the daemon holds a memory sample at most 1.5 seconds old with admission not closed by pressure. Under pressure or with a stale sample it stays held.
 * **Admission meanwhile.** An uncertain ticket keeps its full reservation. If its process identity can still be verified, other work is admitted around it within the remaining budget. If identity cannot be verified, new grants freeze until it resolves. Start the daemon with `PUFFKIP_STRICT_UNCERTAIN=1` to freeze on any uncertain ticket, as before R36.
 
-The quarantine is a bounded wait, not proof that an external builder stopped. A builder that outlives it keeps consuming memory that the fresh sample then reflects. `puffkip reports incidents` lists each `uncertain` event, and `puffkip timeline N` shows how a ticket closed.
+The quarantine is a bounded wait, not proof that an external builder stopped. A builder that outlives it keeps consuming memory that the fresh sample then reflects. `puffkip incidents` lists each `uncertain` event, and `puffkip timeline N` shows how a ticket closed.
 
 Never resubmit work under a fresh ID to bypass a queue or an uncertain reservation. A lost client connection leaves the outcome unknown. Preserve the original ID with the host ID until the job reaches a terminal phase.
 
@@ -598,7 +598,7 @@ is never contacted. It starts `run --scope --mib 128`, reads `memory.high`,
 `memory.max` and `memory.swap.max` from the transient scope and expects
 exactly 134217728 in each. Then a bounded allocator inside a second scope
 writes memory until the kernel kills it, the scope's own `memory.events` must
-count an `oom_kill`, and `puffkip reports incidents` must hold one `scope_oom`
+count an `oom_kill`, and `puffkip incidents` must hold one `scope_oom`
 row for that ticket. The allocator stops by itself at four times the limit.
 
 The last line starts with `PASS`, `SKIP`, `FAIL` or `INCONCLUSIVE`. It exits 0

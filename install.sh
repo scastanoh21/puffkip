@@ -175,7 +175,7 @@ elif [ "$require" = 1 ] && command -v gh >/dev/null; then
 fi
 if [ "$signed" = none ]; then
     [ "$require" = 0 ] || unsigned 'Signature required but not verified. Need a .minisig, the pinned key and minisign, or gh with a build provenance attestation.'
-    [ -z "$pubkey" ] || printf '%s\n' 'Signature not verified. Install minisign and keep the .minisig file, or set PUFFKIP_REQUIRE_SIGNATURE=1.' >&2
+    [ -z "$pubkey" ] || printf '%s\n' 'Signature not verified. Check minisign and the matching .minisig file. Set PUFFKIP_REQUIRE_SIGNATURE=1 to require proof.' >&2
 fi
 # Stream exactly one regular member to a private path. Never unpack arbitrary paths.
 member=${file%.tar.gz}/bin/puffkip

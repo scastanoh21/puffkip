@@ -12,9 +12,12 @@
 //! includes speculative pages according to the kernel header, so speculative
 //! pages are not added again. Only free and inactive pages are credited under
 //! pressure, warmup, or active swap-out; when kernel pressure is normal and
-//! measured swap-out is zero, a conservative bounded fraction of purgeable and
-//! excess external file-cache pages (strictly capped below `total - wired -
-//! compressed`) may be added. The physical footprint of the compressor is
+//! measured swap-out is zero, a conservative bounded fraction of purgeable
+//! pages conservatively outside free, inactive, and external pages plus excess
+//! external file-cache pages beyond inactive pages (strictly capped below
+//! `total - wired - compressed`) may be added. Purgeable pages may overlap
+//! those categories, so their full bytes are subtracted before crediting to
+//! avoid double counting. The physical footprint of the compressor is
 //! reported in diagnostics (`compressed_bytes`, alongside `free_bytes` and
 //! `reclaimable_bytes`) and never credited, and logical uncompressed pages
 //! held by the compressor are never treated as reclaimable capacity.
@@ -255,11 +258,15 @@ fn accounting_detail_lines(accounting: Accounting) -> [String; 3] {
 /// conservative fraction of purgeable pages (50%) plus external file-cache
 /// pages beyond `inactive_pages` (25%) is added, strictly capped below
 /// `total - wired - compressed` (at 7/8 of non-wired, non-compressed memory,
-/// never reducing below `free + inactive`). Under warning/critical/unknown
-/// pressure or any non-zero/unknown swap-out rate, accounting drops back to
-/// `free + inactive`. Compressor pages occupy physical memory and are excluded
-/// from available capacity. Any value that cannot fit inside physical memory is
-/// rejected so the caller fails closed instead of emitting an impossible sample.
+/// never reducing below `free + inactive`). Purgeable pages can overlap free,
+/// inactive, and external pages, so free, inactive, and external bytes are
+/// subtracted from `purgeable` with saturation before applying the 50%
+/// fraction; overlapping purgeable pages are never counted twice. Under
+/// warning/critical/unknown pressure or any non-zero/unknown swap-out rate,
+/// accounting drops back to `free + inactive`. Compressor pages occupy physical
+/// memory and are excluded from available capacity. Any value that cannot fit
+/// inside physical memory is rejected so the caller fails closed instead of
+/// emitting an impossible sample.
 fn account_memory(
     counters: VmCounters,
     page_size: u64,
@@ -292,7 +299,15 @@ fn account_memory(
 
     let calm = sysctl_level == Some(LEVEL_NORMAL) && swapout_bytes_per_sec == Some(0);
     let bonus = if calm {
-        let purgeable_credit = purgeable / 2;
+        // Purgeable pages can overlap free, inactive, and external pages that
+        // are already credited below. Subtract those categories with saturation
+        // before crediting so overlap can never be double counted; the union
+        // bound is deliberately conservative when counters are ambiguous.
+        let purgeable_outside_base_and_external = purgeable
+            .saturating_sub(free)
+            .saturating_sub(inactive)
+            .saturating_sub(external);
+        let purgeable_credit = purgeable_outside_base_and_external / 2;
         let excess_external = external.saturating_sub(inactive);
         let external_credit = excess_external / 4;
         let raw_bonus = purgeable_credit.saturating_add(external_credit);
@@ -1191,7 +1206,7 @@ mod tests {
             free_pages: gib_pages / 2,       // 0.5 GiB
             inactive_pages: 2 * gib_pages,   // 2.0 GiB
             wired_pages: 4 * gib_pages,      // 4.0 GiB
-            purgeable_pages: gib_pages,      // 1.0 GiB -> 50% = 0.5 GiB
+            purgeable_pages: gib_pages,      // 1.0 GiB overlaps free/inactive/external -> 0 credit
             external_pages: 10 * gib_pages,  // 10.0 GiB -> 25% of (10 - 2) = 2.0 GiB
             compressor_pages: 3 * gib_pages, // 3.0 GiB
             swapouts_pages: 0,
@@ -1199,7 +1214,7 @@ mod tests {
         let base_free = snapshot.free_pages * page;
         let base_inactive = snapshot.inactive_pages * page;
         let base_available = base_free + base_inactive;
-        let expected_bonus = (GIB / 2) + (8 * GIB / 4); // 2.5 GiB
+        let expected_bonus = 8 * GIB / 4; // 2.0 GiB; overlapping purgeable adds nothing
 
         // Calm + zero swapout credits conservative reclaimable cache.
         let calm = account_memory(snapshot, page, total, Some(LEVEL_NORMAL), Some(0))
@@ -1239,12 +1254,13 @@ mod tests {
             assert_eq!(swapping.available, base_available);
         }
 
-        // Excessive purgeable/external counts are capped sensibly below `total - wired - compressed`.
+        // Excessive non-overlapping purgeable/external counts are capped
+        // sensibly below `total - wired - compressed`.
         let capped_snapshot = VmCounters {
             free_pages: gib_pages,
             inactive_pages: gib_pages,
             wired_pages: 4 * gib_pages,
-            purgeable_pages: 20 * gib_pages,
+            purgeable_pages: 60 * gib_pages,
             external_pages: 20 * gib_pages,
             compressor_pages: 4 * gib_pages,
             swapouts_pages: 0,
@@ -1254,6 +1270,70 @@ mod tests {
             .expect("capped accounting valid");
         assert_eq!(capped.available, non_locked * 7 / 8);
         assert!(capped.available < non_locked);
+    }
+
+    #[test]
+    fn accounting_never_double_counts_purgeable_overlaps() {
+        let page = 16 * 1024;
+        let gib_pages = GIB / page;
+        let total = 64 * GIB;
+
+        // Purgeable bytes lying entirely inside already-credited free and
+        // inactive pages earn no additional bonus.
+        let base_overlap = VmCounters {
+            free_pages: gib_pages,
+            inactive_pages: 2 * gib_pages,
+            wired_pages: 8 * gib_pages,
+            purgeable_pages: 3 * gib_pages,
+            external_pages: 0,
+            compressor_pages: 4 * gib_pages,
+            swapouts_pages: 0,
+        };
+        let base_result = account_memory(base_overlap, page, total, Some(LEVEL_NORMAL), Some(0))
+            .expect("base-overlap accounting valid");
+        assert_eq!(base_result.reclaimable, 2 * GIB);
+        assert_eq!(base_result.available, 3 * GIB);
+
+        // Purgeable pages overlapping external pages cannot add a separate
+        // purgeable credit; the bonus equals the result with no purgeable
+        // pages present and only the conservative external fraction remains.
+        let external_overlap = VmCounters {
+            free_pages: gib_pages,
+            inactive_pages: gib_pages,
+            wired_pages: 8 * gib_pages,
+            purgeable_pages: 5 * gib_pages,
+            external_pages: 5 * gib_pages,
+            compressor_pages: 4 * gib_pages,
+            swapouts_pages: 0,
+        };
+        let without_purgeable = VmCounters {
+            purgeable_pages: 0,
+            ..external_overlap
+        };
+        let overlap_result =
+            account_memory(external_overlap, page, total, Some(LEVEL_NORMAL), Some(0))
+                .expect("external-overlap accounting valid");
+        let baseline_result =
+            account_memory(without_purgeable, page, total, Some(LEVEL_NORMAL), Some(0))
+                .expect("baseline accounting valid");
+        assert_eq!(overlap_result, baseline_result);
+        assert_eq!(overlap_result.reclaimable, GIB + (4 * GIB / 4));
+
+        // Only purgeable bytes conservatively beyond free, inactive, and
+        // external can receive the 50% fraction.
+        let disjoint_purgeable = VmCounters {
+            free_pages: gib_pages,
+            inactive_pages: gib_pages,
+            wired_pages: 8 * gib_pages,
+            purgeable_pages: 4 * gib_pages,
+            external_pages: 0,
+            compressor_pages: 4 * gib_pages,
+            swapouts_pages: 0,
+        };
+        let disjoint = account_memory(disjoint_purgeable, page, total, Some(LEVEL_NORMAL), Some(0))
+            .expect("disjoint purgeable accounting valid");
+        assert_eq!(disjoint.reclaimable, 2 * GIB); // 1 GiB inactive + 50% of 2 GiB
+        assert_eq!(disjoint.available, 3 * GIB);
     }
 
     #[test]

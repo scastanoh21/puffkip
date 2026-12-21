@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target/debug/puffkip"
 STANDARD = ["pnpm", "cargo", "tsc", "vite", "vitest", "docker", "docker-compose"]
 EXTENDED = [*STANDARD, "node", "rustc"]
+POLYGLOT = ["npm", "yarn", "bun", "go"]
+MANAGED = [*EXTENDED, *POLYGLOT]
 PERF_REPS = 10
 BASH = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
 
@@ -60,7 +62,7 @@ def expect_ok(result, label):
 def write_fake_tools(directory, label):
     """Create mise-like tool shims that report cwd, environment and exact argv."""
     directory.mkdir(parents=True, exist_ok=True)
-    for tool in EXTENDED:
+    for tool in MANAGED:
         path = directory / tool
         path.write_text(
             f"""#!/bin/sh
@@ -141,14 +143,14 @@ def assert_profile(shims_dir, expected):
         assert entry.is_symlink(), f"{entry} is not a symlink"
         assert entry.exists(), f"{entry} is a broken symlink"
         assert entry.resolve() == active, f"{entry} -> {entry.resolve()}, expected {active}"
-    for tool in set(EXTENDED) - set(expected):
+    for tool in set(MANAGED) - set(expected):
         assert not os.path.lexists(shims_dir / tool), (
             f"unexpected profile entry {shims_dir / tool}"
         )
 
 
 def assert_no_managed(shims_dir):
-    for tool in EXTENDED:
+    for tool in MANAGED:
         assert not os.path.lexists(shims_dir / tool), (
             f"managed entry was not removed: {shims_dir / tool}"
         )
@@ -226,7 +228,7 @@ def test_profiles_and_shell(home):
         cli(home, env, "shims", "enable", "extended", "--shell", "bash", "--yes"),
         "shims enable extended",
     )
-    assert_profile(shims, EXTENDED)
+    assert_profile(shims, MANAGED)
     paths = path_after_rc(home, env, cwd=project)
     assert paths[0] == str(shims) and paths.count(str(shims)) == 1, paths
     rc_extended = rc.read_text()
@@ -237,7 +239,7 @@ def test_profiles_and_shell(home):
     assert rc.read_text() == rc_extended, "repeated enable changed .bashrc"
     paths = path_after_rc(home, env, cwd=project)
     assert paths.count(str(shims)) == 1, paths
-    for tool in ("node", "rustc"):
+    for tool in ("node", "rustc", *POLYGLOT):
         assert resolved_after_rc(home, env, tool, cwd=project) == shims / tool
         extra_args = ["--version", "arg with spaces", ""]
         result = bash_rc(
@@ -257,7 +259,8 @@ def test_profiles_and_shell(home):
     )
     assert_profile(shims, STANDARD)
     assert resolved_after_rc(home, env, "cargo", cwd=project) == shims / "cargo"
-    assert resolved_after_rc(home, env, "node", cwd=project) == mise / "node"
+    for tool in ("node", "rustc", *POLYGLOT):
+        assert resolved_after_rc(home, env, tool, cwd=project) == mise / tool
     paths = path_after_rc(home, env, cwd=project)
     assert paths.count(str(shims)) == 1, paths
     assert rc.read_text().startswith(original_rc)
@@ -408,12 +411,13 @@ def test_fast_bypass_without_daemon(home):
         cli(home, env, "shims", "enable", "extended", "--shell", "bash", "--yes"),
         "enable extended for bypass checks",
     )
+    assert_profile(shims, MANAGED)
     env_self = clean_env(
         home, [shims, mise], SHIM_PASSTHROUGH="bypass"
     )
     before = snapshot(home)
     slowest = 0.0
-    for tool in EXTENDED:
+    for tool in MANAGED:
         for command in (
             [BINARY, "shims", "exec", "--", tool, "--version"],
             [shims / tool, "--version"],
@@ -428,7 +432,7 @@ def test_fast_bypass_without_daemon(home):
     after = snapshot(home)
     assert before == after, "ordinary bypass created scheduler or daemon files"
     print(
-        f"fast bypass without daemon for {len(EXTENDED)} tools (exec and installed "
+        f"fast bypass without daemon for {len(MANAGED)} tools (exec and installed "
         f"shim), slowest={slowest * 1000:.1f} ms, no state files created"
     )
 
@@ -507,7 +511,7 @@ def test_non_clobber_collision(home):
     )
     assert foreign.read_text() == "foreign cargo file\n"
     assert rc.read_text() == original_rc
-    for tool in EXTENDED:
+    for tool in MANAGED:
         if tool != "cargo":
             assert not os.path.lexists(shims / tool), (
                 f"managed entry remains after disable: {shims / tool}"

@@ -17,8 +17,6 @@ const DEFAULT_EVENTS_LIMIT: u16 = 20;
 const DEFAULT_STATUS_GROUP_BY: &str = "session";
 const DEFAULT_STATUS_LIMIT: u16 = 12;
 const STATUS_GROUP_BY: [&str; 4] = ["agent", "session", "project", "worktree"];
-/// Known agent categories, from the single catalog in `origin`.
-const STATUS_AGENTS: [&str; crate::origin::AGENTS.len()] = crate::origin::AGENTS;
 
 const PARSE_ERROR: (i64, &str) = (-32700, "Parse error");
 const INVALID_REQUEST: (i64, &str) = (-32600, "Invalid Request");
@@ -266,8 +264,11 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "agent": {
                         "type": "string",
-                        "enum": STATUS_AGENTS,
-                        "description": "Restrict grouped status to a known agent category."
+                        "minLength": 1,
+                        "maxLength": crate::origin::MAX_AGENT_NAME,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$",
+                        "not": { "enum": ["unknown", "conflict"] },
+                        "description": "Restrict grouped status to a known agent such as claude or omp, or any other safe agent name."
                     },
                     "session": {
                         "type": "string",
@@ -449,7 +450,7 @@ fn parse_tool_arguments(
             };
             let agent = match arguments.get("agent") {
                 None => None,
-                Some(Value::String(value)) if STATUS_AGENTS.contains(&value.as_str()) => {
+                Some(Value::String(value)) if crate::origin::safe_agent(value) => {
                     Some(value.clone())
                 }
                 Some(_) => return Err(INVALID_PARAMS),
@@ -829,9 +830,17 @@ mod tests {
             json!(["agent", "session", "project", "worktree"])
         );
         assert_eq!(status["group_by"]["default"], "session");
+        assert!(status["agent"].get("enum").is_none());
+        assert_eq!(status["agent"]["type"], "string");
+        assert_eq!(status["agent"]["minLength"], 1);
+        assert_eq!(status["agent"]["maxLength"], 32);
         assert_eq!(
-            status["agent"]["enum"],
-            json!(["claude", "codex", "opencode", "pi", "agy", "omp"])
+            status["agent"]["pattern"],
+            "^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$"
+        );
+        assert_eq!(
+            status["agent"]["not"]["enum"],
+            json!(["unknown", "conflict"])
         );
         for key in ["session", "project", "worktree"] {
             assert_eq!(status[key]["pattern"], "^[0-9a-f]{64}$");
@@ -941,6 +950,93 @@ mod tests {
     }
 
     #[test]
+    fn status_agent_filter_accepts_safe_custom_names() {
+        let names = [
+            "claude",
+            "codex",
+            "opencode",
+            "pi",
+            "agy",
+            "omp",
+            "aider",
+            "goose-cli",
+            "my_agent.v2",
+            "Agent9",
+            "gemini",
+            "Claude",
+        ];
+        let lines: Vec<String> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                call(
+                    index as u64 + 1,
+                    "status",
+                    json!({ "host": HOST, "agent": name }),
+                )
+            })
+            .collect();
+        let (responses, seen) = exchange(&lines, HOST, |query| Ok(synthetic_result(query)));
+        assert_eq!(responses.len(), names.len());
+        assert_eq!(seen.len(), names.len());
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(
+                seen[index],
+                Query::Grouped {
+                    group_by: "session".to_owned(),
+                    agent: Some((*name).to_owned()),
+                    session: None,
+                    project: None,
+                    worktree: None,
+                    after: 0,
+                    limit: DEFAULT_STATUS_LIMIT,
+                }
+            );
+            assert_eq!(text_result(&responses[index])["groups"][0]["agent"], *name);
+        }
+    }
+
+    #[test]
+    fn status_agent_filter_rejects_paths_reserved_words_and_unsafe_names() {
+        let long = "a".repeat(crate::origin::MAX_AGENT_NAME + 1);
+        let unsafe_names = [
+            "",
+            "unknown",
+            "conflict",
+            ".",
+            "..",
+            ".hidden",
+            "-flag",
+            "a/b",
+            "../a",
+            "a\\b",
+            "a b",
+            "a\nb",
+            "a\0b",
+            "agént",
+            long.as_str(),
+        ];
+        let lines: Vec<String> = unsafe_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                call(
+                    index as u64 + 1,
+                    "status",
+                    json!({ "host": HOST, "agent": name }),
+                )
+            })
+            .collect();
+        let (responses, seen) = exchange(&lines, HOST, |query| Ok(synthetic_result(query)));
+        assert!(seen.is_empty());
+        assert_eq!(responses.len(), unsafe_names.len());
+        for response in &responses {
+            assert_eq!(error_code(response), -32602);
+            assert!(response.get("result").is_none());
+        }
+    }
+
+    #[test]
     fn status_filters_reject_invalid_values_and_mutations_before_callbacks() {
         let digest_short = "a".repeat(63);
         let digest_long = "a".repeat(65);
@@ -950,8 +1046,8 @@ mod tests {
             call(1, "status", json!({ "host": HOST, "group_by": "ticket" })),
             call(2, "status", json!({ "host": HOST, "group_by": "Session" })),
             call(3, "status", json!({ "host": HOST, "group_by": null })),
-            call(4, "status", json!({ "host": HOST, "agent": "gemini" })),
-            call(5, "status", json!({ "host": HOST, "agent": "Claude" })),
+            call(4, "status", json!({ "host": HOST, "agent": "unknown" })),
+            call(5, "status", json!({ "host": HOST, "agent": "conflict" })),
             call(6, "status", json!({ "host": HOST, "agent": 1 })),
             call(
                 7,

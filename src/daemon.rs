@@ -20,7 +20,15 @@ use std::{
 mod admission;
 mod fair;
 mod settings;
+struct Peer {
+    socket: UnixStream,
+    pid: u32,
+    accepted: Instant,
+    frame: ipc::Incoming,
+}
 struct Queue {
+    incoming: Vec<Peer>,
+    frames: BTreeMap<usize, ipc::Incoming>,
     strict_uncertain: bool,
     epoch: String,
     turns: fair::Turns,
@@ -521,6 +529,7 @@ impl Queue {
             remap(&mut self.observations, index);
             remap(&mut self.issued, index);
             remap(&mut self.finishing, index);
+            remap(&mut self.frames, index);
             self.ignore_before = tickets
                 .get(self.ignore_before)
                 .map_or(jobs.len(), |t| jobs.partition_point(|j| j.ticket < *t));
@@ -555,45 +564,26 @@ impl Queue {
                 {
                     self.state.cancel(i, "bind_expired")?;
                     self.streams.remove(&i);
+                    self.frames.remove(&i);
                     self.issued.remove(&i);
                     continue;
                 }
                 let socket = stream;
-                socket.set_nonblocking(true)?;
-                let mut byte = [0u8];
-                // SAFETY: socket is open and byte points to one writable byte.
-                use std::os::fd::AsRawFd;
-                let n = unsafe {
-                    libc::recv(
-                        socket.as_raw_fd(),
-                        byte.as_mut_ptr().cast(),
-                        1,
-                        libc::MSG_PEEK,
-                    )
-                };
-                let error = io::Error::last_os_error();
-                socket.set_nonblocking(false)?;
-                if !self.finishing.contains_key(&i)
-                    && n < 0
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    )
-                {
-                    continue;
-                }
                 let pending = self.finishing.remove(&i);
                 let since = pending.as_ref().map_or_else(Instant::now, |(t, _)| *t);
                 let finish = if let Some((_, request)) = pending {
                     Some(request)
-                } else if n > 0 {
-                    ipc::receive_with_deadline::<Request>(
-                        &mut socket.try_clone()?,
-                        Instant::now() + Duration::from_millis(100),
-                    )
-                    .ok()
                 } else {
-                    None
+                    socket.set_nonblocking(true)?;
+                    let read = self.frames.entry(i).or_default().poll::<Request>(socket);
+                    socket.set_nonblocking(false)?;
+                    match read {
+                        Ok(None) => continue,
+                        result => {
+                            self.frames.remove(&i);
+                            result.ok().flatten()
+                        }
+                    }
                 };
                 if let Some(Request::Bind {
                     id,
@@ -710,6 +700,7 @@ impl Queue {
                             ),
                         );
                         self.streams.remove(&i);
+                        self.frames.remove(&i);
                         self.issued.remove(&i);
                         self.observations.remove(&i);
                         continue;
@@ -763,6 +754,7 @@ impl Queue {
                     self.state.transition(i, Phase::Uncertain)?;
                 }
                 self.streams.remove(&i);
+                self.frames.remove(&i);
                 self.issued.remove(&i);
                 self.observations.remove(&i);
             } else if !ipc::connected(stream).unwrap_or(false) {
@@ -863,30 +855,52 @@ impl Queue {
             self.streams.insert(i, socket);
         } else {
             self.state.cancel(i, "never_started")?;
+            self.frames.remove(&i);
             self.issued.remove(&i);
         }
         Ok(())
     }
 
     fn accept(&mut self, listener: &UnixListener) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_millis(50);
         for _ in 0..16 {
-            if Instant::now() >= deadline {
+            if self.incoming.len() >= 64 {
                 break;
             }
-            let (mut socket, _) = match listener.accept() {
+            let (socket, _) = match listener.accept() {
                 Ok(pair) => pair,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             };
-            let Ok(peer) = ipc::authenticate(&socket) else {
+            let Ok(pid) = ipc::authenticate(&socket) else {
                 continue;
             };
-            socket.set_nonblocking(false)?;
-            socket.set_write_timeout(Some(Duration::from_millis(50)))?;
-            if let Ok(request) = ipc::receive_with_deadline(&mut socket, deadline) {
-                self.handle(socket, peer, request)?;
+            socket.set_nonblocking(true)?;
+            self.incoming.push(Peer {
+                socket,
+                pid,
+                accepted: Instant::now(),
+                frame: Default::default(),
+            });
+        }
+        let turn = Instant::now();
+        for mut peer in std::mem::take(&mut self.incoming) {
+            if peer.accepted.elapsed() >= Duration::from_secs(2) {
+                continue;
+            }
+            if turn.elapsed() >= Duration::from_millis(50) {
+                self.incoming.push(peer);
+                continue;
+            }
+            match peer.frame.poll::<Request>(&peer.socket) {
+                Ok(None) => self.incoming.push(peer),
+                Ok(Some(request)) => {
+                    peer.socket.set_nonblocking(false)?;
+                    peer.socket
+                        .set_write_timeout(Some(Duration::from_millis(250)))?;
+                    self.handle(peer.socket, peer.pid, request)?;
+                }
+                Err(_) => continue,
             }
         }
         Ok(())
@@ -1000,6 +1014,8 @@ fn serve_inner(
         state,
         streams: BTreeMap::new(),
         issued: BTreeMap::new(),
+        incoming: Default::default(),
+        frames: Default::default(),
         finishing: Default::default(),
         reading,
         start,
@@ -1097,6 +1113,8 @@ mod tests {
             state,
             streams: BTreeMap::from([(index, server)]),
             issued: BTreeMap::from([(index, Instant::now() - Duration::from_secs(11))]),
+            incoming: Default::default(),
+            frames: Default::default(),
             finishing: Default::default(),
             reading: Reading {
                 sample: None,

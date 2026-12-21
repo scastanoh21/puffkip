@@ -280,6 +280,8 @@ mod tests {
             state: State::open(dir).unwrap(),
             streams: Default::default(),
             issued: Default::default(),
+            incoming: Default::default(),
+            frames: Default::default(),
             finishing: Default::default(),
             margin: 100,
             start: Instant::now(),

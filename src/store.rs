@@ -56,21 +56,21 @@ impl Launch {
     }
 
     fn resolved(&mut self, now: u64, healthy: bool) -> bool {
-        self.check(now, healthy, crate::scope::populated)
+        self.check(now, healthy, crate::scope::state)
     }
 
     fn check(
         &mut self,
         now: u64,
         healthy: bool,
-        populated: impl FnOnce(&Path) -> io::Result<bool>,
+        state: impl FnOnce(&Path) -> io::Result<crate::scope::ScopeState>,
     ) -> bool {
         let stopped = self.groups_stopped();
         self.identity_verified = stopped.is_ok();
         if self.scoped {
-            let population = self.scope_path.as_deref().map(populated);
-            self.identity_verified &= matches!(population, Some(Ok(_)));
-            if !matches!(population, Some(Ok(false))) {
+            let state = self.scope_path.as_deref().map(state);
+            self.identity_verified &= matches!(state, Some(Ok(_)));
+            if !matches!(state, Some(Ok(scope)) if scope.cleared()) {
                 return false;
             }
         }
@@ -783,6 +783,7 @@ mod tests {
     use super::*;
     #[test]
     fn legacy_scope_and_identity_errors_fail_closed_until_verified() {
+        use crate::scope::ScopeState;
         let mut launch: Launch = serde_json::from_value(serde_json::json!({
             "leader":{"boot":"prior-boot","pid":77,"group":77,"parent":1,"started":5},
             "scoped":true,"external":false,"oom":null,"main_exit":null
@@ -791,13 +792,60 @@ mod tests {
         assert!(!launch.resolved(0, false));
         assert!(!launch.identity_verified);
         launch.scope_path = Some("fixture.scope".into());
-        assert!(!launch.check(0, false, |_| Ok(true)));
+        assert!(!launch.check(0, false, |_| Ok(ScopeState::Populated)));
         assert!(launch.identity_verified);
         assert!(!launch.check(0, false, |_| Err(io::Error::other("missing"))));
         assert!(!launch.identity_verified);
-        assert!(launch.check(0, false, |_| Ok(false)));
+        assert!(launch.check(0, false, |_| Ok(ScopeState::Empty)));
+        assert!(launch.check(0, false, |_| Ok(ScopeState::Removed)));
         launch.leader.group += 1;
-        assert!(!launch.check(0, false, |_| Ok(false)));
+        assert!(!launch.check(0, false, |_| Ok(ScopeState::Removed)));
+        assert!(!launch.identity_verified);
+    }
+
+    #[test]
+    fn scoped_launch_reconciles_after_stopped_and_scope_removed_only_with_evidence() {
+        use crate::scope::ScopeState;
+        let mut launch: Launch = serde_json::from_value(serde_json::json!({
+            "leader":{"boot":"prior-boot","pid":77,"group":77,"parent":1,"started":5},
+            "scoped":true,"external":false,"oom":null,"main_exit":null
+        }))
+        .unwrap();
+        assert!(!launch.check(0, false, |_| Ok(ScopeState::Removed)));
+        assert!(!launch.identity_verified);
+
+        launch.scope_path = Some("user.slice/user@1000.service/app.slice/fixture.scope".into());
+        assert!(!launch.check(0, false, |path| {
+            assert_eq!(
+                path,
+                Path::new("user.slice/user@1000.service/app.slice/fixture.scope")
+            );
+            Ok(ScopeState::Populated)
+        }));
+        assert!(launch.identity_verified);
+
+        for state in [ScopeState::Empty, ScopeState::Removed] {
+            assert!(launch.check(0, false, |_| Ok(state)));
+            assert!(launch.identity_verified);
+        }
+
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!launch.check(0, false, |_| Err(io::Error::new(kind, "unverified"))));
+            assert!(!launch.identity_verified);
+        }
+
+        launch.scope_path = None;
+        let mut called = false;
+        assert!(!launch.check(0, false, |_| {
+            called = true;
+            Ok(ScopeState::Removed)
+        }));
+        assert!(!called);
         assert!(!launch.identity_verified);
     }
 

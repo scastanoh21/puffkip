@@ -6,15 +6,10 @@
 //! closed connection, and typed views such as [`Hello`] and [`Health`] are
 //! decoded from replies every daemon already sends, so exhaustive matches on
 //! [`Reply`] elsewhere keep compiling. Every local caller talks to the daemon
-//! through [`exchange`], which bounds both directions of one round trip.
+//! through [`exchange`], which bounds one round trip with one total deadline.
 use crate::policy::Decision;
 use serde::{Deserialize, Serialize};
-use std::{
-    io,
-    os::unix::{fs::FileTypeExt, net::UnixStream},
-    path::Path,
-    time::Duration,
-};
+use std::{io, path::Path, time::Duration};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
@@ -392,28 +387,12 @@ impl Reply {
 
 /// One bounded, authenticated request/response with the daemon at `path`.
 ///
-/// The socket must be a socket, not a symlink. Reads and writes are each
-/// bounded by `timeout`. Errors keep their [`io::ErrorKind`] so callers can
+/// The socket must be a socket, not a symlink. A single total deadline of
+/// `timeout` bounds the whole exchange, including sending the request and
+/// receiving the reply. Errors keep their [`io::ErrorKind`] so callers can
 /// classify them, for example with [`offline`], instead of matching text.
 pub fn exchange(path: &Path, request: &Request, timeout: Duration) -> io::Result<Response> {
-    if timeout.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "exchange timeout must be positive",
-        ));
-    }
-    if !path.symlink_metadata()?.file_type().is_socket() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "local daemon socket is not a socket",
-        ));
-    }
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    crate::ipc::authenticate(&stream)?;
-    crate::ipc::send(&mut stream, request)?;
-    crate::ipc::receive(&mut stream)
+    crate::ipc::exchange_timeout(path, request, timeout)
 }
 
 /// [`exchange`] with this user's daemon and [`EXCHANGE_TIMEOUT`].
@@ -624,6 +603,61 @@ mod tests {
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
         done.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn exchange_and_exchange_timeout_reject_symlinked_socket_and_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+
+        for error in [
+            exchange(&link, &Request::Status, EXCHANGE_TIMEOUT).unwrap_err(),
+            crate::ipc::exchange_timeout(&link, &Request::Status, EXCHANGE_TIMEOUT).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        for error in [
+            exchange(&socket, &Request::Status, Duration::ZERO).unwrap_err(),
+            crate::ipc::exchange_timeout(&socket, &Request::Status, Duration::ZERO).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn exchange_enforces_one_total_deadline_on_trickled_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut answered, _) = listener.accept().unwrap();
+            let _: Request = crate::ipc::receive(&mut answered).unwrap();
+            let payload = serde_json::to_vec(&Response {
+                host: "h".into(),
+                result: Reply::Ok,
+            })
+            .unwrap();
+            let mut frame = Vec::with_capacity(9 + payload.len());
+            frame.extend_from_slice(b"PUFF");
+            frame.push(2);
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&payload);
+            use std::io::Write;
+            for chunk in frame.chunks(8) {
+                std::thread::sleep(Duration::from_millis(55));
+                if answered.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let error = exchange(&path, &Request::Status, Duration::from_millis(150)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
         server.join().unwrap();
     }
 }

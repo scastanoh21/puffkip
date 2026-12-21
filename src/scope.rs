@@ -47,6 +47,26 @@ pub struct Scope {
     oom_kill_baseline: u64,
 }
 
+/// Verified state of a previously recorded scope cgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopeState {
+    Populated,
+    Empty,
+    Removed,
+}
+
+impl ScopeState {
+    /// Whether the scope no longer holds work and may be reconciled.
+    pub(crate) fn cleared(self) -> bool {
+        !matches!(self, Self::Populated)
+    }
+}
+
+enum Located {
+    Present(PathBuf),
+    Removed,
+}
+
 pub(crate) fn unit_for(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -80,13 +100,26 @@ pub(crate) fn verified_path(pid: u32, unit: &str, bytes: u64) -> Option<PathBuf>
     }
 }
 
-pub(crate) fn populated(relative: &Path) -> io::Result<bool> {
+pub(crate) fn state(relative: &Path) -> io::Result<ScopeState> {
     Scope {
         root: "/sys/fs/cgroup".into(),
         relative: relative.into(),
         oom_kill_baseline: 0,
     }
-    .populated()
+    .state()
+}
+
+fn mounted_cgroup_root(root: &Path) -> io::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(root)?;
+    if !std::fs::metadata(&canonical)?.is_dir() {
+        return Err(invalid("cgroup root is not a directory"));
+    }
+    let raw = read_control_file(&canonical.join("cgroup.controllers"), MAX_CONTROL_FILE)?;
+    let text = std::str::from_utf8(&raw).map_err(|_| invalid("cgroup controllers is not utf8"))?;
+    if !text.split_whitespace().any(|name| name == "memory") {
+        return Err(unsupported("cgroup v2 memory controller unavailable"));
+    }
+    Ok(canonical)
 }
 
 impl Scope {
@@ -105,15 +138,54 @@ impl Scope {
         }
     }
 
-    /// Whether `cgroup.events` reports the scope as populated.
-    pub fn populated(&self) -> io::Result<bool> {
-        let dir = self.cgroup_dir()?;
+    fn state(&self) -> io::Result<ScopeState> {
+        let dir = match self.locate()? {
+            Located::Present(dir) => dir,
+            Located::Removed => return Ok(ScopeState::Removed),
+        };
         let raw = read_control_file(&dir.join("cgroup.events"), MAX_CONTROL_FILE)?;
         let text = std::str::from_utf8(&raw).map_err(|_| invalid("control file is not utf8"))?;
         match parse_control_field(text, "populated")? {
-            0 => Ok(false),
-            1 => Ok(true),
+            0 => Ok(ScopeState::Empty),
+            1 => Ok(ScopeState::Populated),
             _ => Err(invalid("invalid populated value")),
+        }
+    }
+
+    /// Whether `cgroup.events` reports the scope as populated. A scope whose
+    /// verified directory was removed under a mounted cgroup hierarchy is no
+    /// longer populated; missing files or permissions remain errors.
+    pub fn populated(&self) -> io::Result<bool> {
+        Ok(matches!(self.state()?, ScopeState::Populated))
+    }
+
+    fn locate(&self) -> io::Result<Located> {
+        validate_relative_path(&self.relative)?;
+        let root = std::fs::canonicalize(&self.root)?;
+        let candidate = root.join(&self.relative);
+        match std::fs::canonicalize(&candidate) {
+            Ok(canonical) => {
+                if canonical == root || !canonical.starts_with(&root) {
+                    return Err(invalid("cgroup path escapes root"));
+                }
+                if !std::fs::metadata(&canonical)?.is_dir() {
+                    return Err(invalid("cgroup path is not a directory"));
+                }
+                Ok(Located::Present(canonical))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&candidate) {
+                    Err(meta_error) if meta_error.kind() == io::ErrorKind::NotFound => {}
+                    Err(meta_error) => return Err(meta_error),
+                    Ok(_) => return Err(invalid("cgroup scope path is not a directory")),
+                }
+                let mounted = mounted_cgroup_root(&self.root)?;
+                if mounted != root {
+                    return Err(invalid("cgroup root changed"));
+                }
+                Ok(Located::Removed)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -1468,6 +1540,162 @@ mod tests {
 
         std::fs::remove_file(dir.join("cgroup.events")).unwrap();
         assert!(scope.populated().is_err());
+    }
+
+    #[test]
+    fn scope_state_distinguishes_removed_scope_from_missing_events_and_hierarchy() {
+        let make = || {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("cgroup");
+            let relative = PathBuf::from("user.slice/user@1000.service/app.slice/fixture.scope");
+            let scope = Scope {
+                root: root.clone(),
+                relative: relative.clone(),
+                oom_kill_baseline: 0,
+            };
+            std::fs::create_dir_all(root.join(&relative)).unwrap();
+            std::fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+            std::fs::write(
+                root.join(&relative).join("cgroup.events"),
+                "populated 1\nfrozen 0\n",
+            )
+            .unwrap();
+            (temp, root, relative, scope)
+        };
+
+        let (_temp, root, relative, scope) = make();
+        assert_eq!(scope.state().unwrap(), ScopeState::Populated);
+        assert!(scope.populated().unwrap());
+        std::fs::write(
+            root.join(&relative).join("cgroup.events"),
+            "populated 0\nfrozen 0\n",
+        )
+        .unwrap();
+        assert_eq!(scope.state().unwrap(), ScopeState::Empty);
+        assert!(!scope.populated().unwrap());
+
+        // A present scope with missing events is not a removed scope.
+        std::fs::remove_file(root.join(&relative).join("cgroup.events")).unwrap();
+        assert_eq!(scope.state().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            scope.populated().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Removing the previously verified directory under a mounted hierarchy
+        // is verified removal.
+        std::fs::remove_dir(root.join(&relative)).unwrap();
+        assert_eq!(scope.state().unwrap(), ScopeState::Removed);
+        assert!(!scope.populated().unwrap());
+
+        // Without cgroup.controllers evidence the hierarchy is not proven mounted.
+        std::fs::remove_file(root.join("cgroup.controllers")).unwrap();
+        assert!(scope.state().is_err());
+
+        // A hierarchy without the memory controller cannot have hosted the scope.
+        std::fs::write(root.join("cgroup.controllers"), "cpu pids\n").unwrap();
+        assert_eq!(
+            scope.state().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+
+        // Corrupt controllers or a vanished root stay fail-closed.
+        std::fs::write(root.join("cgroup.controllers"), [0xff, 0xfe]).unwrap();
+        assert!(scope.state().is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(scope.state().is_err());
+    }
+
+    #[test]
+    fn scope_state_does_not_treat_non_directories_or_escapes_as_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cgroup");
+        std::fs::create_dir_all(root.join("user.slice")).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+
+        let file_scope = Scope {
+            root: root.clone(),
+            relative: PathBuf::from("user.slice/not-a-directory.scope"),
+            oom_kill_baseline: 0,
+        };
+        std::fs::write(root.join("user.slice/not-a-directory.scope"), "x").unwrap();
+        assert_eq!(
+            file_scope.state().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("user.slice/escaped.scope")).unwrap();
+        let escaped_scope = Scope {
+            root: root.clone(),
+            relative: PathBuf::from("user.slice/escaped.scope"),
+            oom_kill_baseline: 0,
+        };
+        assert_eq!(
+            escaped_scope.state().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        std::os::unix::fs::symlink(
+            root.join("user.slice/missing-target"),
+            root.join("user.slice/dangling.scope"),
+        )
+        .unwrap();
+        let dangling_scope = Scope {
+            root: root.clone(),
+            relative: PathBuf::from("user.slice/dangling.scope"),
+            oom_kill_baseline: 0,
+        };
+        assert_eq!(
+            dangling_scope.state().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let traversal_scope = Scope {
+            root,
+            relative: PathBuf::from("../outside"),
+            oom_kill_baseline: 0,
+        };
+        assert_eq!(
+            traversal_scope.state().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_state_propagates_permission_errors_instead_of_treating_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cgroup");
+        let relative = PathBuf::from("user.slice/fixture.scope");
+        std::fs::create_dir_all(root.join(&relative)).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        std::fs::write(
+            root.join(&relative).join("cgroup.events"),
+            "populated 0\nfrozen 0\n",
+        )
+        .unwrap();
+        let scope = Scope {
+            root: root.clone(),
+            relative,
+            oom_kill_baseline: 0,
+        };
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(
+                root.join("user.slice"),
+                std::fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
+            let error = scope.state().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            std::fs::set_permissions(
+                root.join("user.slice"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

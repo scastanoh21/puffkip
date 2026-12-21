@@ -151,7 +151,8 @@ class Harness:
         daemon = self.spawn("daemon")
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            check(daemon.poll() is None, f"isolated daemon exited: {daemon.stderr.read().strip()}")
+            if daemon.poll() is not None:
+                raise AssertionError(f"isolated daemon exited: {daemon.stderr.read().strip()}")
             status = self.cli("status", "--json")
             if status.returncode == 0 and json.loads(status.stdout).get("host"):
                 return
@@ -201,7 +202,7 @@ class Harness:
         return found[0]
 
     def incidents(self):
-        return self.json("reports", "incidents", "--since", "30m").get("incidents", [])
+        return self.json("incidents", "--since", "30m").get("incidents", [])
 
     def readback(self):
         """(a) A live scope carries exactly the requested limits."""
@@ -245,7 +246,9 @@ class Harness:
         # The shell is the scope's main process. It outlives the allocator, which
         # the kernel selects as the largest member, and reads the counters of its
         # own scope before the scope disappears.
-        script = (f'cat /proc/self/cgroup > "{record}.tmp"; mv "{record}.tmp" "{record}"; '
+        # systemd can terminate surviving members when a sibling is OOM-killed.
+        # Let this bounded observer finish reading the kernel counters.
+        script = ("trap '' TERM; " f'cat /proc/self/cgroup > "{record}.tmp"; mv "{record}.tmp" "{record}"; '
                   f'/usr/bin/python3 -I -S "{program}"; code=$?; '
                   'scope=$(sed -n "s/^0:://p" /proc/self/cgroup); '
                   f'cat "/sys/fs/cgroup$scope/memory.events" > "{events}"; '

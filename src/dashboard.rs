@@ -27,10 +27,10 @@ use theme::{SIGNATURE, TerminalGuard, Theme, is_action_key, terminal_attached};
 
 /// Queue status, the selected ticket and animation refresh every second.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-/// `Doctor` carries host vitals and, through the CLI, a full client-side
-/// process scan for agent coverage and external builds. Outside the agents
-/// and diagnostics panels ask for it at this slower cadence so watching the
-/// queue does not keep scanning every process on the host.
+/// Daemon `Doctor` vitals refresh with every status tick. Only the full
+/// client-side process scan for agent coverage and external builds is
+/// throttled to this interval outside the agents and diagnostics panels, so
+/// watching the queue does not keep scanning every process on the host.
 const DOCTOR_INTERVAL: Duration = Duration::from_secs(10);
 const MIB: u64 = 1024 * 1024;
 const DETAIL_STEP: i32 = 3;
@@ -75,6 +75,15 @@ const DEMO_CPU_BP: [u64; 17] = [
 
 /// Run the interactive dashboard against the caller's query function.
 pub fn run(mut query: impl FnMut(Request) -> io::Result<Response>) -> io::Result<()> {
+    run_with_scan(move |request, _fresh_scan| query(request))
+}
+
+/// Run the interactive dashboard where the query function also receives
+/// whether `Doctor` should run a fresh client-side process scan. Daemon
+/// `Doctor` vitals are refreshed on every tick regardless.
+pub fn run_with_scan(
+    mut query: impl FnMut(Request, bool) -> io::Result<Response>,
+) -> io::Result<()> {
     if !terminal_attached(io::stdin().is_terminal(), io::stdout().is_terminal()) {
         return Err(io::Error::other(
             "dashboard requires an interactive terminal",
@@ -143,13 +152,13 @@ struct QuerySource<'a, F> {
     query: &'a mut F,
 }
 
-impl<F: FnMut(Request) -> io::Result<Response>> Source for QuerySource<'_, F> {
+impl<F: FnMut(Request, bool) -> io::Result<Response>> Source for QuerySource<'_, F> {
     fn settings(
         &mut self,
         cmd: crate::settings::Command,
         host: &str,
     ) -> io::Result<crate::settings::Snapshot> {
-        crate::settings::Snapshot::decode((self.query)(Request::Settings(cmd))?, Some(host))
+        crate::settings::Snapshot::decode((self.query)(Request::Settings(cmd), false)?, Some(host))
     }
     fn refresh(&mut self, app: &mut App) -> io::Result<()> {
         refresh_cycle(app, &mut *self.query, Instant::now())?;
@@ -160,7 +169,7 @@ impl<F: FnMut(Request) -> io::Result<Response>> Source for QuerySource<'_, F> {
     }
 
     fn refresh_why(&mut self, app: &mut App) -> io::Result<()> {
-        refresh_why(app, &mut *self.query)
+        refresh_why(app, &mut |request| (self.query)(request, false))
     }
 }
 
@@ -636,7 +645,7 @@ enum Overlay {
 
 impl Overlay {
     /// Panels that show the client-side process scan (agent coverage and
-    /// external builds) and therefore want a fresh `Doctor` every refresh.
+    /// external builds) and therefore want a fresh scan every refresh.
     fn needs_live_scan(self) -> bool {
         matches!(self, Self::Diagnostics | Self::Agents)
     }
@@ -650,9 +659,12 @@ struct App {
     pinned_host: Option<String>,
     status: Option<StatusView>,
     doctor: Option<DoctorView>,
-    /// When the last `Doctor` reading was applied. `None` forces a reading on
-    /// the next refresh.
-    doctor_at: Option<Instant>,
+    /// When the last fresh local process scan was applied. `None` forces a
+    /// scan on the next refresh.
+    scan_at: Option<Instant>,
+    /// Client-side process-scan diagnostics captured by the last fresh scan,
+    /// overlaid onto intermediate daemon `Doctor` refreshes.
+    scan_lines: Vec<String>,
     diagnostic_view: DiagnosticView,
     metrics: Metrics,
     history: VecDeque<SamplePoint>,
@@ -692,7 +704,8 @@ impl App {
             pinned_host: None,
             status: None,
             doctor: None,
-            doctor_at: None,
+            scan_at: None,
+            scan_lines: Vec::new(),
             diagnostic_view: DiagnosticView::default(),
             metrics: Metrics::default(),
             history: VecDeque::new(),
@@ -841,10 +854,10 @@ fn toggle_overlay(app: &mut App, target: Overlay) -> bool {
 }
 
 /// Toggle a panel that shows the process scan. Opening it asks for a fresh
-/// `Doctor` reading immediately instead of waiting for the slow cadence.
+/// local process scan immediately instead of waiting for the slow cadence.
 fn open_scan_overlay(app: &mut App, target: Overlay) -> KeyOutcome {
     if toggle_overlay(app, target) && !app.demo {
-        app.doctor_at = None;
+        app.scan_at = None;
         return KeyOutcome::Refresh;
     }
     KeyOutcome::Unchanged
@@ -940,39 +953,68 @@ fn selected_job_id(app: &App) -> Option<String> {
         .map(|job| job.id.clone())
 }
 
-/// Whether the next refresh should include `Doctor`: always for the first
-/// reading and while a scan panel is open, otherwise every `DOCTOR_INTERVAL`.
-fn doctor_due(app: &App, now: Instant) -> bool {
+/// Whether the next refresh should run a fresh local process scan: always
+/// for the first reading and while a scan panel is open, otherwise every
+/// `DOCTOR_INTERVAL`. Daemon `Doctor` vitals are refreshed on every tick.
+fn scan_due(app: &App, now: Instant) -> bool {
     app.overlay.needs_live_scan()
         || app
-            .doctor_at
+            .scan_at
             .is_none_or(|at| now.saturating_duration_since(at) >= DOCTOR_INTERVAL)
 }
 
-/// One live refresh: queue status and the selected ticket every time, host
-/// vitals and the process scan only when `doctor_due`.
+/// Whether a diagnostic line belongs to the client-side process scan rather
+/// than to the daemon's host vitals and queue diagnostics.
+fn is_scan_line(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("process_scan=")
+        || line.starts_with("external_builds=")
+        || line.starts_with("uncertain_candidates=")
+        || line.starts_with("external=")
+        || line.starts_with("external_action=")
+        || line.starts_with("agent=")
+        || line.starts_with("agent_action=")
+        || line.starts_with("warning=")
+        || line.starts_with("coverage_")
+}
+
+fn split_scan_lines(diagnostics: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut daemon = Vec::new();
+    let mut scan = Vec::new();
+    for line in diagnostics {
+        if is_scan_line(line) {
+            scan.push(line.clone());
+        } else {
+            daemon.push(line.clone());
+        }
+    }
+    (daemon, scan)
+}
+
+/// One live refresh: queue status, the selected ticket and daemon `Doctor`
+/// vitals every time; the local process scan only when `scan_due`.
 fn refresh_cycle(
     app: &mut App,
-    query: &mut impl FnMut(Request) -> io::Result<Response>,
+    query: &mut impl FnMut(Request, bool) -> io::Result<Response>,
     now: Instant,
 ) -> io::Result<()> {
-    let doctor = doctor_due(app, now);
-    refresh(app, query, doctor)?;
-    if doctor {
-        app.doctor_at = Some(now);
+    let fresh_scan = scan_due(app, now);
+    refresh(app, query, fresh_scan)?;
+    if fresh_scan {
+        app.scan_at = Some(now);
     }
     Ok(())
 }
 
 fn refresh(
     app: &mut App,
-    query: &mut impl FnMut(Request) -> io::Result<Response>,
-    doctor: bool,
+    query: &mut impl FnMut(Request, bool) -> io::Result<Response>,
+    fresh_scan: bool,
 ) -> io::Result<()> {
     let Response {
         host,
         result: status_result,
-    } = query(Request::Status)?;
+    } = query(Request::Status, false)?;
     if let Some(expected) = &app.pinned_host {
         check_same_host(expected, &host)?;
     }
@@ -987,36 +1029,46 @@ fn refresh(
         _ => return Err(invalid_reply("unexpected status reply")),
     };
 
-    let doctor = if doctor {
-        let Response {
-            host: doctor_host,
-            result: doctor_result,
-        } = query(Request::Doctor)?;
-        check_same_host(&expected_host, &doctor_host)?;
-        match doctor_result {
-            Reply::Doctor {
-                degraded,
-                diagnostics,
-                available,
-            } => Some(DoctorView {
-                degraded,
-                diagnostics,
-                available,
-            }),
-            Reply::Error(message) => return Err(io::Error::other(format!("doctor: {message}"))),
-            _ => return Err(invalid_reply("unexpected doctor reply")),
-        }
-    } else {
-        None
+    let Response {
+        host: doctor_host,
+        result: doctor_result,
+    } = query(Request::Doctor, fresh_scan)?;
+    check_same_host(&expected_host, &doctor_host)?;
+    let doctor = match doctor_result {
+        Reply::Doctor {
+            degraded,
+            diagnostics,
+            available,
+        } => DoctorView {
+            degraded,
+            diagnostics,
+            available,
+        },
+        Reply::Error(message) => return Err(io::Error::other(format!("doctor: {message}"))),
+        _ => return Err(invalid_reply("unexpected doctor reply")),
     };
+    let (degraded, available) = (doctor.degraded, doctor.available);
+    let (mut diagnostics, response_scan) = split_scan_lines(&doctor.diagnostics);
 
     let previous_id = selected_job_id(app);
     let selected = previous_id
         .and_then(|id| jobs.iter().position(|job| job.id == id))
         .or_else(|| (!jobs.is_empty()).then_some(0));
     let (why, why_error) = match selected.and_then(|index| jobs.get(index)) {
-        Some(job) => fetch_why(&job.id, &expected_host, query)?,
+        Some(job) => fetch_why(&job.id, &expected_host, &mut |request| {
+            query(request, false)
+        })?,
         None => (None, None),
+    };
+
+    if fresh_scan {
+        app.scan_lines = response_scan;
+    }
+    diagnostics.extend(app.scan_lines.iter().cloned());
+    let doctor = DoctorView {
+        degraded,
+        diagnostics,
+        available,
     };
 
     if app.pinned_host.is_none() {
@@ -1030,15 +1082,11 @@ fn refresh(
         total,
         jobs,
     });
-    // Without a new reading the previous vitals, diagnostics and history
-    // stay as they were; samples are never repeated or invented.
-    if let Some(doctor) = doctor {
-        let metrics = Metrics::from_diagnostics(doctor.available, &doctor.diagnostics);
-        app.diagnostic_view = DiagnosticView::parse(&doctor.diagnostics);
-        app.doctor = Some(doctor);
-        app.metrics = metrics;
-        record_sample(app, metrics);
-    }
+    let metrics = Metrics::from_diagnostics(doctor.available, &doctor.diagnostics);
+    app.diagnostic_view = DiagnosticView::parse(&doctor.diagnostics);
+    app.doctor = Some(doctor);
+    app.metrics = metrics;
+    record_sample(app, metrics);
     app.selected = selected;
     app.why = why;
     app.why_error = why_error;
@@ -2679,7 +2727,7 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         "Monitoring is read-only. Settings pins the host and requires confirmation for changes.",
     ));
         lines.push(Line::from(
-            "Host vitals and the local process scan refresh every 10 s; opening e or d reads them at once and keeps them live while open.",
+            "Host vitals refresh every second; the local process scan every 10 s; opening e or d scans at once and keeps it live while open.",
         ));
         lines.push(Line::from(
         "The integrations overview reads local coverage only when i is pressed; the demo uses synthetic status.",
@@ -4054,7 +4102,7 @@ fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             )));
         } else {
             lines.push(Line::from(Span::styled(
-                "From the latest doctor diagnostics. Read-only: no extra query or scan.".to_owned(),
+                "Live local process scan while open · read-only.".to_owned(),
                 theme.muted(),
             )));
         }
@@ -4458,6 +4506,7 @@ mod tests {
         why_host: Option<String>,
         why_fails: bool,
         requests: Vec<&'static str>,
+        doctor_scans: Vec<bool>,
         mutations: usize,
     }
 
@@ -4477,6 +4526,7 @@ mod tests {
                 why_host: None,
                 why_fails: false,
                 requests: Vec::new(),
+                doctor_scans: Vec::new(),
                 mutations: 0,
             }
         }
@@ -4486,7 +4536,7 @@ mod tests {
             self
         }
 
-        fn query(&mut self, request: Request) -> io::Result<Response> {
+        fn query(&mut self, request: Request, fresh_scan: bool) -> io::Result<Response> {
             match request {
                 Request::Status => {
                     self.requests.push("status");
@@ -4501,6 +4551,7 @@ mod tests {
                 }
                 Request::Doctor => {
                     self.requests.push("doctor");
+                    self.doctor_scans.push(fresh_scan);
                     Ok(Response {
                         host: self
                             .doctor_host
@@ -4552,15 +4603,23 @@ mod tests {
     }
 
     fn run_refresh(app: &mut App, fixture: &mut Fixture) -> io::Result<()> {
-        refresh(app, &mut |request| fixture.query(request), true)
+        refresh(
+            app,
+            &mut |request, fresh_scan| fixture.query(request, fresh_scan),
+            true,
+        )
     }
 
     fn run_cycle(app: &mut App, fixture: &mut Fixture, now: Instant) -> io::Result<()> {
-        refresh_cycle(app, &mut |request| fixture.query(request), now)
+        refresh_cycle(
+            app,
+            &mut |request, fresh_scan| fixture.query(request, fresh_scan),
+            now,
+        )
     }
 
     fn run_refresh_why(app: &mut App, fixture: &mut Fixture) -> io::Result<()> {
-        refresh_why(app, &mut |request| fixture.query(request))
+        refresh_why(app, &mut |request| fixture.query(request, false))
     }
 
     fn rich_fixture() -> Fixture {
@@ -5852,8 +5911,8 @@ mod tests {
             KeyOutcome::Refresh
         );
         assert_eq!(app.overlay, Overlay::Agents);
-        // The key only asks the loop for a fresh reading; it sends nothing.
-        assert_eq!(app.doctor_at, None);
+        // The key only asks the loop for a fresh scan; it sends nothing.
+        assert_eq!(app.scan_at, None);
         assert_eq!(fixture.requests, requests_before);
         assert_eq!(fixture.mutations, 0);
 
@@ -5862,6 +5921,9 @@ mod tests {
         assert!(top.contains("PROCESS & VERSIONS"));
         assert!(top.contains("Process scan: partial"));
         assert!(top.contains("External builds: 2"));
+        let note = render_text(&mut app, 140, 28);
+        assert!(note.contains("Live local process scan while open"));
+        assert!(!note.contains("no extra query or scan"));
         assert!(top.contains("Swap total: 4.00 GiB"));
         assert!(top.contains("free: 3.00 GiB"));
         assert!(top.contains("swapout: 4 KiB/s"));
@@ -6428,67 +6490,167 @@ mod tests {
         let mut app = App::default();
         let start = Instant::now();
 
-        // The first refresh always reads Doctor so vitals are never blank.
+        // The first refresh always reads Doctor and runs the first scan.
         run_cycle(&mut app, &mut fixture, start).expect("first cycle");
         assert_eq!(fixture.requests, ["status", "doctor", "why"]);
-        assert_eq!(app.doctor_at, Some(start));
+        assert_eq!(fixture.doctor_scans, [true]);
+        assert_eq!(app.scan_at, Some(start));
         assert_eq!(app.history.len(), 1);
 
-        // Status and the selected ticket stay live every second without a
-        // Doctor request, and the vitals history is not padded with repeats.
+        // Every status tick refreshes daemon Doctor vitals while the local
+        // process scan is reused until the cadence elapses.
         fixture.requests.clear();
+        fixture.doctor_scans.clear();
         fixture.jobs.push(job("E44", 4, 256, Phase::Queued));
         fixture.available = Some(1024 * MIB);
         for second in 1..10 {
             run_cycle(&mut app, &mut fixture, start + Duration::from_secs(second))
-                .expect("status-only cycle");
+                .expect("vitals-only cycle");
         }
-        assert!(
-            !fixture.requests.contains(&"doctor"),
-            "{:?}",
-            fixture.requests
+        assert_eq!(
+            fixture.requests.iter().filter(|r| **r == "doctor").count(),
+            9
         );
         assert_eq!(
             fixture.requests.iter().filter(|r| **r == "status").count(),
             9
         );
+        assert_eq!(fixture.doctor_scans, vec![false; 9]);
         assert_eq!(app.status.as_ref().map(|s| s.jobs.len()), Some(5));
-        assert_eq!(app.history.len(), 1);
-        assert_eq!(app.metrics.available, Some(8394 * MIB));
+        assert_eq!(app.history.len(), 10);
+        assert_eq!(app.metrics.available, Some(1024 * MIB));
+        assert_eq!(app.scan_at, Some(start));
         assert!(app.doctor.is_some());
 
-        // The slow cadence elapses.
+        // The slow cadence elapses and requests a fresh local scan.
         fixture.requests.clear();
+        fixture.doctor_scans.clear();
         let due = start + DOCTOR_INTERVAL;
         run_cycle(&mut app, &mut fixture, due).expect("doctor cycle");
         assert_eq!(fixture.requests, ["status", "doctor", "why"]);
+        assert_eq!(fixture.doctor_scans, [true]);
         assert_eq!(app.metrics.available, Some(1024 * MIB));
-        assert_eq!(app.history.len(), 2);
+        assert_eq!(app.history.len(), 11);
+        assert_eq!(app.scan_at, Some(due));
 
-        // Opening agents or diagnostics asks for a reading at once and keeps
-        // Doctor live while the panel stays open.
+        // Opening agents or diagnostics forces a fresh scan at once and keeps
+        // it live while the panel stays open.
         for (key, overlay) in [('e', Overlay::Agents), ('d', Overlay::Diagnostics)] {
             assert_eq!(press(&mut app, KeyCode::Char(key)), KeyOutcome::Refresh);
             assert_eq!(app.overlay, overlay);
-            assert!(doctor_due(&app, due));
+            assert_eq!(app.scan_at, None);
+            assert!(scan_due(&app, due));
             for second in 1..=3 {
                 fixture.requests.clear();
+                fixture.doctor_scans.clear();
                 run_cycle(&mut app, &mut fixture, due + Duration::from_secs(second))
                     .expect("live scan cycle");
                 assert!(fixture.requests.contains(&"doctor"));
+                assert_eq!(fixture.doctor_scans, [true]);
             }
             assert_eq!(press(&mut app, KeyCode::Char(key)), KeyOutcome::Unchanged);
             assert_eq!(app.overlay, Overlay::None);
-            assert!(!doctor_due(&app, due + Duration::from_secs(4)));
+            assert!(!scan_due(&app, due + Duration::from_secs(4)));
         }
 
         // Other panels never trigger the scan early.
         for key in ['p', '?', 'i'] {
             assert_eq!(press(&mut app, KeyCode::Char(key)), KeyOutcome::Unchanged);
             assert!(!app.overlay.needs_live_scan());
-            assert!(!doctor_due(&app, due + Duration::from_secs(4)));
+            assert!(!scan_due(&app, due + Duration::from_secs(4)));
         }
         assert_eq!(fixture.mutations, 0);
+    }
+
+    #[test]
+    fn intermediate_refresh_updates_vitals_and_preserves_captured_scan() {
+        let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
+        fixture.available = Some(8394 * MIB);
+        fixture.diagnostics = vec![
+            "cpu_bp=100".to_owned(),
+            format!("total_bytes={}", 11671 * MIB),
+            "pressure=open".to_owned(),
+            "process_scan=complete".to_owned(),
+            "external_builds=1".to_owned(),
+            "agent=claude path=covered herdr=yes".to_owned(),
+            format!("external=tsc rss_bytes={} agent=claude", 312 * MIB),
+        ];
+        let mut app = App::default();
+        let start = Instant::now();
+        run_cycle(&mut app, &mut fixture, start).expect("initial scan");
+        assert_eq!(fixture.doctor_scans, [true]);
+        assert_eq!(app.metrics.cpu_bp, Some(100));
+        assert_eq!(app.diagnostic_view.process_scan, ProcessScan::Complete);
+        assert_eq!(app.diagnostic_view.external_builds, Some(1));
+        assert_eq!(app.diagnostic_view.agents.len(), 1);
+        assert_eq!(app.diagnostic_view.externals.len(), 1);
+        assert_eq!(app.scan_at, Some(start));
+
+        // Intermediate ticks carry fresh daemon vitals without a fresh scan.
+        // Even if the response has no scan lines or carries placeholders, the
+        // captured scan must remain overlaid and vitals/history must advance.
+        for second in 1..=2u64 {
+            fixture.doctor_scans.clear();
+            fixture.available = Some((8394 - second) * MIB);
+            fixture.diagnostics = vec![
+                format!("cpu_bp={}", 100 + second * 10),
+                format!("total_bytes={}", 11671 * MIB),
+                "pressure=open".to_owned(),
+            ];
+            if second == 2 {
+                fixture.diagnostics.push("process_scan=unknown".to_owned());
+                fixture
+                    .diagnostics
+                    .push("external_builds=unknown".to_owned());
+            }
+            run_cycle(&mut app, &mut fixture, start + Duration::from_secs(second))
+                .expect("intermediate refresh");
+            assert_eq!(fixture.doctor_scans, [false]);
+            assert_eq!(app.scan_at, Some(start));
+            assert_eq!(app.metrics.cpu_bp, Some(100 + second * 10));
+            assert_eq!(app.metrics.available, Some((8394 - second) * MIB));
+            assert_eq!(app.history.len(), 1 + second as usize);
+            assert_eq!(app.diagnostic_view.process_scan, ProcessScan::Complete);
+            assert_eq!(app.diagnostic_view.external_builds, Some(1));
+            assert_eq!(app.diagnostic_view.agents.len(), 1);
+            assert_eq!(app.diagnostic_view.agents[0].name, "claude");
+            assert_eq!(app.diagnostic_view.externals.len(), 1);
+            let diagnostics = &app.doctor.as_ref().expect("doctor view").diagnostics;
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|line| line.starts_with("process_scan="))
+                    .count(),
+                1
+            );
+            assert!(diagnostics.contains(&"process_scan=complete".to_owned()));
+            assert!(!diagnostics.contains(&"process_scan=unknown".to_owned()));
+            assert!(diagnostics.contains(&format!("cpu_bp={}", 100 + second * 10)));
+        }
+
+        // A due scan replaces the captured scan with the new reading.
+        fixture.doctor_scans.clear();
+        fixture.available = Some(4096 * MIB);
+        fixture.diagnostics = vec![
+            "cpu_bp=999".to_owned(),
+            format!("total_bytes={}", 11671 * MIB),
+            "pressure=open".to_owned(),
+            "process_scan=partial".to_owned(),
+            "external_builds=0".to_owned(),
+            "agent=codex path=missing herdr=no".to_owned(),
+        ];
+        let due = start + DOCTOR_INTERVAL;
+        run_cycle(&mut app, &mut fixture, due).expect("due scan");
+        assert_eq!(fixture.doctor_scans, [true]);
+        assert_eq!(app.scan_at, Some(due));
+        assert_eq!(app.history.len(), 4);
+        assert_eq!(app.metrics.cpu_bp, Some(999));
+        assert_eq!(app.metrics.available, Some(4096 * MIB));
+        assert_eq!(app.diagnostic_view.process_scan, ProcessScan::Partial);
+        assert_eq!(app.diagnostic_view.external_builds, Some(0));
+        assert_eq!(app.diagnostic_view.externals.len(), 0);
+        assert_eq!(app.diagnostic_view.agents.len(), 1);
+        assert_eq!(app.diagnostic_view.agents[0].name, "codex");
     }
 
     #[test]
@@ -6501,8 +6663,8 @@ mod tests {
         let due = start + DOCTOR_INTERVAL;
         run_cycle(&mut app, &mut fixture, due).expect_err("doctor host mismatch");
         // The failed reading is not recorded, so the next cycle retries.
-        assert_eq!(app.doctor_at, Some(start));
-        assert!(doctor_due(&app, due + Duration::from_secs(1)));
+        assert_eq!(app.scan_at, Some(start));
+        assert!(scan_due(&app, due + Duration::from_secs(1)));
     }
 
     #[test]
@@ -6601,7 +6763,7 @@ mod tests {
         assert!(help.contains("g  Groups"));
         assert!(help.contains("Esc  close panel, then quit"));
         assert!(!help.contains("g/G"));
-        assert!(help.contains("opening e or d reads them at once"));
+        assert!(help.contains("opening e or d scans at once"));
         for width in [200, 120, 100, 80, 60, 40] {
             for demo in [false, true] {
                 let footer = footer_text(width, demo);

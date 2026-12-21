@@ -836,10 +836,6 @@ where
 {
     ensure_job_id(id)?;
     let attribution = env.attribution();
-    let mut connection = match UnixStream::connect(path) {
-        Err(e) if bypass(&e, scope_requested) => return launch(argv),
-        result => Connection::open(result?)?,
-    };
     let max_wait = std::env::var_os("PUFFKIP_MAX_WAIT_SECS")
         .map(|v| {
             v.to_str()
@@ -865,6 +861,10 @@ where
                 crate::adapters::profile(Path::new(tool).file_name()?.to_str()?, args)
             })
             .is_some();
+    let mut connection = match UnixStream::connect(path) {
+        Err(e) if bypass(&e, scope_requested) => return launch(argv),
+        result => Connection::open(result?)?,
+    };
     let submitted = connection.exchange(Request::Submit {
         warn_duplicates,
         key: crate::prevention::key(argv, env.mode()),

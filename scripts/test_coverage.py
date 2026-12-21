@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BINARY = ROOT / "target/debug/puffkip"
 STANDARD = ["pnpm", "cargo", "tsc", "vite", "vitest", "docker", "docker-compose"]
 EXTENDED = [*STANDARD, "node", "rustc"]
+POLYGLOT = ["npm", "yarn", "bun", "go"]
+MANAGED = [*EXTENDED, *POLYGLOT]
 AGENT = "codex"
 TIMEOUT = 20
 
@@ -104,19 +106,23 @@ def write_executable(path, body):
     path.chmod(0o755)
 
 
-def assert_enabled_standard_shims(managed, binary):
+def assert_enabled_shims(managed, binary, expected):
     assert managed.is_dir(), f"missing managed shim directory {managed}"
-    for tool in STANDARD:
+    for tool in expected:
         link = managed / tool
         assert link.is_symlink(), f"{link} is not a symlink"
         assert link.exists(), f"{link} is a broken symlink"
         assert link.resolve() == binary, (
             f"{link} -> {link.resolve()}, expected {binary}"
         )
-    for tool in set(EXTENDED) - set(STANDARD):
+    for tool in set(MANAGED) - set(expected):
         assert not os.path.lexists(managed / tool), (
-            f"unexpected extended shim {managed / tool}"
+            f"unexpected managed shim {managed / tool}"
         )
+
+
+def assert_enabled_standard_shims(managed, binary):
+    assert_enabled_shims(managed, binary, STANDARD)
 
 
 def parse_fake_codex(
@@ -389,6 +395,220 @@ def test_agent_and_herdr_check(binary):
         )
 
 
+def test_extended_profile_check(binary):
+    with tempfile.TemporaryDirectory(prefix="puffkip-coverage-extended-") as directory:
+        base = Path(directory).resolve()
+        home = base / "home with spaces & punctuation"
+        home.mkdir(mode=0o700)
+        tools = home / "tools bin"
+        tools.mkdir()
+        project = home / "project dir & such"
+        project.mkdir()
+        managed = home / ".local/share/puffkip/shims"
+        canary = "extended-sensitive-fixture-4821"
+
+        write_executable(tools / "codex", "#!/bin/sh\nexit 0\n")
+        for tool in MANAGED:
+            write_executable(tools / tool, "#!/bin/sh\nexit 0\n")
+
+        stale_path = [tools, Path("/usr/bin"), Path("/bin")]
+        env = clean_env(home, stale_path)
+        expect_ok(
+            run_command(
+                [binary, "shims", "enable", "extended", "--yes"],
+                home,
+                env,
+                cwd=home,
+            ),
+            "shims enable extended",
+        )
+        assert_enabled_shims(managed, binary, MANAGED)
+
+        check_json = run_command(
+            [
+                binary,
+                "--json",
+                "herdr",
+                "check",
+                "--",
+                "codex",
+                "--secret-token",
+                canary,
+            ],
+            home,
+            env,
+            cwd=project,
+        )
+        expect_ok(check_json, "extended herdr check --json")
+        report = json.loads(check_json.stdout)
+        assert report == {
+            "agent": "codex",
+            "inherited": [],
+            "effective": STANDARD,
+            "pnpm": True,
+        }, report
+        assert check_json.stderr == "", check_json.stderr
+        for output in (check_json.stdout, check_json.stderr):
+            assert canary not in output, output
+            assert str(home) not in output, output
+            assert str(managed) not in output, output
+
+        expected_text = (
+            "Agent: codex\n"
+            "Inherited coverage: 0/7 (none)\n"
+            f"Effective coverage: 7/7 ({', '.join(STANDARD)})\n"
+            "Real pnpm: available\n"
+        )
+        check_text = run_command(
+            [binary, "herdr", "check", "--", "codex", "--secret-token", canary],
+            home,
+            env,
+            cwd=project,
+        )
+        expect_ok(check_text, "extended herdr check text")
+        assert check_text.stdout == expected_text, check_text.stdout
+        assert check_text.stderr == "", check_text.stderr
+        for output in (check_text.stdout, check_text.stderr):
+            assert canary not in output, output
+            assert str(home) not in output, output
+            assert str(managed) not in output, output
+
+        tools_json = run_command(
+            [
+                binary,
+                "--json",
+                "herdr",
+                "check",
+                "--tools",
+                "--",
+                "codex",
+                "--secret-token",
+                canary,
+            ],
+            home,
+            env,
+            cwd=project,
+        )
+        expect_ok(tools_json, "extended herdr check --tools --json")
+        detailed = json.loads(tools_json.stdout)
+        assert detailed == {
+            "agent": "codex",
+            "inherited": [],
+            "effective": STANDARD,
+            "pnpm": True,
+            "shims": len(MANAGED),
+            "real": MANAGED,
+            "tools": [
+                {
+                    "tool": tool,
+                    "real": True,
+                    "inherited": False,
+                    "effective": True,
+                }
+                for tool in MANAGED
+            ],
+            "coverage": {
+                "inherited": {
+                    "covered": 0,
+                    "total": len(MANAGED),
+                    "status": "missing",
+                },
+                "effective": {
+                    "covered": len(MANAGED),
+                    "total": len(MANAGED),
+                    "status": "covered",
+                },
+            },
+        }, detailed
+        assert tools_json.stderr == "", tools_json.stderr
+        for output in (tools_json.stdout, tools_json.stderr):
+            assert canary not in output, output
+            assert str(home) not in output, output
+            assert str(managed) not in output, output
+
+        tools_text = run_command(
+            [binary, "herdr", "check", "--tools", "--", "codex"],
+            home,
+            env,
+            cwd=project,
+        )
+        expect_ok(tools_text, "extended herdr check --tools text")
+        expected_tools_text = (
+            expected_text
+            + f"Real tools: {len(MANAGED)}/{len(MANAGED)} ({', '.join(MANAGED)})\n"
+            + f"Installed tool coverage: inherited 0/{len(MANAGED)} (missing), "
+            + f"effective {len(MANAGED)}/{len(MANAGED)} (covered)\n"
+        )
+        assert tools_text.stdout == expected_tools_text, tools_text.stdout
+        assert tools_text.stderr == "", tools_text.stderr
+
+        # When the managed directory precedes every real tool, all managed
+        # shims are covered, yet the default arrays still contain only the
+        # seven standard names while --tools reports all thirteen.
+        managed_first = clean_env(
+            home, [managed, tools, Path("/usr/bin"), Path("/bin")]
+        )
+        inherited_json = run_command(
+            [binary, "--json", "herdr", "check", "--tools", "--", "codex"],
+            home,
+            managed_first,
+            cwd=project,
+        )
+        expect_ok(inherited_json, "extended managed-first herdr check --tools --json")
+        detailed = json.loads(inherited_json.stdout)
+        assert detailed["agent"] == "codex"
+        assert detailed["inherited"] == STANDARD, detailed
+        assert detailed["effective"] == STANDARD, detailed
+        assert detailed["pnpm"] is True, detailed
+        assert detailed["shims"] == len(MANAGED), detailed
+        assert detailed["real"] == MANAGED, detailed
+        assert detailed["tools"] == [
+            {
+                "tool": tool,
+                "real": True,
+                "inherited": True,
+                "effective": True,
+            }
+            for tool in MANAGED
+        ], detailed
+        assert detailed["coverage"] == {
+            "inherited": {
+                "covered": len(MANAGED),
+                "total": len(MANAGED),
+                "status": "covered",
+            },
+            "effective": {
+                "covered": len(MANAGED),
+                "total": len(MANAGED),
+                "status": "covered",
+            },
+        }, detailed
+
+        inherited_text = run_command(
+            [binary, "herdr", "check", "--tools", "--", "codex"],
+            home,
+            managed_first,
+            cwd=project,
+        )
+        expect_ok(inherited_text, "extended managed-first herdr check --tools text")
+        expected_inherited_text = (
+            "Agent: codex\n"
+            f"Inherited coverage: 7/7 ({', '.join(STANDARD)})\n"
+            f"Effective coverage: 7/7 ({', '.join(STANDARD)})\n"
+            "Real pnpm: available\n"
+            f"Real tools: {len(MANAGED)}/{len(MANAGED)} ({', '.join(MANAGED)})\n"
+            f"Installed tool coverage: inherited {len(MANAGED)}/{len(MANAGED)} (covered), "
+            f"effective {len(MANAGED)}/{len(MANAGED)} (covered)\n"
+        )
+        assert inherited_text.stdout == expected_inherited_text, inherited_text.stdout
+        assert inherited_text.stderr == "", inherited_text.stderr
+        assert_no_daemon_state(home)
+        print(
+            "extended profile default arrays stay at seven standard tools and "
+            "--tools reports all thirteen managed shims OK"
+        )
+
+
 def test_herdr_run_mock_hc(binary):
     with tempfile.TemporaryDirectory(prefix="puffkip-coverage-herdr-") as directory:
         base = Path(directory).resolve()
@@ -500,6 +720,7 @@ def main():
     binary = resolve_binary()
     test_shell_priority(binary)
     test_agent_and_herdr_check(binary)
+    test_extended_profile_check(binary)
     test_herdr_run_mock_hc(binary)
     print("All agent coverage acceptance checks passed")
 
