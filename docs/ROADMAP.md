@@ -7,8 +7,9 @@
 | R36–R43 | [0.15.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.15.0) | Recovery, admission, attribution and provenance |
 | R44–R46 | [0.16.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.16.0) | Agent setup, coverage and external episodes |
 | R47–R49 | [0.17.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.17.0) | Dependency generations, adaptive limits and queue forecasts |
-| R52 | [0.19.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.19.0) | Sampled peak RSS for unclassified work and post-exit checks |
 | R50–R51 | [0.18.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.18.0) | Dashboard navigation and resource statistics |
+| R52 | [0.19.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.19.0) | Sampled peak RSS for unclassified work and post-exit checks |
+| R53–R56 | [0.20.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.20.0) | Agent launchers, external incidents, learning and session visibility |
 
 ## Outcome metrics
 
