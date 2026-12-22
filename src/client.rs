@@ -25,6 +25,7 @@ const COMMAND_MIB: u64 = 5120;
 #[cfg(test)]
 const BUILD_MIB: u64 = 6144;
 const SPAWN_FAILURE_CODE: i32 = 127;
+const EX_TEMPFAIL: i32 = 75;
 const MAX_ID_BYTES: usize = 64;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const BIND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -177,7 +178,7 @@ where
             id,
             mib,
             scope,
-            agent: _,
+            agent,
             argv,
         } => {
             if argv.is_empty() {
@@ -193,6 +194,9 @@ where
                 }
                 None => None,
             };
+            if agent && mib.is_none() && is_small_run(&argv) {
+                return launch(&argv);
+            }
             let bytes = requested_bytes(mib, &argv)?;
             if bytes == 0 {
                 if scope {
@@ -209,11 +213,14 @@ where
                 Some(id) => id,
                 None => random_job_id()?,
             };
+            let daemon_down = env.daemon_down();
             let socket = match socket_path() {
-                Err(e) if bypass(&e, scope) => return launch(&argv),
+                Err(e) if bypass(&e, scope, agent, daemon_down.as_deref()) => {
+                    return launch(&argv);
+                }
                 result => result?,
             };
-            run_job(&socket, &id, bytes, &argv, scope, env, launch)
+            run_job(&socket, &id, bytes, &argv, scope, agent, env, launch)
         }
         ClientCommand::Plan { mib, argv, .. } => {
             if mib.is_none() && argv.is_empty() {
@@ -284,6 +291,17 @@ where
             Ok(code)
         }
     }
+}
+
+fn is_small_run(argv: &[OsString]) -> bool {
+    let inner = crate::launchers::inner(argv);
+    let Some((tool, args)) = inner.split_first() else {
+        return false;
+    };
+    let Some(tool) = Path::new(tool).file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    crate::adapters::small(tool, args)
 }
 
 fn parse_job_id(value: &str) -> Result<String, String> {
@@ -390,6 +408,17 @@ fn requested_bytes(mib: Option<u64>, argv: &[OsString]) -> io::Result<u64> {
         }),
         None => Ok(estimate_bytes(argv)),
     }
+}
+
+fn max_wait_from(value: Option<OsString>) -> io::Result<Option<Duration>> {
+    value
+        .map(|v| {
+            v.to_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .ok_or_else(|| io::Error::other("PUFFKIP_MAX_WAIT_SECS requires whole seconds"))
+        })
+        .transpose()
 }
 
 fn single(path: &Path, request: Request) -> io::Result<Response> {
@@ -546,6 +575,12 @@ trait ExecutionEnvironment {
     fn attribution(&self) -> Option<crate::integration::Attribution> {
         None
     }
+    fn daemon_down(&self) -> Option<String> {
+        None
+    }
+    fn max_wait(&self) -> io::Result<Option<Duration>> {
+        Ok(None)
+    }
     fn prepare(&self, argv: &[OsString]) -> io::Result<Box<dyn GatedChild>>;
     fn inspect(&self, pid: u32) -> io::Result<Option<Identity>>;
     fn attach_scope(&self, pid: u32, bytes: u64) -> io::Result<Box<dyn ScopeHandle>>;
@@ -601,6 +636,12 @@ impl ExecutionEnvironment for SystemEnvironment {
     }
     fn mode(&self) -> Option<Mode> {
         self.0
+    }
+    fn daemon_down(&self) -> Option<String> {
+        std::env::var("PUFFKIP_ON_DAEMON_DOWN").ok()
+    }
+    fn max_wait(&self) -> io::Result<Option<Duration>> {
+        max_wait_from(std::env::var_os("PUFFKIP_MAX_WAIT_SECS"))
     }
     fn attribution(&self) -> Option<crate::integration::Attribution> {
         let captured = crate::origin::capture();
@@ -859,13 +900,19 @@ where
     Ok(code)
 }
 
-fn bypass(error: &io::Error, scoped: bool) -> bool {
-    if !scoped
+fn bypass(error: &io::Error, scoped: bool, agent: bool, policy: Option<&str>) -> bool {
+    if scoped || (agent && policy == Some("fail")) {
+        return false;
+    }
+    if agent {
+        let _ = writeln!(io::stderr(), "{}", unreachable_notice(error));
+        return true;
+    }
+    if policy == Some("bypass")
         && matches!(
             error.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
         )
-        && std::env::var("PUFFKIP_ON_DAEMON_DOWN").as_deref() == Ok("bypass")
     {
         let _ = writeln!(
             io::stderr(),
@@ -876,12 +923,156 @@ fn bypass(error: &io::Error, scoped: bool) -> bool {
     false
 }
 
+fn unreachable_notice(error: &io::Error) -> String {
+    format!(
+        "puffkip: scheduler unreachable ({}), running without the queue",
+        short_reason(error)
+    )
+}
+
+fn short_reason(error: &io::Error) -> String {
+    let reason = match error.kind() {
+        io::ErrorKind::UnexpectedEof => "connection closed".to_owned(),
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::NotConnected => "connection lost".to_owned(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timed out".to_owned(),
+        _ => error.to_string(),
+    };
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if reason.is_empty() {
+        format!("{:?}", error.kind())
+    } else {
+        reason
+    }
+}
+
+fn max_wait_notice(ticket: u64, id: &str) -> String {
+    format!(
+        "puffkip: ticket #{ticket} did not start before PUFFKIP_MAX_WAIT_SECS; the command can be run again. Check puffkip why {id}"
+    )
+}
+
+fn scheduler_gone_notice(ticket: u64) -> String {
+    format!("puffkip: ticket #{ticket} not started, the scheduler went away. Run the command again")
+}
+
+fn max_wait_expired(error: &io::Error, deadline: Option<Instant>) -> bool {
+    deadline.is_some() && error.kind() == io::ErrorKind::TimedOut
+}
+
+fn connection_lost(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::WriteZero
+            | io::ErrorKind::Interrupted
+    )
+}
+
+enum WaitOutcome {
+    Permit(Job),
+    Cancelled(Job),
+    Expired,
+    Gone(io::Error),
+}
+
+fn wait_for_permit(
+    connection: &mut Connection,
+    id: &str,
+    ticket: u64,
+    bytes: u64,
+    deadline: Option<Instant>,
+    notice: Instant,
+) -> io::Result<WaitOutcome> {
+    let readable = match ipc::readable(
+        &connection.stream,
+        deadline.map_or(notice, |d| d.min(notice)),
+    ) {
+        Ok(readable) => readable,
+        Err(error) if connection_lost(&error) => return Ok(WaitOutcome::Gone(error)),
+        Err(error) => return Err(error),
+    };
+    if !readable {
+        let _ = writeln!(
+            io::stderr(),
+            "puffkip: ticket #{ticket} queued (waiting for slot/budget)"
+        );
+    }
+    loop {
+        let offered_response = match connection.receive_until(deadline) {
+            Ok(response) => response,
+            Err(error) if max_wait_expired(&error, deadline) => return Ok(WaitOutcome::Expired),
+            Err(error) if connection_lost(&error) => return Ok(WaitOutcome::Gone(error)),
+            Err(error) => return Err(error),
+        };
+        let offered = match offered_response.result {
+            Reply::Offer(job) => job,
+            Reply::Job { job, .. } => return Ok(WaitOutcome::Cancelled(job)),
+            Reply::Error(message) => return Err(io::Error::other(message)),
+            _ => return Err(protocol_error("expected Offer, Job or Error after Queued")),
+        };
+        validate_run_job(&offered, id, bytes, &Phase::Queued)?;
+        if offered.ticket != ticket {
+            return Err(protocol_error(
+                "offer ticket does not match the queued ticket",
+            ));
+        }
+
+        if let Err(error) = ipc::send(
+            &mut connection.stream,
+            &Request::Confirm {
+                id: offered.id.clone(),
+                ticket,
+            },
+        ) {
+            if connection_lost(&error) {
+                return Ok(WaitOutcome::Gone(error));
+            }
+            return Err(error);
+        }
+        let confirmed = match connection
+            .receive_until(deadline.or_else(|| Some(Instant::now() + Duration::from_secs(5))))
+        {
+            Ok(response) => response,
+            Err(error) if max_wait_expired(&error, deadline) => return Ok(WaitOutcome::Expired),
+            Err(error) if connection_lost(&error) => return Ok(WaitOutcome::Gone(error)),
+            Err(error) => return Err(error),
+        };
+        match confirmed.result {
+            Reply::Permit(job) => return Ok(WaitOutcome::Permit(job)),
+            // The slot closed or our answer was late. The ticket keeps its place.
+            Reply::Queued(job) => {
+                validate_run_job(&job, id, bytes, &Phase::Queued)?;
+                if job.ticket != ticket {
+                    return Err(protocol_error("requeued ticket does not match"));
+                }
+            }
+            Reply::Job { job, .. } => return Ok(WaitOutcome::Cancelled(job)),
+            Reply::Error(message) => return Err(io::Error::other(message)),
+            _ => {
+                return Err(protocol_error(
+                    "expected Permit, Queued, Job or Error in response to Confirm",
+                ));
+            }
+        }
+    }
+}
+
 fn run_job<E, F>(
     path: &Path,
     id: &str,
     bytes: u64,
     argv: &[OsString],
     scope_requested: bool,
+    agent: bool,
     env: &E,
     launch: F,
 ) -> io::Result<i32>
@@ -891,14 +1082,7 @@ where
 {
     ensure_job_id(id)?;
     let attribution = env.attribution();
-    let max_wait = std::env::var_os("PUFFKIP_MAX_WAIT_SECS")
-        .map(|v| {
-            v.to_str()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .ok_or_else(|| io::Error::other("PUFFKIP_MAX_WAIT_SECS requires whole seconds"))
-        })
-        .transpose()?;
+    let max_wait = env.max_wait()?;
     let hint = hint(argv, env.mode(), env.explicit());
     // Validate the daemon's grant against the class-specific hard floor.
     let minimum = match hint
@@ -916,18 +1100,34 @@ where
                 crate::adapters::profile_here(Path::new(tool).file_name()?.to_str()?, args)
             })
             .is_some();
+    let daemon_down = env.daemon_down();
     let mut connection = match UnixStream::connect(path) {
-        Err(e) if bypass(&e, scope_requested) => return launch(argv),
-        result => Connection::open(result?)?,
+        Err(error) if bypass(&error, scope_requested, agent, daemon_down.as_deref()) => {
+            return launch(argv);
+        }
+        Err(error) => return Err(error),
+        Ok(stream) => match Connection::open(stream) {
+            Ok(connection) => connection,
+            Err(error) if bypass(&error, scope_requested, agent, daemon_down.as_deref()) => {
+                return launch(argv);
+            }
+            Err(error) => return Err(error),
+        },
     };
-    let submitted = connection.exchange(Request::Submit {
+    let submitted = match connection.exchange(Request::Submit {
         warn_duplicates,
         key: crate::prevention::key(argv, env.mode()),
         hint,
         attribution,
         id: id.to_owned(),
         bytes,
-    })?;
+    }) {
+        Ok(response) => response,
+        Err(error) if bypass(&error, scope_requested, agent, daemon_down.as_deref()) => {
+            return launch(argv);
+        }
+        Err(error) => return Err(error),
+    };
     let queued = match submitted.result {
         Reply::Reuse { parent } => {
             validate_reuse(&parent, minimum, argv, scope_requested)?;
@@ -963,81 +1163,30 @@ where
         .map(|d| now.checked_add(d).ok_or(io::ErrorKind::InvalidInput))
         .transpose()?;
     let notice = now + Duration::from_millis(150);
-    if !ipc::readable(
-        &connection.stream,
-        deadline.map_or(notice, |d| d.min(notice)),
-    )? {
-        let _ = writeln!(
-            io::stderr(),
-            "puffkip: ticket #{ticket} queued (waiting for slot/budget)"
-        );
-    }
-    let on_timeout = |e: io::Error| {
-        if deadline.is_some() && e.kind() == io::ErrorKind::TimedOut {
+    let permit = match wait_for_permit(&mut connection, id, ticket, bytes, deadline, notice)? {
+        WaitOutcome::Permit(permit) => permit,
+        WaitOutcome::Cancelled(job) => {
+            let _ = writeln!(
+                io::stderr(),
+                "puffkip: ticket #{ticket} ended as {} before it started. The command did not run. Check puffkip timeline {ticket}",
+                phase_label(&job.phase)
+            );
+            return terminal_job_code(&job, id);
+        }
+        WaitOutcome::Expired => {
             let _ = ipc::exchange_timeout(
                 path,
                 &Request::Cancel { id: id.to_owned() },
                 Duration::from_millis(250),
             );
-            return io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "ticket #{ticket} exceeded PUFFKIP_MAX_WAIT_SECS, cancellation requested. Check puffkip why {id}"
-                ),
-            );
+            let _ = writeln!(io::stderr(), "{}", max_wait_notice(ticket, id));
+            return Ok(EX_TEMPFAIL);
         }
-        e
-    };
-    let cancelled = |job: &Job| {
-        let _ = writeln!(
-            io::stderr(),
-            "puffkip: ticket #{ticket} ended as {} before it started. The command did not run. Check puffkip timeline {ticket}",
-            phase_label(&job.phase)
-        );
-        terminal_job_code(job, id)
-    };
-    let permit = loop {
-        let offered_response = connection.receive_until(deadline).map_err(on_timeout)?;
-        let offered = match offered_response.result {
-            Reply::Offer(job) => job,
-            Reply::Job { job, .. } => return cancelled(&job),
-            Reply::Error(message) => return Err(io::Error::other(message)),
-            _ => return Err(protocol_error("expected Offer, Job or Error after Queued")),
-        };
-        validate_run_job(&offered, id, bytes, &Phase::Queued)?;
-        if offered.ticket != ticket {
-            return Err(protocol_error(
-                "offer ticket does not match the queued ticket",
-            ));
+        WaitOutcome::Gone(_) if agent => {
+            let _ = writeln!(io::stderr(), "{}", scheduler_gone_notice(ticket));
+            return Ok(EX_TEMPFAIL);
         }
-
-        ipc::send(
-            &mut connection.stream,
-            &Request::Confirm {
-                id: offered.id.clone(),
-                ticket,
-            },
-        )?;
-        let confirmed = connection
-            .receive_until(deadline.or_else(|| Some(Instant::now() + Duration::from_secs(5))))
-            .map_err(on_timeout)?;
-        match confirmed.result {
-            Reply::Permit(job) => break job,
-            // The slot closed or our answer was late. The ticket keeps its place.
-            Reply::Queued(job) => {
-                validate_run_job(&job, id, bytes, &Phase::Queued)?;
-                if job.ticket != ticket {
-                    return Err(protocol_error("requeued ticket does not match"));
-                }
-            }
-            Reply::Job { job, .. } => return cancelled(&job),
-            Reply::Error(message) => return Err(io::Error::other(message)),
-            _ => {
-                return Err(protocol_error(
-                    "expected Permit, Queued, Job or Error in response to Confirm",
-                ));
-            }
-        }
+        WaitOutcome::Gone(error) => return Err(error),
     };
     validate_run_job(&permit, id, bytes, &Phase::Running)?;
     if permit.ticket != ticket {
@@ -1581,6 +1730,8 @@ mod tests {
     }
 
     struct MockState {
+        daemon_down: Option<String>,
+        max_wait: Option<Duration>,
         prepare_error: Option<io::ErrorKind>,
         pid: u32,
         prepare_calls: usize,
@@ -1613,6 +1764,8 @@ mod tests {
         fn new() -> Self {
             Self {
                 state: Rc::new(RefCell::new(MockState {
+                    daemon_down: None,
+                    max_wait: None,
                     prepare_error: None,
                     pid: 4242,
                     prepare_calls: 0,
@@ -1712,6 +1865,14 @@ mod tests {
     }
 
     impl ExecutionEnvironment for MockEnvironment {
+        fn daemon_down(&self) -> Option<String> {
+            self.state.borrow().daemon_down.clone()
+        }
+
+        fn max_wait(&self) -> io::Result<Option<Duration>> {
+            Ok(self.state.borrow().max_wait)
+        }
+
         fn prepare(&self, _argv: &[OsString]) -> io::Result<Box<dyn GatedChild>> {
             let mut state = self.state.borrow_mut();
             state.prepare_calls += 1;
@@ -1826,7 +1987,7 @@ mod tests {
         let argv = vec![OsString::from("cargo")];
         let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, false, &env, |_| {
+        let error = run_job(&path, id, bytes, &argv, false, false, &env, |_| {
             launches += 1;
             Ok(0)
         })
@@ -2311,6 +2472,7 @@ mod tests {
             bytes,
             &argv,
             false,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2348,6 +2510,7 @@ mod tests {
             bytes,
             &argv,
             false,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2381,6 +2544,7 @@ mod tests {
             bytes,
             &argv,
             false,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2408,6 +2572,7 @@ mod tests {
             bytes,
             &argv,
             true,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2436,6 +2601,7 @@ mod tests {
             id,
             bytes,
             &argv,
+            false,
             false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
@@ -2474,10 +2640,19 @@ mod tests {
         let argv = vec![OsString::from("cargo"), OsString::from("check")];
         let env = MockEnvironment::new();
         let mut launched = None;
-        let code = run_job(&path, child_id, bytes, &argv, false, &env, |received| {
-            launched = Some(received.to_vec());
-            Ok(17)
-        })
+        let code = run_job(
+            &path,
+            child_id,
+            bytes,
+            &argv,
+            false,
+            false,
+            &env,
+            |received| {
+                launched = Some(received.to_vec());
+                Ok(17)
+            },
+        )
         .expect("nested reuse");
         assert_eq!(code, 17);
         assert_eq!(launched, Some(argv));
@@ -2517,10 +2692,19 @@ mod tests {
         });
         let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, child_id, bytes, &argv, scope_requested, &env, |_| {
-            launches += 1;
-            Ok(0)
-        })
+        let error = run_job(
+            &path,
+            child_id,
+            bytes,
+            &argv,
+            scope_requested,
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+        )
         .expect_err("reuse must be rejected");
         assert_eq!(error.kind(), expected_kind);
         assert_eq!(launches, 0);
@@ -2601,6 +2785,7 @@ mod tests {
             bytes,
             &argv,
             false,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2628,6 +2813,7 @@ mod tests {
             id,
             bytes,
             &argv,
+            false,
             false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
@@ -2662,6 +2848,7 @@ mod tests {
             id,
             bytes,
             &argv,
+            false,
             false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
@@ -2725,6 +2912,7 @@ mod tests {
             bytes,
             &argv,
             true,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2779,6 +2967,7 @@ mod tests {
             bytes,
             &argv,
             true,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2815,6 +3004,7 @@ mod tests {
                 MIB,
                 &[OsString::from("cargo")],
                 false,
+                false,
                 &env,
                 |_| panic!("unexpected direct execution")
             )
@@ -2849,6 +3039,7 @@ mod tests {
             bytes,
             &argv,
             false,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2882,6 +3073,7 @@ mod tests {
             id,
             bytes,
             &argv,
+            false,
             false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
@@ -2919,6 +3111,7 @@ mod tests {
             bytes,
             &argv,
             false,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2951,6 +3144,7 @@ mod tests {
             bytes,
             &argv,
             true,
+            false,
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -3007,7 +3201,7 @@ mod tests {
         let argv = vec![OsString::from("cargo")];
         let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, false, &env, |_| {
+        let error = run_job(&path, id, bytes, &argv, false, false, &env, |_| {
             launches += 1;
             Ok(0)
         })
@@ -3050,7 +3244,7 @@ mod tests {
         });
         let argv = vec![OsString::from("cargo")];
         let env = MockEnvironment::new();
-        let error = run_job(&path, id, bytes, &argv, false, &env, |_| Ok(0))
+        let error = run_job(&path, id, bytes, &argv, false, false, &env, |_| Ok(0))
             .expect_err("host change must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         server.join().expect("synthetic server");
@@ -3081,7 +3275,7 @@ mod tests {
         });
         let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, false, &env, |_| {
+        let error = run_job(&path, id, bytes, &argv, false, false, &env, |_| {
             launches += 1;
             Ok(0)
         })
@@ -3120,7 +3314,7 @@ mod tests {
         let argv = vec![OsString::from("cargo")];
         let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let code = run_job(&path, id, bytes, &argv, false, &env, |_| {
+        let code = run_job(&path, id, bytes, &argv, false, false, &env, |_| {
             launches += 1;
             Ok(0)
         })
@@ -3297,5 +3491,505 @@ mod tests {
         let text = String::from_utf8(human_output).expect("UTF-8 human output");
         assert!(text.contains(TEST_HOST));
         assert!(text.contains("draining: true"));
+    }
+
+    fn agent_run_command(id: &str, agent: bool, argv: Vec<OsString>) -> ClientCommand {
+        ClientCommand::Run {
+            mode: None,
+            id: Some(id.to_owned()),
+            mib: Some(1),
+            scope: false,
+            agent,
+            argv,
+        }
+    }
+
+    fn assert_agent_fallback<S>(label: &str, socket_path: S)
+    where
+        S: FnOnce() -> io::Result<PathBuf>,
+    {
+        let env = MockEnvironment::new();
+        let argv = vec![OsString::from("cargo"), OsString::from("build")];
+        let mut launches = 0usize;
+        let code = execute_with(
+            agent_run_command("agent-fallback", true, argv.clone()),
+            false,
+            &env,
+            |received| {
+                launches += 1;
+                assert_eq!(received, argv.as_slice(), "{label}");
+                Ok(13)
+            },
+            socket_path,
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(code, 13, "{label}");
+        assert_eq!(launches, 1, "{label}");
+    }
+
+    #[test]
+    fn agent_run_falls_back_for_every_unusable_socket_or_state_reason() {
+        assert_agent_fallback("missing state directory", || {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert_agent_fallback("permission denied state", || {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Operation not permitted (os error 1)",
+            ))
+        });
+        assert_agent_fallback("wrong owner state", || {
+            Err(io::Error::other(
+                "expected private user-owned directory (0700)",
+            ))
+        });
+        assert_agent_fallback("peer not identified", || {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "peer process is not visible from this PID namespace",
+            ))
+        });
+
+        assert_agent_fallback("missing socket path", || {
+            let dir = tempfile::tempdir().expect("temporary directory");
+            Ok(dir.path().join("missing/socket"))
+        });
+
+        assert_agent_fallback("refused socket", || {
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let path = dir.path().join("socket");
+            let listener = UnixListener::bind(&path).expect("bind synthetic socket");
+            drop(listener);
+            Ok(path)
+        });
+
+        assert_agent_fallback("socket file with mode 000", || {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let path = dir.path().join("socket");
+            let _listener = UnixListener::bind(&path).expect("bind synthetic socket");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod synthetic socket");
+            Ok(path)
+        });
+
+        assert_agent_fallback("directory in place of socket", || {
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let path = dir.path().join("socket");
+            std::fs::create_dir(&path).expect("synthetic socket directory");
+            Ok(path)
+        });
+    }
+
+    #[test]
+    fn agent_run_falls_back_when_first_exchange_closes_before_queued() {
+        let env = MockEnvironment::new();
+        let (_dir, path, listener) = test_listener();
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                Request::Submit { id, .. } => assert_eq!(id, "agent-before-queued"),
+                other => panic!("expected Submit, got {other:?}"),
+            }
+        });
+        let argv = vec![OsString::from("cargo"), OsString::from("build")];
+        let mut launches = 0usize;
+        let code = execute_with(
+            agent_run_command("agent-before-queued", true, argv.clone()),
+            false,
+            &env,
+            |received| {
+                launches += 1;
+                assert_eq!(received, argv.as_slice());
+                Ok(23)
+            },
+            || Ok(path.clone()),
+        )
+        .expect("agent fallback after closed exchange");
+        assert_eq!(code, 23);
+        assert_eq!(launches, 1);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn agent_run_fail_policy_disables_direct_fallback_for_agent_and_closed_exchange() {
+        let env = MockEnvironment::new();
+        env.state.borrow_mut().daemon_down = Some("fail".to_owned());
+        let mut launches = 0usize;
+        let error = execute_with(
+            agent_run_command("agent-fail", true, vec![OsString::from("cargo")]),
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+            || Err(io::Error::from(io::ErrorKind::NotFound)),
+        )
+        .expect_err("fail policy must keep the scheduler error");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(launches, 0);
+
+        let (_dir, path, listener) = test_listener();
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                Request::Submit { .. } => {}
+                other => panic!("expected Submit, got {other:?}"),
+            }
+        });
+        let mut launches = 0usize;
+        let error = execute_with(
+            agent_run_command("agent-fail-closed", true, vec![OsString::from("cargo")]),
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+            || Ok(path.clone()),
+        )
+        .expect_err("fail policy must keep exchange errors");
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(launches, 0);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn plain_run_requires_bypass_policy_and_agent_does_not_fall_back_after_queued() {
+        let argv = vec![OsString::from("cargo"), OsString::from("build")];
+        let mut launches = 0usize;
+        let env = MockEnvironment::new();
+        env.state.borrow_mut().daemon_down = Some("bypass".to_owned());
+        let code = execute_with(
+            agent_run_command("plain-bypass", false, argv.clone()),
+            false,
+            &env,
+            |received| {
+                launches += 1;
+                assert_eq!(received, argv.as_slice());
+                Ok(5)
+            },
+            || Err(io::Error::from(io::ErrorKind::NotFound)),
+        )
+        .expect("plain bypass");
+        assert_eq!(code, 5);
+        assert_eq!(launches, 1);
+
+        let mut launches = 0usize;
+        let error = execute_with(
+            agent_run_command("plain-no-bypass", false, argv.clone()),
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+            || Err(io::Error::from(io::ErrorKind::NotFound)),
+        )
+        .expect_err("plain run fails without bypass");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(launches, 0);
+
+        let (_dir, path, listener) = test_listener();
+        let id = "plain-gone";
+        let bytes = MIB;
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                Request::Submit { .. } => {}
+                other => panic!("expected Submit, got {other:?}"),
+            }
+            send_reply(
+                &mut stream,
+                Reply::Queued(synthetic_job(id, 7, bytes, Phase::Queued)),
+            );
+        });
+        let mut launches = 0usize;
+        let env = MockEnvironment::new();
+        let error = execute_with(
+            agent_run_command(id, false, argv),
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+            || Ok(path.clone()),
+        )
+        .expect_err("plain run keeps failing when the daemon disappears");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(launches, 0);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn agent_run_connection_loss_after_queued_exits_75_without_launching() {
+        let env = MockEnvironment::new();
+        let id = "agent-gone";
+        let bytes = MIB;
+        let (_dir, path, listener) = test_listener();
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                Request::Submit { .. } => {}
+                other => panic!("expected Submit, got {other:?}"),
+            }
+            send_reply(
+                &mut stream,
+                Reply::Queued(synthetic_job(id, 7, bytes, Phase::Queued)),
+            );
+        });
+        let argv = vec![OsString::from("cargo"), OsString::from("build")];
+        let mut launches = 0usize;
+        let code = execute_with(
+            agent_run_command(id, true, argv),
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+            || Ok(path.clone()),
+        )
+        .expect("agent queued loss");
+        assert_eq!(code, 75);
+        assert_eq!(launches, 0);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 0);
+        assert_eq!(state.start_calls, 0);
+        drop(state);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn agent_run_keeps_live_daemon_refusals_without_falling_back() {
+        let argv = vec![OsString::from("cargo"), OsString::from("build")];
+
+        let (_dir, path, listener) = test_listener();
+        let env = MockEnvironment::new();
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                Request::Submit { .. } => {}
+                other => panic!("expected Submit, got {other:?}"),
+            }
+            send_reply(&mut stream, Reply::Error("refused by daemon".to_owned()));
+        });
+        let mut launches = 0usize;
+        let error = execute_with(
+            agent_run_command("agent-refused", true, argv.clone()),
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+            || Ok(path.clone()),
+        )
+        .expect_err("daemon refusal is not unreachable");
+        assert_eq!(error.to_string(), "refused by daemon");
+        assert_eq!(launches, 0);
+        server.join().expect("synthetic server");
+
+        let (_dir, path, listener) = test_listener();
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                Request::Submit { .. } => {}
+                other => panic!("expected Submit, got {other:?}"),
+            }
+            send_reply(
+                &mut stream,
+                Reply::Job {
+                    job: synthetic_job("agent-terminal", 0, MIB, Phase::Finished(9)),
+                    decision: None,
+                },
+            );
+        });
+        let mut launches = 0usize;
+        let code = execute_with(
+            agent_run_command("agent-terminal", true, argv.clone()),
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+            || Ok(path.clone()),
+        )
+        .expect("terminal job keeps its exit code");
+        assert_eq!(code, 9);
+        assert_eq!(launches, 0);
+        server.join().expect("synthetic server");
+
+        let (_dir, path, listener) = test_listener();
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                Request::Submit { .. } => {}
+                other => panic!("expected Submit, got {other:?}"),
+            }
+            send_reply(
+                &mut stream,
+                Reply::Reuse {
+                    parent: synthetic_job("parent-1", 1, 4 * MIB, Phase::Queued),
+                },
+            );
+        });
+        let mut launches = 0usize;
+        let error = execute_with(
+            agent_run_command("agent-reuse", true, argv),
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+            || Ok(path.clone()),
+        )
+        .expect_err("refused nested reservation is not unreachable");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(launches, 0);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn max_wait_expires_with_exit_75_for_plain_and_agent_runs() {
+        let notice = max_wait_notice(12, "deadline-job");
+        assert!(notice.contains("ticket #12"), "{notice}");
+        assert!(notice.contains("did not start"), "{notice}");
+        assert!(notice.contains("can be run again"), "{notice}");
+        assert!(notice.contains("puffkip why deadline-job"), "{notice}");
+        assert!(notice.contains("PUFFKIP_MAX_WAIT_SECS"), "{notice}");
+        assert_eq!(
+            scheduler_gone_notice(12),
+            "puffkip: ticket #12 not started, the scheduler went away. Run the command again"
+        );
+        let unreachable = unreachable_notice(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Operation not\n permitted",
+        ));
+        assert_eq!(unreachable.lines().count(), 1);
+        assert_eq!(
+            unreachable,
+            "puffkip: scheduler unreachable (Operation not permitted), running without the queue"
+        );
+
+        for agent in [false, true] {
+            let (_dir, path, listener) = test_listener();
+            let id = "deadline-job";
+            let bytes = MIB;
+            let ticket = 9;
+            let server = thread::spawn(move || {
+                let mut stream = synthetic_stream(&listener);
+                match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                    Request::Submit { .. } => {}
+                    other => panic!("expected Submit, got {other:?}"),
+                }
+                send_reply(
+                    &mut stream,
+                    Reply::Queued(synthetic_job(id, ticket, bytes, Phase::Queued)),
+                );
+                let mut cancel = synthetic_stream(&listener);
+                match ipc::receive::<Request>(&mut cancel).expect("receive Cancel") {
+                    Request::Cancel { id: cancel_id } => assert_eq!(cancel_id, id),
+                    other => panic!("expected Cancel, got {other:?}"),
+                }
+                send_reply(&mut cancel, Reply::Ok);
+            });
+            let env = MockEnvironment::new();
+            env.state.borrow_mut().max_wait = Some(Duration::from_millis(50));
+            let argv = vec![OsString::from("cargo"), OsString::from("build")];
+            let mut launches = 0usize;
+            let code = run_job(&path, id, bytes, &argv, false, agent, &env, |_| {
+                launches += 1;
+                Ok(0)
+            })
+            .expect("max wait returns 75 without error");
+            assert_eq!(code, 75, "agent={agent}");
+            assert_eq!(launches, 0, "agent={agent}");
+            let state = env.state.borrow();
+            assert_eq!(state.prepare_calls, 0, "agent={agent}");
+            drop(state);
+            server.join().expect("synthetic server");
+        }
+    }
+
+    #[test]
+    fn agent_small_vitest_run_launches_before_touching_socket_and_wrappers_survive() {
+        let env = MockEnvironment::new();
+        for argv in [
+            vec![
+                OsString::from("vitest"),
+                OsString::from("run"),
+                OsString::from("a.test.ts"),
+            ],
+            vec![
+                OsString::from("env"),
+                OsString::from("CI=1"),
+                OsString::from("npx"),
+                OsString::from("vitest"),
+                OsString::from("run"),
+                OsString::from("src/a.test.ts"),
+                OsString::from("src/b.spec.tsx"),
+            ],
+        ] {
+            let mut launches = 0usize;
+            let code = execute_with(
+                ClientCommand::Run {
+                    mode: None,
+                    id: None,
+                    mib: None,
+                    scope: false,
+                    agent: true,
+                    argv: argv.clone(),
+                },
+                false,
+                &env,
+                |received| {
+                    launches += 1;
+                    assert_eq!(received, argv.as_slice());
+                    Ok(4)
+                },
+                || -> io::Result<PathBuf> {
+                    panic!("small vitest run must not resolve the socket")
+                },
+            )
+            .expect("small agent run");
+            assert_eq!(code, 4);
+            assert_eq!(launches, 1);
+        }
+
+        let argv = vec![
+            OsString::from("vitest"),
+            OsString::from("run"),
+            OsString::from("a.test.ts"),
+        ];
+        let mut launches = 0usize;
+        let error = execute_with(
+            ClientCommand::Run {
+                mode: None,
+                id: None,
+                mib: None,
+                scope: false,
+                agent: false,
+                argv: argv.clone(),
+            },
+            false,
+            &env,
+            |_| {
+                launches += 1;
+                Ok(0)
+            },
+            || Err(io::Error::other("plain run must queue")),
+        )
+        .expect_err("plain run still queues");
+        assert_eq!(error.to_string(), "plain run must queue");
+        assert_eq!(launches, 0);
     }
 }
