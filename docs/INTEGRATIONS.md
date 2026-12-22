@@ -32,6 +32,59 @@ An inactive Codex profile is skipped when CODEX_HOME changes. Restore its origin
 
 For R11, inspect `puffkip setup --auto --adopt --dry-run` before repeating with `--yes`. Only exact registrations, matching relative links and identical skill content can transfer ownership. Review unmanaged users of that skill first. Different commands, extra fields or a different host require manual review. Unrelated settings remain in place. Setup records target paths, host pins and hashes in `~/.puffkip/integrations.json`. It checks expected contents and rolls back earlier writes on a reported transaction failure. Simultaneous external editors and abrupt power loss are outside that guarantee.
 
+## Agent hooks
+
+Agent hooks are opt-in for Claude Code, Codex and OpenCode. Before a shell command runs, the client sends it to `puffkip hook <agent>`. Puffkip parses it locally and inserts `run --agent --` before each recognized heavy build. Quoting, operators, redirections, assignments and every other byte stay unchanged.
+
+Before:
+
+```sh
+cd app && pnpm test
+```
+
+After:
+
+```sh
+cd app && "/opt/bin/puffkip" run --agent -- pnpm test
+```
+
+Preview and install hooks for detected clients:
+
+```sh
+puffkip integrations enable all --hooks
+puffkip integrations enable all --hooks --yes
+```
+
+`all --hooks` covers only detected clients among Claude Code, Codex and OpenCode. Name one client to manage it alone. Enabling hooks also installs the shared skill and its links where supported; disabling the last hook or MCP entry removes them. After enabling Codex, open Codex and run `/hooks` to approve the new hook.
+
+Inspect a command before it runs:
+
+```sh
+puffkip hook explain 'pnpm test'
+puffkip --json hook explain 'cargo build && cargo fmt'
+```
+
+`explain` lists each candidate command with `queue` or `skip` and the reason, then prints the rewritten command or why it stays unchanged. All three hooks use the same decision.
+
+Remove hooks from all detected clients:
+
+```sh
+puffkip integrations disable all --hooks --yes
+```
+
+`puffkip doctor` and `puffkip integrations list` show each client's hook status: `managed`, `off`, `missing`, `edited` or `stale`. `puffkip doctor --fix --yes` repairs stale executable paths. Edited entries are preserved and block removal until reconciled.
+
+The hook leaves a command unchanged when:
+
+* It finds no recognized heavy build, or the command is already wrapped in `puffkip`.
+* The command is a small test run: one Vitest invocation over one or two named test files, without coverage, watch, workspace, filters or similar options. Shims and `run --agent` also launch these directly.
+* It does not understand the shell syntax, such as unsupported constructs, unbalanced quoting, a NUL byte or a command over 256 KiB. The scanner was checked against an independent shell parser on 5,811 real commands with no wrong insertion point.
+* The command is a shell script file such as `./build.sh` or `bash build.sh`, or another form it does not classify. The hook does not read script or package files.
+* A bare tool name is not found on PATH, unless the command contains a path or a `PATH=` assignment.
+* `PUFFKIP_HOOK=off` is set in the hook's environment.
+
+Permission rules in the client see the rewritten command. A rule written for the original command, such as `Bash(pnpm test:*)`, may prompt again because the line now starts with the Puffkip executable. Add a rule for the rewritten form if you need prompt-free runs. The hook never approves or denies a command itself. Codex receives `permissionDecision: "allow"` only because Codex 0.179 ignores a rewritten command without it; Codex still runs its own approval checks on the new command. On OpenCode, a managed plugin at `~/.config/opencode/plugins/puffkip.js` uses the `create.before` shell hook and leaves the command alone on error or timeout. Codex, Claude Code and OpenCode are supported. Pi, Oh My Pi (`omp`) and Antigravity (`agy`) have no hook yet.
+
 ## Build shims
 
 ```sh
@@ -99,7 +152,7 @@ Results are best effort. Short-lived work, rewritten process titles, hidden proc
 
 The client checks Herdr Core's HC_TERMINAL_ID and attempts a matching local `hc get --json` lookup. The optional Herdr TUI adapter reads the current pane only with HERDR_ENV=1 and a safe pane ID. Managed Orca clients use `worktree current --json` and check host and directory membership. Git common directory and worktree or generic shell metadata provide fallbacks. A stale handle can leave degraded attribution. These hints never grant launch rights. The local snapshot contains truncated digests for context, including available parent information. Treat these as linkable metadata.
 
-The [shared skill](../skills/puffkip/SKILL.md) is supplied in the repository. Enable it in the agent of your choice. It covers explicitly wrapped commands only.
+The [shared skill](../skills/puffkip/SKILL.md) is supplied in the repository. Enable it in the agent of your choice. It explains how to use the queue and what hook messages and exit 75 mean.
 
 ## Read-only MCP
 

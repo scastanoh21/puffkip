@@ -298,6 +298,24 @@ Use `export PUFFKIP_ADAPTER_MIB=512` only for a small test session with known re
 
 `dashboard` requires an interactive terminal. Shell adapters change only the current shell and provide `puffkip_adapters_cleanup`. For a local MCP server use executable `puffkip` with `mcp --host HOST`, where `HOST` is the 32-character hex value from `status --json`. Keep stdout reserved for JSON-RPC.
 
+## Agent runs and unreachable schedulers
+
+`puffkip run --agent -- COMMAND` is the form used by agent hooks and shims. It schedules the command like `run` and conflicts with `--scope`. When the local scheduler cannot be reached, it prints `puffkip: scheduler unreachable (...), running without the queue` and runs the command directly with its own exit code. This covers a missing, unusable or refused socket, state ownership or permission errors, and a connection that closes before the ticket is queued. A fallback from an unusable socket creates no ticket or state. Shims behave the same way.
+
+`PUFFKIP_ON_DAEMON_DOWN` selects the policy:
+
+| Value | Effect |
+| --- | --- |
+| unset | Plain `puffkip run` fails when the daemon is down. `run --agent` and shims run directly with a notice. |
+| `bypass` | Plain `puffkip run` also runs directly when the socket is missing or refuses connections. A scoped run never falls back. |
+| `fail` | `run --agent` and shims do not run directly; they return the scheduler error. Plain `run` also does not bypass. |
+
+`--scope` never runs directly without a verified scope. Once a ticket is queued, a lost connection in `run --agent` does not rerun the command directly.
+
+`PUFFKIP_MAX_WAIT_SECS=N` limits how long any `run` waits for a grant. On expiry the client requests cancellation of the queued ticket and exits 75. An agent run whose scheduler disappears after queueing also exits 75. Exit code 75 means the command did not start and may be run again. Other non-zero codes come from the command, except a ticket cancelled or rejected before start, which exits 1 with a message that the command did not run.
+
+Shims and `run --agent` without `--mib` launch a small test run directly, with no ticket and no notice. A small test run is one Vitest invocation over one or two named test files, for example `vitest run src/a.test.ts`. Coverage, browser, watch, workspace, project, filter, recursive, parallel and related variants stay queued.
+
 ## Reading live usage
 
 Run `puffkip top` on the execution host. Use the arrow keys to select a job and Page Up or Page Down for details. Press `d` for doctor readings and `e` to investigate external builds and agent coverage. The sparklines retain up to 32 observations in memory. Load averages are runnable demand over 1, 5 and 15 minutes. Linux PSI is the percentage of the last ten seconds with some tasks stalled on CPU, memory or I/O, reported as the kernel's avg10. Memory admission separately uses full PSI. macOS has no Linux PSI.
@@ -315,6 +333,8 @@ After a closure, free swap must meet the floor and both full PSI and swap-out mu
 ## macOS diagnostics
 
 Inspect `puffkip doctor --json` on the execution host. Compare `notification_level`, `sysctl_pressure_level`, `swapout_bytes_per_sec` and `recovery_state` over time. A retained dispatch warning may outlast current kernel pressure. Fresh warnings and critical alerts reset recovery. Reopening requires 30 seconds of normal kernel samples and measured swap-out below 1 MiB/s. Missing inputs and sampling gaps over 1.5 seconds interrupt recovery. Lowering a reservation cannot override pressure. Avoid starting another daemon to bypass a closure.
+
+A lasting kernel warning does not block every job. On macOS the sample is mild only when a fresh warning is the sole closed cause: pressure is closed with a known swap baseline, no stale gap, swap-out below 1 MiB/s, and no critical, unknown or unavailable alert. When the queue is idle (no active, uncertain, offered or unanswered work) and mild samples stay fresh and continuous for 10 seconds, one job that fits the budget may start. A second job waits, and any active job, missing or stale sample or gap restarts the window. Severe pressure (critical alert, unavailable evidence or swap-out at or above 8 MiB/s) expires after 30 seconds of quiet samples even if a kernel warning remains. `why` labels the case `mild_pressure_single` or `mild_pressure_wait`.
 
 The launch helper authenticates the parent before acknowledging readiness. It receives permission only after the parent registers the group. Investigate a gate error using the original request ID. Never automatically repeat a command whose launch outcome is unclear. R7 reads the boot session UUID. An old macOS timestamp alone cannot establish that a previous group exited.
 
@@ -345,6 +365,8 @@ The quarantine is a bounded wait, not proof that an external builder stopped. A 
 Never resubmit work under a fresh ID to bypass a queue or an uncertain reservation. A lost client connection leaves the outcome unknown. Preserve the original ID with the host ID until the job reaches a terminal phase.
 
 ## Upgrade and rollback
+
+**Before returning to a version earlier than 0.23**, disable managed agent hooks: `puffkip integrations disable all --hooks --yes`. `puffkip rollback` refuses while the integration manifest lists a `.hook` entry, because older binaries cannot read agent hooks. The rollback keeps the links and hook files unchanged until this is done.
 
 **Before returning to a version earlier than 0.22**, remove the `npx` shim, which older binaries do not recognize: `rm ~/.local/share/puffkip/shims/npx`. `puffkip rollback` refuses until it is gone. The other links keep working.
 

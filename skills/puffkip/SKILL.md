@@ -1,42 +1,30 @@
 ---
 name: puffkip
-description: Schedule an authorized memory-intensive build through Puffkip, inspect a delayed grant, or reconcile an interrupted request on its execution host. Use for Puffkip-managed work in Herdr, Orca and shells.
+description: Use when a build, typecheck or test command prints `puffkip: ticket #N queued`, exits 75, or a heavy command needs a memory reservation through Puffkip.
 ---
 
-# Schedule one operation
+# Use Puffkip in a task
 
-Identify the execution host first. Check `puffkip status --json` there and retain its host ID. For SSH work, confirm the destination repository and revision inside the destination shell. Run Puffkip there. Leave the local queue untouched.
+Run builds, typechecks and tests normally. With the hook or the shims installed, Puffkip adds itself and queues heavy ones. Do not wrap them again. Without them, prefix one heavy command with `puffkip run --`.
 
-Wrap the single expensive command, preserving the original working directory, arguments, streams and environment. Keep editing and ordinary shell work outside the reservation. Use `puffkip plan -- cargo build` to check the estimate. For an unrecognized heavy command, give both plan and run the same explicit `--mib N` based on a known profile. Reserve the complete Docker build once.
+`puffkip: ticket #N queued` means it is waiting for memory, not hung. Leave it running, in the background if your tool allows it, and do other work. Do not start it again: a second copy waits behind the first. `puffkip why N` tells the reason.
 
-Choose a fresh opaque request ID for each operation. Use 1–64 ASCII letters, digits, underscores or dashes. Keep it with the host ID until completion. For example, with the chosen ID in `request`, run `puffkip run --id "$request" -- cargo build`. Avoid wrapping an entire agent or long-lived shell.
+Exit code 75 means the command did NOT start. Run the same command again, in the background if the wait is long. Any other exit code is normally the command's own; a ticket cancelled before it starts exits 1 and says the command did not run.
 
-If delayed, inspect `puffkip why "$request"` and `puffkip doctor` from another shell on that host. Allow a queued operation to progress. For a known active request use `puffkip wait "$request"`. Never resubmit under a fresh ID to bypass the queue. A lost connection leaves the outcome unknown. Recheck host and original ID before any retry. Report uncertainty if the daemon cannot account for the operation. Recovery requires independent evidence that the whole operation has stopped, including external builders.
+`puffkip: scheduler unreachable ... running without the queue`: the command did run. Nothing to fix.
 
-MCP supports inspection only. Pin the host, use numeric tickets for why, and keep each event cursor with its host. Neither this skill nor MCP intercepts arbitrary commands.
+For heavy work Puffkip does not recognise, such as a script, pytest over a whole suite or a `bash -c` string, run:
 
-For a new local Herdr Core agent with Standard shims already enabled, use `puffkip herdr check -- claude` and `puffkip herdr run -- claude`. A template can invoke the absolute Puffkip executable with `herdr exec -- opencode`. Check pnpm resolution in the child shell. Inspect external builds in `puffkip doctor` or the dashboard's `e` view. Treat unknown coverage as unverified.
-
-For Antigravity CLI with Standard shims, launch a new agent using `puffkip agent -- agy`. Inspect the child shell's PATH if doctor reports `child_path_lost`. Use plan and why to compare requested bytes with the remaining budget and review pressure evidence. Unknown CPU or RSS is unavailable data.
-
-## Build adapters
-
-When Playwright builds Vite in its web server command, budget the outer run for the whole tree. Check the Vite plan first. If a nested request exceeds its parent, prebuild separately and serve that output, or size the next outer run from measured combined usage. Extra slots cannot resolve a parent waiting for its own child.
-
-Use `puffkip plan -- pnpm exec tsc -b` before a TypeScript build. Recognized work includes pnpm typecheck, build and run build, known Node compiler entries, tsc, vite build, vitest run and Docker Compose build or up --build. Leave watchers and servers outside the queue. Treat Compose builds as external. Do not start them inside another grant.
-
-For explicitly requested session adapters on macOS Bash 3.2, source a private file and verify the function.
-
-```bash
-if puffkip_tmp=$(mktemp "${TMPDIR:-/tmp}/puffkip.XXXXXXXX"); then
-  if puffkip adapters bash > "$puffkip_tmp" && source "$puffkip_tmp"; then
-    declare -F pnpm
-  fi
-  rm -f -- "$puffkip_tmp"
-  unset puffkip_tmp
-fi
+```sh
+puffkip run --mib N -- command
 ```
 
-Zsh supports `source <(puffkip adapters zsh)`. Use `puffkip_adapters_cleanup` afterwards. For a known small test project only, `export PUFFKIP_ADAPTER_MIB=512` changes every heavy adapter reservation in that environment. Restore defaults with `unset PUFFKIP_ADAPTER_MIB`. Prefer `puffkip run --mib 512 -- pnpm run build` for a single measured test. Never lower a host margin to bypass pressure.
+Use a realistic peak for N. Never go above the budget shown by `puffkip why`.
 
-Check the pinned MCP status coverage and prevention fields when available. If an external build is active, let it finish and check the child PATH. Inspect an existing ticket with why during cooldown. Never resubmit the same job, change guard settings or reduce a reservation just to bypass a wait. The empirical estimate from `puffkip learning show` is informational.
+One command per run. Never wrap an agent, a shell session, a server or a watcher: it would hold the slot until it ends.
+
+Never avoid the queue by calling a tool by its full path, changing PATH or telling another agent to skip Puffkip. If waiting blocks the task, tell the user with the output of `puffkip why N`.
+
+Do not cancel tickets you did not create.
+
+On a remote host, use the Puffkip of the machine where the command runs.

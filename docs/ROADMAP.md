@@ -12,6 +12,18 @@
 | R53–R56 | [0.20.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.20.0) | Agent launchers, external incidents, learning and session visibility |
 | R57 | [0.21.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.21.0) | Live queue and execution times |
 | R58–R61 | [0.22.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.22.0) | Reliability, idle-host scheduling, wider coverage and continuous measurement |
+| R62–R65 | [0.23.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.0) | Agent hooks, work without the scheduler, mild macOS pressure |
+
+## R62–R65 · Agent hooks, scheduler fallback and mild macOS pressure
+
+| Round | Operator question | Outcome | Metric it should move |
+| --- | --- | --- | --- |
+| R62 | Can Puffkip rewrite a shell command without breaking it? | A pure scanner reports safe command offsets and leaves quoting, operators, redirections, assignments and unsupported syntax alone. Checked against an independent shell parser on 5,811 real commands with no wrong insertion point | External builds |
+| R63 | Why do agent builds still run outside the queue? | Opt-in hooks for Claude Code, Codex and OpenCode insert `puffkip run --agent --` before recognized builds. `puffkip hook explain` shows every queued and skipped site. Small named Vitest runs stay direct | External builds |
+| R64 | What happens when the scheduler is unreachable or the wait is too long? | `run --agent` and shims run directly with a notice when the scheduler cannot be reached. Queued runs that lose the scheduler or reach `PUFFKIP_MAX_WAIT_SECS` exit 75 instead of 1 without starting | `LOST` / never started tickets |
+| R65 | Why do jobs wait on a Mac that reports lasting mild pressure? | After ten seconds of stable mild warning pressure with low swap-out and an idle queue, one job that fits may start. Severe pressure expires after 30 seconds of quiet samples | p95 wait on macOS |
+
+Workers implemented these rounds. The coordinator reviewed and integrated the changes.
 
 ## R58–R61 · Reliability and continuous measurement
 
