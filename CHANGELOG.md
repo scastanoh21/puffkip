@@ -4,6 +4,25 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
+## 0.23.0 · 2026-12-22
+
+### Agent hooks (R62–R63)
+
+* Opt-in hooks for Claude Code, Codex and OpenCode insert `puffkip run --agent --` before recognized shell builds. Enable or remove them with `puffkip integrations enable all --hooks` and `puffkip integrations disable all --hooks --yes`. Codex asks for approval of the new hook in `/hooks`. Pi, Oh My Pi and Antigravity have no hook yet.
+* The shell scanner keeps quoting, operators, redirections and assignments intact and leaves syntax it does not understand unchanged. `puffkip hook explain 'COMMAND'` shows every site and why it was queued or skipped. It was checked against an independent shell parser on 5,811 real commands with no wrong insertion point.
+* Hooks leave small Vitest runs over one or two named test files, unrecognized commands, shell script files and tools not found on PATH alone. `PUFFKIP_HOOK=off` disables them. `doctor` and `integrations list` report hook state, and `doctor --fix --yes` repairs stale paths.
+
+### Work without the scheduler (R64)
+
+* `puffkip run --agent` and shims now run the command directly with a notice when the scheduler is unreachable. `PUFFKIP_ON_DAEMON_DOWN=fail` returns the scheduler error instead; `bypass` keeps the explicit direct run for plain `puffkip run` on a missing or refused socket.
+* A queued run that reaches `PUFFKIP_MAX_WAIT_SECS` or whose agent client loses the scheduler now exits 75 instead of 1. The command did not start and can be run again.
+* Shims and `run --agent` launch a small Vitest run over one or two named test files directly without queueing.
+* `puffkip rollback` to a version before 0.23 refuses while managed agent hooks remain installed. Run `puffkip integrations disable all --hooks --yes` first.
+
+### macOS pressure (R65)
+
+* Under a lasting kernel warning, one idle job may start after ten seconds of stable mild pressure with low swap-out. A second job waits. Severe pressure expires after 30 seconds of quiet samples. `why` shows `mild_pressure_single` or `mild_pressure_wait`.
+
 ## 0.22.0 · 2026-12-22
 
 ### Reliability (R58)

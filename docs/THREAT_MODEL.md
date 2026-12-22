@@ -69,13 +69,23 @@ MCP exposes four read-only tools over stdio: status, plan, why and events. Statu
 
 SSH examples run Puffkip or MCP on the destination host. A remote MCP server makes no local reservation. SSH authentication and transport are external controls. A failed SSH command has an unknown outcome until the destination scheduler and request are inspected. The repository documents SSH usage but does not implement an SSH transport.
 
-Herdr, Orca and Git integrations provide attribution hints only. Stale handles can degrade attribution. They never grant launch rights. Text is not injected into terminals. The shared skill documents explicit wrapping of one heavy command. Neither the skill nor MCP intercepts arbitrary commands or guarantees that an agent uses them.
+Herdr, Orca and Git integrations provide attribution hints only. Stale handles can degrade attribution. They never grant launch rights. Text is not injected into terminals. The shared skill documents wrapping one heavy command and the hook messages. Agent hooks are opt-in per client. Neither the skill, the hooks nor MCP guarantee that an agent uses the queue.
 
 ## Shell adapters and shims
 
 Bash and Zsh adapters and build shims are opt-in. Adapters generate functions for named Rust, JavaScript, TypeScript and Docker forms, leave existing aliases and functions in place and modify no startup files. Shims change PATH only through an explicit managed block or `shims exec`. Both resolve the real executable and refuse recursive execution through Puffkip. Nested reuse requires a verified member of an active parent group that fits the parent reservation. It rejects external Docker reuse, scope upgrades and incompatible requests.
 
 Coverage is incomplete by design. Absolute paths, `command cargo`, custom aliases, unsupported subcommand forms, clients that reset PATH, scripts and subprocesses can bypass the functions and shims. Shell startup files and PATH are user-controlled. Adapters and shims are convenience wrappers, not a security enforcement layer.
+
+## Agent hooks and direct-run fallback
+
+Agent hooks are opt-in for Claude Code, Codex and OpenCode. The hook process reads one shell command as JSON on standard input, parses it locally, looks up bare tool names on PATH and returns a rewritten command on standard output. It reads no files other than PATH metadata and its own executable path. It never stores, logs or sends the command, never contacts the daemon, never executes anything and never writes scheduler state.
+
+The hook does not approve or deny a command. Claude Code receives only `updatedInput`. Codex receives `updatedInput` together with `permissionDecision: "allow"` because Codex 0.179 ignores the rewrite without that value; for Codex it does not skip the client's own approval checks, which run later on the rewritten command. OpenCode's managed plugin sets `invocation.command` from the same hook answer. Client permission rules see the rewritten command, so an existing allow rule written for the original command may prompt again.
+
+Hooks fail open by design. Invalid, malformed or oversized events, unsupported shell syntax, a missing or stale executable, `PUFFKIP_HOOK=off`, and plugin errors or timeouts all leave the command unchanged. The installed Claude Code and Codex hook command discards stderr and ends with `|| true`, because Claude Code treats exit code 2 as a block. The hook is convenience coverage, not an enforcement boundary, and same-user processes remain trusted as described above.
+
+`puffkip run --agent` and build shims run the command directly with a notice when the local scheduler is unreachable, including state ownership and permission errors and a connection that closes before queueing. In that case the command runs outside the queue, without a reservation or memory protection, until the scheduler returns. Set `PUFFKIP_ON_DAEMON_DOWN=fail` to turn the direct-run fallback off for `run --agent` and shims, or disable the hooks with `PUFFKIP_HOOK=off` or `puffkip integrations disable all --hooks --yes`. A run with `--scope` never falls back. Plain `puffkip run` runs directly only with an explicit `PUFFKIP_ON_DAEMON_DOWN=bypass` and only for a missing or refused socket. Once a ticket is queued, an agent run that loses the scheduler exits 75 rather than running the command again.
 
 ## Failure recovery
 
