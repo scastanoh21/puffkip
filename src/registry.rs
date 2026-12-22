@@ -1243,6 +1243,8 @@ fn json_insert_member(
     let open = object.start;
     let close = object.end - 1;
     let multiline = text[open..object.end].contains('\n');
+    // Rendered JSON has no raw newlines of its own, only layout.
+    let eol = line_ending(text);
     let key_json = serde_json::to_string(key)
         .map_err(|error| invalid_data(format!("invalid JSON key: {error}")))?;
 
@@ -1250,7 +1252,7 @@ fn json_insert_member(
         if multiline {
             let child_indent = object_child_indent(text, object, members);
             let rendered = render_json_value(value, &child_indent, true, &indent_unit(text));
-            let insertion = format!("\n{child_indent}{key_json}: {rendered}");
+            let insertion = format!("\n{child_indent}{key_json}: {rendered}").replace('\n', eol);
             return Ok(apply_edits(
                 text,
                 vec![Edit {
@@ -1290,7 +1292,7 @@ fn json_insert_member(
             edits.push(Edit {
                 start: line_start,
                 end: line_start,
-                replacement: format!("{child_indent}{key_json}: {rendered}\n"),
+                replacement: format!("{child_indent}{key_json}: {rendered}\n").replace('\n', eol),
             });
             return Ok(apply_edits(text, edits));
         }
@@ -2292,6 +2294,17 @@ env = { KEEP = "yes" }
         assert_eq!(
             array_remove("json", &appended, "hooks.PreToolUse", &is_our_hook, true).unwrap(),
             pretty
+        );
+
+        let crlf = "{\r\n\t\"theme\": \"dark\"\r\n}\r\n";
+        let appended = array_append("json", crlf, "hooks.PreToolUse", &ours).unwrap();
+        assert_eq!(
+            appended.matches('\n').count(),
+            appended.matches("\r\n").count()
+        );
+        assert_eq!(
+            array_remove("json", &appended, "hooks.PreToolUse", &is_our_hook, true).unwrap(),
+            crlf
         );
 
         let existing = "{\"hooks\":{\"PreToolUse\":[]}}";

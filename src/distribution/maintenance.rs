@@ -265,7 +265,7 @@ fn compatible(install: &Install, next: &Path) -> io::Result<()> {
                         .is_some_and(|entries| entries.keys().any(|key| key.ends_with(".hook")));
                     if has_hook {
                         return Err(invalid(
-                            "Rollback blocked. Versions before 0.23 cannot read agent hooks. Run puffkip integrations disable all --hooks --yes and retry rollback.",
+                            "Rollback blocked. Versions before 0.23 cannot read agent hooks. Run puffkip integrations disable all --hooks --yes and retry rollback. For a hook in another Codex profile, set CODEX_HOME to that profile first.",
                         ));
                     }
                 }

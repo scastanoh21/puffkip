@@ -72,7 +72,7 @@ Remove hooks from all detected clients:
 puffkip integrations disable all --hooks --yes
 ```
 
-`puffkip doctor` and `puffkip integrations list` show each client's hook status: `managed`, `off`, `missing`, `edited` or `stale`. `puffkip doctor --fix --yes` repairs stale executable paths. Edited entries are preserved and block removal until reconciled.
+`puffkip doctor` and `puffkip integrations list` show each client's hook status: `managed`, `off`, `missing`, `edited` or `stale`. `puffkip doctor --fix --yes` repairs stale executable paths. Edited entries are preserved and block removal until reconciled. Codex ties its approval to a hook's position in the file, so it may ask again for hooks that were listed after the removed one.
 
 The hook leaves a command unchanged when:
 

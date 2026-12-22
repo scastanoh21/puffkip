@@ -296,6 +296,7 @@ def test_protocol_rewrites(home, env, prefix):
 def test_opencode_plugin(home, env, prefix):
     node = shutil.which("node")
     if node is None:
+        print("node is missing: OpenCode plugin NOT tested")
         return
     template = (ROOT / "integrations/opencode-plugin.js").read_text()
     assert "Managed by Puffkip" in template

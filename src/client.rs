@@ -769,7 +769,7 @@ fn run_permitted<E>(
     ticket: u64,
     bytes: u64,
     argv: &[OsString],
-    scope_requested: bool,
+    mode: Launch,
     env: &E,
 ) -> io::Result<i32>
 where
@@ -807,7 +807,7 @@ where
         }
     };
 
-    let scope = if scope_requested {
+    let scope = if mode.scope {
         match env.attach_scope(pid, bytes) {
             Ok(scope) => Some(scope),
             Err(error) => {
@@ -823,7 +823,12 @@ where
     let external = is_external_build(argv);
     let scoped = scope.is_some();
     if let Err(error) = bind_child(connection, id, ticket, pid, external, scoped) {
+        // The child is still held at its gate, so the command never started.
         drop(gated);
+        if mode.agent && connection_lost(&error) {
+            let _ = writeln!(io::stderr(), "{}", scheduler_gone_notice(ticket));
+            return Ok(EX_TEMPFAIL);
+        }
         return Err(error);
     }
 
@@ -1217,15 +1222,7 @@ where
         ));
     }
 
-    run_permitted(
-        &mut connection,
-        id,
-        ticket,
-        bytes,
-        argv,
-        scope_requested,
-        env,
-    )
+    run_permitted(&mut connection, id, ticket, bytes, argv, mode, env)
 }
 
 fn launch_command(argv: &[OsString]) -> io::Result<i32> {
@@ -3744,6 +3741,36 @@ mod tests {
         .expect_err("plain run keeps failing when the daemon disappears");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(launches, 0);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn agent_run_connection_loss_before_binding_exits_75_without_starting() {
+        let env = MockEnvironment::new();
+        let id = "agent-unbound";
+        let (_dir, path, listener) = test_listener();
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            grant_permit(&mut stream, id, MIB, 7);
+            match ipc::receive::<Request>(&mut stream).expect("receive Bind") {
+                Request::Bind { .. } => {}
+                other => panic!("expected Bind, got {other:?}"),
+            }
+        });
+        let argv = vec![OsString::from("cargo"), OsString::from("build")];
+        let code = execute_with(
+            agent_run_command(id, true, argv),
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("a granted run must not launch directly") },
+            || Ok(path.clone()),
+        )
+        .expect("agent loss before binding");
+        assert_eq!(code, 75);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 1);
+        assert_eq!(state.start_calls, 0);
+        drop(state);
         server.join().expect("synthetic server");
     }
 

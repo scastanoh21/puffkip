@@ -193,10 +193,31 @@ fn hook_agent(client: Client) -> io::Result<crate::hooks::Agent> {
         _ => Err(io::Error::other("hooks are not available for this client")),
     }
 }
+/// Whether a hook command starts this program: `"…/puffkip" hook <client>`.
+///
+/// Other tools may mention both words, so the program itself is checked.
+fn runs_our_hook(command: &str, client: &str) -> bool {
+    let command = command.trim_start();
+    let (program, rest) = match command.strip_prefix('"') {
+        Some(quoted) => match quoted.split_once('"') {
+            Some(parts) => parts,
+            None => return false,
+        },
+        None => match command.split_once(char::is_whitespace) {
+            Some(parts) => parts,
+            None => return false,
+        },
+    };
+    let name = program.rsplit('/').next().unwrap_or_default();
+    let mut words = rest.split_whitespace();
+    (name == "puffkip" || name.starts_with("puffkip-"))
+        && words.next() == Some("hook")
+        && words.next() == Some(client)
+}
 fn is_our_hook(value: &Value, client: Client) -> bool {
-    let needle = match client {
-        Client::Claude => " hook claude",
-        Client::Codex => " hook codex",
+    let client = match client {
+        Client::Claude => "claude",
+        Client::Codex => "codex",
         _ => return false,
     };
     value
@@ -206,7 +227,7 @@ fn is_our_hook(value: &Value, client: Client) -> bool {
             hooks.iter().any(|hook| {
                 hook.get("command")
                     .and_then(Value::as_str)
-                    .is_some_and(|command| command.contains("puffkip") && command.contains(needle))
+                    .is_some_and(|command| runs_our_hook(command, client))
             })
         })
 }
@@ -731,22 +752,38 @@ impl Plan {
         }
         Ok(())
     }
-    fn finish(mut self, apply: bool, json: bool) -> io::Result<i32> {
-        if self.notes.is_empty() {
-            self.notes.push("No changes".into())
-        }
+    /// Add the manifest change. New entries are recorded before their files
+    /// change, so a crash leaves an entry to repair, never an untracked one.
+    fn record_manifest(&mut self) -> io::Result<()> {
         let after = if self.manifest.entries.is_empty() {
             Node::Missing
         } else {
             Node::File(serde_json::to_vec_pretty(&self.manifest)?)
         };
-        if self.state != after {
-            self.changes.push(Change {
-                path: self.home.join(STATE),
-                before: self.state,
-                after,
-            })
+        if self.state == after {
+            return Ok(());
         }
+        let known: BTreeMap<String, Record> = match &self.state {
+            Node::Missing => BTreeMap::new(),
+            state => serde_json::from_str::<Manifest>(text(state)?)?.entries,
+        };
+        let adds = self.manifest.entries.keys().any(|k| !known.contains_key(k));
+        let at = if adds { 0 } else { self.changes.len() };
+        self.changes.insert(
+            at,
+            Change {
+                path: self.home.join(STATE),
+                before: self.state.clone(),
+                after,
+            },
+        );
+        Ok(())
+    }
+    fn finish(mut self, apply: bool, json: bool) -> io::Result<i32> {
+        if self.notes.is_empty() {
+            self.notes.push("No changes".into())
+        }
+        self.record_manifest()?;
         if apply {
             changes::commit(&self.changes)?
         }
@@ -990,11 +1027,13 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
     let names = plan
         .clients
         .iter()
-        .filter(|(c, _, detected)| {
+        .filter(|(c, name, detected)| {
             if selection.hooks {
+                let installed = plan.manifest.entries.contains_key(&format!("{name}.hook"));
                 matches!(c, Client::Claude | Client::Codex | Client::Opencode)
                     && if selection.client == Client::All {
-                        *detected
+                        // Removal also covers clients that are no longer detected.
+                        *detected || (!enable && installed)
                     } else {
                         selection.client == *c
                     }
@@ -1456,6 +1495,45 @@ mod tests {
         let state = changes::read(&home.join(STATE)).unwrap();
         let manifest: Manifest = serde_json::from_str(text(&state).unwrap()).unwrap();
         plan_for(home, exe, manifest, state)
+    }
+    #[test]
+    fn owned_hooks_are_recognized_by_their_program() {
+        for command in [
+            "\"/home/a b/.local/bin/puffkip\" hook claude 2>/dev/null || true",
+            "/opt/puffkip-0.23.0-ab hook claude",
+        ] {
+            assert!(runs_our_hook(command, "claude"), "{command}");
+            assert!(!runs_our_hook(command, "codex"), "{command}");
+        }
+        for command in [
+            "/home/puffkip-project/guard hook claude",
+            "\"/home/puffkip/guard\" hook claude",
+            "echo puffkip hook claude",
+            "\"/opt/puffkip hook claude",
+            "puffkip",
+            "",
+        ] {
+            assert!(!runs_our_hook(command, "claude"), "{command}");
+        }
+    }
+    #[test]
+    fn manifest_is_written_before_new_files_and_after_removed_ones() {
+        let (_dir, home, _cwd, exe) = fixture();
+        let state = home.join(STATE);
+        let mut plan = plan_for(&home, &exe, empty_manifest(), Node::Missing);
+        plan.change("shim.cargo", true, false, None).unwrap();
+        plan.record_manifest().unwrap();
+        assert_eq!(plan.changes.len(), 2);
+        assert_eq!(plan.changes[0].path, state);
+        changes::commit(&plan.changes).unwrap();
+
+        let mut plan = loaded_plan(&home, &exe);
+        plan.change("shim.cargo", false, false, None).unwrap();
+        plan.record_manifest().unwrap();
+        assert_eq!(plan.changes.len(), 2);
+        assert_eq!(plan.changes[1].path, state);
+        changes::commit(&plan.changes).unwrap();
+        assert_eq!(changes::read(&state).unwrap(), Node::Missing);
     }
     #[test]
     fn manual_recipes_and_global_shell_validation_are_explicit() {

@@ -567,8 +567,11 @@ impl PressureTracker {
             }
         }
 
+        // A retained level is old news once the kernel reports another one. A
+        // new alert counts unless it is known to be only a warning.
         let critical = sysctl_level == Some(LEVEL_CRITICAL)
-            || notification.is_some_and(|snapshot| snapshot.level == LEVEL_CRITICAL);
+            || (fresh_alert
+                && notification.is_some_and(|snapshot| snapshot.level != LEVEL_WARNING));
         let unknown_alert = notification
             .is_some_and(|snapshot| !matches!(snapshot.level, LEVEL_NORMAL..=LEVEL_CRITICAL));
         let heavy_swap = swap_bytes_per_sec.is_some_and(|rate| rate >= SWAP_CLOSE_BYTES_PER_SEC);
@@ -2675,6 +2678,30 @@ mod tests {
             Some(LEVEL_WARNING),
         );
         assert!(calm_warning.closed && !calm_warning.mild);
+    }
+
+    #[test]
+    fn alert_severity_follows_new_alerts_not_the_retained_level() {
+        let warning = Some(LEVEL_WARNING);
+        let normal = Some(LEVEL_NORMAL);
+        // A critical level that stays in the snapshot stops counting.
+        let retained = notification(LEVEL_CRITICAL, 1);
+        let mut tracker = PressureTracker::default();
+        observe(&mut tracker, 0, 0, retained, normal);
+        for t in (1_000..=40_000).step_by(1_000) {
+            observe(&mut tracker, t, 0, retained, normal);
+        }
+        let later = observe(&mut tracker, 41_000, 0, retained, warning);
+        assert!(later.closed && later.mild);
+        // An alert overwritten before it was read may have been critical.
+        let hidden = observe(
+            &mut tracker,
+            42_000,
+            0,
+            notification(LEVEL_NORMAL, 2),
+            warning,
+        );
+        assert!(hidden.closed && !hidden.mild);
     }
 
     #[test]
