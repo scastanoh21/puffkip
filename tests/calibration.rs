@@ -408,6 +408,7 @@ impl<'a> Sim<'a> {
             available: self.available(),
             ancestor_free: None,
             pressure_closed: false,
+            pressure_mild: false,
         };
         self.samples.push(sample);
         self.record_state();
@@ -517,6 +518,7 @@ impl<'a> Sim<'a> {
                 head_ticket: head.ticket,
                 ticket: head.ticket,
                 requested: requested_bytes,
+                allow_mild_pressure: false,
             });
 
             match decision.outcome {

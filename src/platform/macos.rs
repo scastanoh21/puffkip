@@ -184,6 +184,7 @@ impl Sampler for Monitor {
         // `observation.closed` is already fail-closed for warning, critical,
         // unknown, unavailable, and uninitialized pressure evidence.
         let pressure_closed = observation.closed;
+        let pressure_mild = observation.mild;
         let effective_swapout = if pressure_closed {
             None
         } else {
@@ -210,6 +211,7 @@ impl Sampler for Monitor {
                 // macOS has no cgroup ancestor limits; do not claim any.
                 ancestor_free: None,
                 pressure_closed,
+                pressure_mild,
             }),
             degraded,
             diagnostics,
@@ -358,6 +360,7 @@ const SAMPLE_GAP_MS: u64 = 1_500;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PressureObservation {
     closed: bool,
+    mild: bool,
     swap_bytes_per_sec: Option<u64>,
     clock_regressed: bool,
     counter_regressed: bool,
@@ -373,6 +376,7 @@ struct PressureTracker {
     calm_since_ms: Option<u64>,
     last_alert_generation: Option<u64>,
     reason: Option<&'static str>,
+    swap_closed: bool,
 }
 
 impl PressureTracker {
@@ -418,6 +422,9 @@ impl PressureTracker {
         let mut counter_regressed = false;
         let mut swap_bytes_per_sec: Option<u64> = None;
         let mut skip_thresholds = false;
+        let stale_gap = self
+            .last_sample_ms
+            .is_some_and(|last| now_ms > last && now_ms - last > SAMPLE_GAP_MS);
 
         if let (Some(last_ms), Some(last_pages)) = (self.last_sample_ms, self.last_swapouts_pages) {
             if now_ms <= last_ms {
@@ -460,6 +467,9 @@ impl PressureTracker {
         );
         let sysctl_active = matches!(sysctl_level, Some(LEVEL_WARNING | LEVEL_CRITICAL));
         let pressure_unavailable = notifications_unavailable || !sysctl_known;
+        if !skip_thresholds && swap_bytes_per_sec.is_some() {
+            self.baseline_established = true;
+        }
 
         if skip_thresholds {
             // The interval is unusable for sustain evidence. Never recover on
@@ -494,19 +504,18 @@ impl PressureTracker {
                 "pressure_evidence_unavailable"
             });
         } else {
-            if swap_bytes_per_sec.is_some() {
-                self.baseline_established = true;
-            }
             match swap_bytes_per_sec {
                 Some(rate) if rate >= SWAP_CLOSE_BYTES_PER_SEC => {
                     self.calm_since_ms = None;
                     if self.closed {
                         self.high_since_ms = None;
                         self.reason = Some("closed_swapout_rate_at_or_above_close");
+                        self.swap_closed = true;
                     } else {
                         let since = *self.high_since_ms.get_or_insert(now_ms);
                         if now_ms.saturating_sub(since) >= SWAP_CLOSE_SUSTAIN_MS {
                             self.closed = true;
+                            self.swap_closed = true;
                             self.high_since_ms = None;
                             self.reason = Some("swapout_rate_sustained_close");
                         } else {
@@ -520,6 +529,7 @@ impl PressureTracker {
                         let since = *self.calm_since_ms.get_or_insert(now_ms);
                         if now_ms.saturating_sub(since) >= SWAP_RECOVER_SUSTAIN_MS {
                             self.closed = false;
+                            self.swap_closed = false;
                             self.calm_since_ms = None;
                             self.reason = Some("calm");
                         } else {
@@ -527,6 +537,7 @@ impl PressureTracker {
                         }
                     } else {
                         self.calm_since_ms = None;
+                        self.swap_closed = false;
                         self.reason = Some("calm");
                     }
                 }
@@ -558,8 +569,18 @@ impl PressureTracker {
             }
         }
 
+        let closed = self.closed || !self.baseline_established;
+        let mild = closed
+            && self.closed
+            && self.baseline_established
+            && !skip_thresholds
+            && !stale_gap
+            && !self.swap_closed
+            && matches!(swap_bytes_per_sec, Some(rate) if rate < SWAP_RECOVER_BYTES_PER_SEC)
+            && mild_warning_pressure(notification, sysctl_level, fresh_alert);
         PressureObservation {
-            closed: self.closed || !self.baseline_established,
+            closed,
+            mild,
             swap_bytes_per_sec,
             clock_regressed,
             counter_regressed,
@@ -605,6 +626,33 @@ impl PressureTracker {
             }
         }
     }
+}
+
+/// True only when fresh warning evidence is the sole pressure signal:
+/// normal or warning levels on both inputs, at least one warning, and no
+/// critical, unknown or unavailable value. A retained notification warning
+/// with normal sysctl pressure is stale evidence and is not mild.
+fn mild_warning_pressure(
+    notification: Option<NotificationSnapshot>,
+    sysctl_level: Option<u8>,
+    fresh_alert: bool,
+) -> bool {
+    let Some(snapshot) = notification else {
+        return false;
+    };
+    if !matches!(snapshot.level, LEVEL_NORMAL | LEVEL_WARNING) {
+        return false;
+    }
+    let Some(sysctl) = sysctl_level else {
+        return false;
+    };
+    if !matches!(sysctl, LEVEL_NORMAL | LEVEL_WARNING) {
+        return false;
+    }
+    if fresh_alert && snapshot.level != LEVEL_WARNING {
+        return false;
+    }
+    sysctl == LEVEL_WARNING || (snapshot.level == LEVEL_WARNING && fresh_alert)
 }
 
 fn notification_level_name(notification: Option<NotificationSnapshot>) -> &'static str {
@@ -2529,5 +2577,119 @@ mod tests {
         assert!(vm_stats_word_count_sufficient(38));
         assert!(vm_stats_word_count_sufficient(40));
         assert_eq!(size_of::<DispatchSourceType>(), 0);
+    }
+
+    #[test]
+    fn warning_only_pressure_is_mild_but_other_causes_are_not() {
+        let normal = normal_notification();
+        let warning = notification(LEVEL_WARNING, 1);
+
+        // Warning sysctl is mild once the swap-rate baseline exists.
+        let mut tracker = PressureTracker::default();
+        let uninitialised = observe(&mut tracker, 0, 0, normal, Some(LEVEL_WARNING));
+        assert!(uninitialised.closed);
+        assert!(!uninitialised.mild);
+        let mild = observe(&mut tracker, 500, 0, normal, Some(LEVEL_WARNING));
+        assert!(mild.closed);
+        assert!(mild.mild);
+
+        // A fresh notification warning is mild; a retained one with normal
+        // sysctl pressure is stale evidence and is not mild.
+        let mut fresh = PressureTracker::default();
+        observe(&mut fresh, 0, 0, normal, Some(LEVEL_NORMAL));
+        let warned = observe(&mut fresh, 500, 0, warning, Some(LEVEL_NORMAL));
+        assert!(warned.closed && warned.mild);
+        let retained = observe(&mut fresh, 1_000, 0, warning, Some(LEVEL_NORMAL));
+        assert!(retained.closed);
+        assert!(!retained.mild);
+
+        // Critical pressure from either source is never mild.
+        let mut critical_sysctl = PressureTracker::default();
+        observe(&mut critical_sysctl, 0, 0, normal, Some(LEVEL_CRITICAL));
+        let critical = observe(&mut critical_sysctl, 500, 0, normal, Some(LEVEL_CRITICAL));
+        assert!(critical.closed && !critical.mild);
+        let mut critical_notification = PressureTracker::default();
+        observe(&mut critical_notification, 0, 0, normal, Some(LEVEL_NORMAL));
+        let critical = observe(
+            &mut critical_notification,
+            500,
+            0,
+            notification(LEVEL_CRITICAL, 1),
+            Some(LEVEL_WARNING),
+        );
+        assert!(critical.closed && !critical.mild);
+
+        // Unknown, missing and unavailable evidence is never mild.
+        let mut unknown_notification = PressureTracker::default();
+        observe(&mut unknown_notification, 0, 0, normal, Some(LEVEL_WARNING));
+        let unknown = observe(
+            &mut unknown_notification,
+            500,
+            0,
+            notification(LEVEL_UNKNOWN, 0),
+            Some(LEVEL_WARNING),
+        );
+        assert!(unknown.closed && !unknown.mild);
+        let mut missing_sysctl = PressureTracker::default();
+        observe(&mut missing_sysctl, 0, 0, warning, Some(LEVEL_WARNING));
+        let missing = observe(&mut missing_sysctl, 500, 0, warning, None);
+        assert!(missing.closed && !missing.mild);
+        let mut unknown_sysctl = PressureTracker::default();
+        observe(&mut unknown_sysctl, 0, 0, normal, Some(LEVEL_NORMAL));
+        let unknown = observe(&mut unknown_sysctl, 500, 0, normal, Some(LEVEL_UNKNOWN));
+        assert!(unknown.closed && !unknown.mild);
+        let mut unavailable = PressureTracker::default();
+        observe(&mut unavailable, 0, 0, normal, Some(LEVEL_WARNING));
+        let missing = observe(&mut unavailable, 500, 0, None, Some(LEVEL_WARNING));
+        assert!(missing.closed && !missing.mild);
+
+        // Elevated or unknown swap-out rate excludes mild even under warning.
+        let mut swapping = PressureTracker::default();
+        observe(&mut swapping, 0, 0, normal, Some(LEVEL_WARNING));
+        let high = observe(&mut swapping, 500, 4_096, normal, Some(LEVEL_WARNING));
+        assert!(high.closed && !high.mild);
+        let mut mid = PressureTracker::default();
+        observe(&mut mid, 0, 0, normal, Some(LEVEL_WARNING));
+        let mid_band = observe(&mut mid, 4_000, 4_096, normal, Some(LEVEL_WARNING));
+        assert_eq!(mid_band.swap_bytes_per_sec, Some(4 * MIB));
+        assert!(mid_band.closed && !mid_band.mild);
+
+        // Stale sampling, clock regression and an earlier swap closure are
+        // never mild until a fresh stable baseline returns.
+        let mut stale = PressureTracker::default();
+        observe(&mut stale, 0, 0, normal, Some(LEVEL_WARNING));
+        let mild = observe(&mut stale, 500, 0, normal, Some(LEVEL_WARNING));
+        assert!(mild.mild);
+        stale.check_sampling_gap(3_000);
+        let after_gap = observe(&mut stale, 3_000, 0, normal, Some(LEVEL_WARNING));
+        assert!(after_gap.closed && !after_gap.mild);
+
+        let mut regressed = PressureTracker::default();
+        observe(&mut regressed, 1_000, 0, normal, Some(LEVEL_WARNING));
+        let mild = observe(&mut regressed, 1_500, 0, normal, Some(LEVEL_WARNING));
+        assert!(mild.mild);
+        let regressed = observe(&mut regressed, 1_400, 0, normal, Some(LEVEL_WARNING));
+        assert!(regressed.clock_regressed);
+        assert!(regressed.closed && !regressed.mild);
+
+        let mut swapped = PressureTracker::default();
+        observe(&mut swapped, 0, 0, normal, Some(LEVEL_NORMAL));
+        observe(&mut swapped, 1_000, 4_096, normal, Some(LEVEL_NORMAL));
+        let closed = observe(
+            &mut swapped,
+            6_000,
+            4_096 + 5 * 4_096,
+            normal,
+            Some(LEVEL_NORMAL),
+        );
+        assert!(closed.closed && !closed.mild);
+        let calm_warning = observe(
+            &mut swapped,
+            7_000,
+            4_096 + 5 * 4_096,
+            notification(LEVEL_WARNING, 1),
+            Some(LEVEL_WARNING),
+        );
+        assert!(calm_warning.closed && !calm_warning.mild);
     }
 }

@@ -57,6 +57,9 @@ pub fn decide_with_ceiling(input: Input<'_>, ancestor_limit_bytes: Option<u64>) 
 
     let mut budget = 0u64;
     let mut impossible = false;
+    let mild_grant = input.allow_mild_pressure
+        && input.active.is_empty()
+        && fresh_sample.is_some_and(|sample| sample.pressure_closed && sample.pressure_mild);
 
     if let Some(sample) = fresh_sample {
         let capacity = match sample.ancestor_free {
@@ -76,7 +79,7 @@ pub fn decide_with_ceiling(input: Input<'_>, ancestor_limit_bytes: Option<u64>) 
             impossible = true;
         }
 
-        if sample.pressure_closed {
+        if sample.pressure_closed && !mild_grant {
             reasons.push(Reason::Pressure);
         }
     }
@@ -150,6 +153,7 @@ mod tests {
             available: 12 * GIB,
             ancestor_free: Some(5 * GIB),
             pressure_closed: false,
+            pressure_mild: false,
         };
         let input = Input {
             now_ms: 1000,
@@ -161,6 +165,7 @@ mod tests {
             head_ticket: 1,
             ticket: 1,
             requested: 5 * GIB,
+            allow_mild_pressure: false,
         };
         // Without static cgroup ceiling, 5 GiB <= 16 GiB - 2 GiB so it waits.
         let without_ceiling = decide(input);
@@ -199,5 +204,68 @@ mod tests {
         let rejected = decide_with_ceiling(over_host, Some(32 * GIB));
         assert_eq!(rejected.outcome, Outcome::Reject);
         assert!(rejected.reasons.contains(&Reason::Impossible));
+    }
+
+    #[test]
+    fn mild_pressure_grants_only_when_allowed_idle_and_within_budget() {
+        let sample = Sample {
+            measured_ms: 1000,
+            total: 16 * GIB,
+            available: 8 * GIB,
+            ancestor_free: None,
+            pressure_closed: true,
+            pressure_mild: true,
+        };
+        let input = Input {
+            now_ms: 1000,
+            max_age_ms: 1500,
+            sample: Some(sample),
+            margin: 2 * GIB,
+            active: &[],
+            max_active: 2,
+            head_ticket: 1,
+            ticket: 1,
+            requested: GIB,
+            allow_mild_pressure: true,
+        };
+        let allowed = decide(input);
+        assert_eq!(allowed.outcome, Outcome::Grant);
+        assert!(allowed.reasons.is_empty());
+        assert_eq!(allowed.budget, 6 * GIB);
+
+        let waiting = decide(Input {
+            allow_mild_pressure: false,
+            ..input
+        });
+        assert_eq!(waiting.outcome, Outcome::Wait);
+        assert_eq!(waiting.reasons, vec![Reason::Pressure]);
+
+        let not_mild = decide(Input {
+            sample: Some(Sample {
+                pressure_mild: false,
+                ..sample
+            }),
+            ..input
+        });
+        assert_eq!(not_mild.outcome, Outcome::Wait);
+        assert_eq!(not_mild.reasons, vec![Reason::Pressure]);
+
+        let active = [Reservation {
+            requested: GIB,
+            resident: GIB,
+        }];
+        let busy = decide(Input {
+            active: &active,
+            ..input
+        });
+        assert_eq!(busy.outcome, Outcome::Wait);
+        assert!(busy.reasons.contains(&Reason::Pressure));
+
+        let over_budget = decide(Input {
+            requested: 7 * GIB,
+            ..input
+        });
+        assert_eq!(over_budget.outcome, Outcome::Wait);
+        assert_eq!(over_budget.reasons, vec![Reason::InsufficientMemory]);
     }
 }
