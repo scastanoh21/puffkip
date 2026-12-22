@@ -20,6 +20,9 @@ use std::{
 mod admission;
 mod fair;
 mod settings;
+/// How long an accepted peer may take to send its first request.
+const PEER_PATIENCE: Duration = Duration::from_secs(2);
+
 struct Peer {
     socket: UnixStream,
     pid: u32,
@@ -1029,14 +1032,14 @@ impl Queue {
         }
         let turn = Instant::now();
         for mut peer in std::mem::take(&mut self.incoming) {
-            if peer.accepted.elapsed() >= Duration::from_secs(2) {
-                continue;
-            }
             if turn.elapsed() >= Duration::from_millis(50) {
                 self.incoming.push(peer);
                 continue;
             }
             match peer.frame.poll::<Request>(&peer.socket) {
+                // Only a peer that has not finished its request can expire. A slow
+                // turn, such as a busy disk, must not drop a complete one.
+                Ok(None) if peer.accepted.elapsed() >= PEER_PATIENCE => continue,
                 Ok(None) => self.incoming.push(peer),
                 Ok(Some(request)) => {
                     // macOS reports EINVAL here once the peer has closed.
@@ -1258,14 +1261,8 @@ fn serve_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn stale_permission_closes_connection_before_binding() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut state = State::open(dir.path())?;
-        let index = state.enqueue("old".into(), 10)?;
-        state.transition(index, Phase::Running)?;
-        let (server, mut client) = UnixStream::pair()?;
-        let mut queue = Queue {
+    fn queue(state: State) -> Queue {
+        Queue {
             strict_uncertain: false,
             turns: Default::default(),
             duplicates: Default::default(),
@@ -1285,8 +1282,8 @@ mod tests {
             usage: Default::default(),
             observations: BTreeMap::new(),
             state,
-            streams: BTreeMap::from([(index, server)]),
-            issued: BTreeMap::from([(index, Instant::now() - Duration::from_secs(11))]),
+            streams: BTreeMap::new(),
+            issued: BTreeMap::new(),
             unanswered: Default::default(),
             incoming: Default::default(),
             frames: Default::default(),
@@ -1298,7 +1295,55 @@ mod tests {
             },
             margin: 0,
             start: Instant::now(),
-        };
+        }
+    }
+    #[test]
+    fn slow_turns_drop_silent_peers_but_never_complete_requests() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listener = UnixListener::bind(dir.path().join("socket"))?;
+        listener.set_nonblocking(true)?;
+        let mut queue = queue(State::open(dir.path())?);
+        let waited = Instant::now() - PEER_PATIENCE - Duration::from_secs(1);
+        let mut clients = Vec::new();
+        for complete in [true, false] {
+            let (server, mut client) = UnixStream::pair()?;
+            server.set_nonblocking(true)?;
+            if complete {
+                ipc::send(&mut client, &Request::Status)?;
+            }
+            client.set_read_timeout(Some(Duration::from_secs(5)))?;
+            queue.incoming.push(Peer {
+                socket: server,
+                pid: std::process::id(),
+                accepted: waited,
+                frame: Default::default(),
+            });
+            clients.push(client);
+        }
+        queue.accept(&listener)?;
+        assert!(queue.incoming.is_empty());
+        let answer = ipc::receive::<Response>(&mut clients[0])?;
+        assert!(matches!(answer.result, Reply::Status { .. }));
+        assert_eq!(
+            ipc::receive::<Response>(&mut clients[1])
+                .expect_err("a silent peer expires")
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
+    }
+    #[test]
+    fn stale_permission_closes_connection_before_binding() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = State::open(dir.path())?;
+        let index = state.enqueue("old".into(), 10)?;
+        state.transition(index, Phase::Running)?;
+        let (server, mut client) = UnixStream::pair()?;
+        let mut queue = queue(state);
+        queue.streams.insert(index, server);
+        queue
+            .issued
+            .insert(index, Instant::now() - Duration::from_secs(11));
         ipc::send(
             &mut client,
             &Request::Bind {

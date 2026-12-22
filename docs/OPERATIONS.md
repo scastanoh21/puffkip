@@ -300,7 +300,7 @@ Use `export PUFFKIP_ADAPTER_MIB=512` only for a small test session with known re
 
 ## Agent runs and unreachable schedulers
 
-`puffkip run --agent -- COMMAND` is the form used by agent hooks and shims. It schedules the command like `run` and conflicts with `--scope`. When the local scheduler cannot be reached, it prints `puffkip: scheduler unreachable (...), running without the queue` and runs the command directly with its own exit code. This covers a missing, unusable or refused socket, state ownership or permission errors, and a connection that closes before the ticket is queued. A fallback from an unusable socket creates no ticket or state. Shims behave the same way.
+`puffkip run --agent -- COMMAND` is the form used by agent hooks and shims. It schedules the command like `run` and conflicts with `--scope`. When the local scheduler cannot be reached, it prints `puffkip: scheduler unreachable (...), running without the queue` and runs the command directly with its own exit code. This covers a missing, unusable or refused socket, state ownership or permission errors, and a connection that closes before the ticket is queued. A live scheduler has 30 seconds to answer a submission before that counts as unreachable. A fallback from an unusable socket creates no ticket or state. Shims behave the same way.
 
 `PUFFKIP_ON_DAEMON_DOWN` selects the policy:
 

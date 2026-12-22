@@ -137,7 +137,6 @@ def has_hook_command(value, needle):
 
 
 def hooks(home):
-    home.mkdir(mode=0o700)
     active = home / "active profile"
     env = dict(HOME=str(home), CODEX_HOME=str(active), PATH="/usr/bin:/bin")
 

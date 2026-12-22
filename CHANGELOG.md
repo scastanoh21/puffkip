@@ -17,6 +17,7 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 * `puffkip run --agent` and shims now run the command directly with a notice when the scheduler is unreachable. `PUFFKIP_ON_DAEMON_DOWN=fail` returns the scheduler error instead; `bypass` keeps the explicit direct run for plain `puffkip run` on a missing or refused socket.
 * A queued run that reaches `PUFFKIP_MAX_WAIT_SECS` or whose agent client loses the scheduler now exits 75 instead of 1. The command did not start and can be run again.
 * Shims and `run --agent` launch a small Vitest run over one or two named test files directly without queueing.
+* A slow scheduler turn, such as a busy disk, no longer drops clients whose request had already arrived. Submissions wait up to 30 seconds for a live scheduler before the direct run applies.
 * `puffkip rollback` to a version before 0.23 refuses while managed agent hooks remain installed. Run `puffkip integrations disable all --hooks --yes` first.
 
 ### macOS pressure (R65)

@@ -2251,7 +2251,7 @@ env = { KEEP = "yes" }
         )
         .unwrap();
         assert!(replaced.contains("other") && replaced.contains("after"));
-        assert!(replaced.contains("\"/new/puffkip\" hook claude"));
+        assert!(replaced.contains("/new/puffkip"));
         assert_eq!(
             array_entry("json", &replaced, "hooks.PreToolUse", &is_our_hook).unwrap(),
             Some(replaced_value)

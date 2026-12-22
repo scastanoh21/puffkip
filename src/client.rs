@@ -29,6 +29,9 @@ const EX_TEMPFAIL: i32 = 75;
 const MAX_ID_BYTES: usize = 64;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const BIND_TIMEOUT: Duration = Duration::from_secs(2);
+/// A live scheduler on a busy disk can take seconds to answer a burst of
+/// submissions. Waiting costs less than running the build outside the queue.
+const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Client subcommands. The binary supplies the global `--json` flag and
 /// flattens this enum into its top-level command.
@@ -1132,14 +1135,15 @@ where
             Err(error) => return Err(error),
         },
     };
-    let submitted = match connection.exchange(Request::Submit {
+    let submit = Request::Submit {
         warn_duplicates,
         key: crate::prevention::key(argv, env.mode()),
         hint,
         attribution,
         id: id.to_owned(),
         bytes,
-    }) {
+    };
+    let submitted = match connection.exchange_within(submit, SUBMIT_TIMEOUT) {
         Ok(response) => response,
         Err(error) if bypass(&error, scope_requested, agent, daemon_down.as_deref()) => {
             return launch(argv);
@@ -1266,14 +1270,13 @@ impl Connection {
     }
 
     fn exchange(&mut self, request: Request) -> io::Result<Response> {
+        let timeout = self.stream.read_timeout()?;
+        self.exchange_within(request, timeout.unwrap_or(Duration::from_secs(5)))
+    }
+
+    fn exchange_within(&mut self, request: Request, timeout: Duration) -> io::Result<Response> {
         ipc::send(&mut self.stream, &request)?;
-        self.receive_until(Some(
-            Instant::now()
-                + self
-                    .stream
-                    .read_timeout()?
-                    .unwrap_or(Duration::from_secs(5)),
-        ))
+        self.receive_until(Some(Instant::now() + timeout))
     }
 
     fn receive_until(&mut self, deadline: Option<Instant>) -> io::Result<Response> {

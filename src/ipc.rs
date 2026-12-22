@@ -225,12 +225,6 @@ impl Incoming {
         &mut self,
         mut stream: &UnixStream,
     ) -> io::Result<Option<T>> {
-        if self
-            .started
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
-        {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
         let mut buf = [0; 4096];
         loop {
             let end = if self.bytes.len() < HEADER_LEN {
@@ -255,6 +249,13 @@ impl Incoming {
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                     ) =>
                 {
+                    // Judge the sender only once everything it sent is read.
+                    if self
+                        .started
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+                    {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
                     return Ok(None);
                 }
                 Err(e) => return Err(e),
