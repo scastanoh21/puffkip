@@ -611,7 +611,8 @@ mod macos {
     use std::ptr::{from_mut, null_mut};
 
     use super::{
-        Identity, MacProcess, invalid_data, mac_identity_from_bsd, macos_boot_identity, uncertainty,
+        HIDDEN_BOOT, Identity, MacProcess, invalid_data, mac_identity_from_bsd,
+        macos_boot_identity, uncertainty,
     };
 
     const PROC_PIDTBSDINFO: c_int = 3;
