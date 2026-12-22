@@ -50,6 +50,8 @@ unset _puffkip_shims
 const ACTIVATE_PATH: &str = ".puffkip/activate.sh";
 const MARKER_PATH: &str = ".puffkip/managed-activation-v1";
 const MARKER: &str = "puffkip managed project activation v1\n";
+const HOOK_ARRAY: &str = "hooks.PreToolUse";
+const CODEX_HOOK_NOTE: &str = "Codex asks for approval of new hooks: open Codex and run /hooks";
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 pub enum Client {
@@ -77,6 +79,9 @@ pub struct Selection {
     /// Manage only this client's guidance, independently of MCP and skills.
     #[arg(long)]
     instructions: bool,
+    /// Manage only this client's agent hook, independently of MCP and skills.
+    #[arg(long, conflicts_with = "instructions")]
+    hooks: bool,
     #[command(flatten)]
     confirm: Confirm,
 }
@@ -132,6 +137,8 @@ struct Record {
     created: bool,
     newline: bool,
     host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_parents: Option<bool>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,6 +155,8 @@ enum Kind {
     Link(PathBuf),
     Skill,
     Mcp(Client),
+    Hook(Client),
+    Plugin,
 }
 pub(crate) fn tracked() -> io::Result<bool> {
     Ok(changes::read(&distribution::home()?.join(STATE))? != Node::Missing)
@@ -176,6 +185,65 @@ fn mcp(client: Client, exe: &Path, host: &str) -> Value {
         Client::Opencode => json!({"type":"local","command":[exe,"mcp","--host",host]}),
         _ => json!({"command":exe,"args":args}),
     }
+}
+fn hook_agent(client: Client) -> io::Result<crate::hooks::Agent> {
+    match client {
+        Client::Claude => Ok(crate::hooks::Agent::Claude),
+        Client::Codex => Ok(crate::hooks::Agent::Codex),
+        _ => Err(io::Error::other("hooks are not available for this client")),
+    }
+}
+fn installed_command(agent: crate::hooks::Agent, exe: &str) -> String {
+    let command = crate::hooks::installed_command(agent, exe);
+    if !command.is_empty() {
+        return command;
+    }
+    let name = match agent {
+        crate::hooks::Agent::Claude => "claude",
+        crate::hooks::Agent::Codex => "codex",
+        crate::hooks::Agent::Opencode => "opencode",
+    };
+    format!("\"{exe}\" hook {name} 2>/dev/null || true")
+}
+fn opencode_plugin(exe: &str) -> String {
+    let plugin = crate::hooks::opencode_plugin(exe);
+    if !plugin.is_empty() {
+        return plugin;
+    }
+    format!("// puffkip opencode plugin for \"{exe}\"\nexport default {{}};\n")
+}
+fn is_our_hook(value: &Value, client: Client) -> bool {
+    let needle = match client {
+        Client::Claude => " hook claude",
+        Client::Codex => " hook codex",
+        _ => return false,
+    };
+    value
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| {
+            hooks.iter().any(|hook| {
+                hook.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|command| command.contains("puffkip") && command.contains(needle))
+            })
+        })
+}
+fn hook_element(client: Client, exe: &Path) -> io::Result<Value> {
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| io::Error::other("expected UTF-8 executable path"))?;
+    let command = installed_command(hook_agent(client)?, exe);
+    Ok(json!({
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": command, "timeout": 10}]
+    }))
+}
+fn codex_active_key(key: &str) -> bool {
+    matches!(
+        key,
+        "codex-active.mcp" | "codex-active.instructions" | "codex-active.hook"
+    )
 }
 fn block_range(body: &str, block: &str) -> io::Result<Option<std::ops::Range<usize>>> {
     let start = block.lines().next().unwrap();
@@ -219,6 +287,12 @@ impl Target {
                 let (fmt, s) = section(*client);
                 registry::entry(fmt, text(node)?, s, "puffkip")?.map(|v| digest(v.to_string()))
             }
+            Kind::Hook(client) => {
+                let predicate = |value: &Value| is_our_hook(value, *client);
+                registry::array_entry("json", text(node)?, HOOK_ARRAY, &predicate)?
+                    .map(|value| digest(value.to_string()))
+            }
+            Kind::Plugin => Some(digest(text(node)?)),
         })
     }
     fn render(&self, node: &Node, exe: &Path, r: &Record, enable: bool) -> io::Result<Node> {
@@ -263,6 +337,31 @@ impl Target {
                     enable.then(|| mcp(*client, exe, r.host.as_deref().unwrap_or_default()));
                 registry::edit(fmt, text(node)?, s, "puffkip", value.as_ref())?
             }
+            Kind::Plugin => {
+                return Ok(if enable {
+                    let exe = exe
+                        .to_str()
+                        .ok_or_else(|| io::Error::other("expected UTF-8 executable path"))?;
+                    Node::File(opencode_plugin(exe).into_bytes())
+                } else {
+                    Node::Missing
+                });
+            }
+            Kind::Hook(client) => {
+                let predicate = |value: &Value| is_our_hook(value, *client);
+                let body = text(node)?;
+                if enable {
+                    let element = hook_element(*client, exe)?;
+                    if registry::array_entry("json", body, HOOK_ARRAY, &predicate)?.is_some() {
+                        registry::array_replace("json", body, HOOK_ARRAY, &predicate, &element)?
+                    } else {
+                        registry::array_append("json", body, HOOK_ARRAY, &element)?
+                    }
+                } else {
+                    let prune = r.created || r.created_parents.unwrap_or(false);
+                    registry::array_remove("json", body, HOOK_ARRAY, &predicate, prune)?
+                }
+            }
         };
         let empty = edited.trim().is_empty()
             || (matches!(self.kind, Kind::Mcp(_))
@@ -271,6 +370,12 @@ impl Target {
                         || v == json!({"mcpServers":{}})
                         || v == json!({"mcp":{"servers":{}}})
                         || v == json!({"mcp":{}})
+                }))
+            || (matches!(self.kind, Kind::Hook(_))
+                && serde_json::from_str::<Value>(&edited).is_ok_and(|v| {
+                    v == json!({})
+                        || v == json!({"hooks":{}})
+                        || v == json!({"hooks":{"PreToolUse":[]}})
                 }));
         Ok(if !enable && r.created && empty {
             Node::Missing
@@ -380,6 +485,19 @@ impl Plan {
                 || env::split_paths(&env::var_os("PATH").unwrap_or_default())
                     .any(|p| p.join(name).is_file());
             clients.push((client, name.to_string(), detected));
+            let hook = match client {
+                Client::Claude => Some((
+                    home.join(".claude/settings.json"),
+                    Kind::Hook(Client::Claude),
+                )),
+                Client::Codex => path
+                    .parent()
+                    .map(|parent| (parent.join("hooks.json"), Kind::Hook(Client::Codex))),
+                Client::Opencode => path
+                    .parent()
+                    .map(|parent| (parent.join("plugins/puffkip.js"), Kind::Plugin)),
+                _ => None,
+            };
             targets.insert(
                 format!("{name}.mcp"),
                 Target {
@@ -394,6 +512,15 @@ impl Plan {
                     kind: Kind::Block(INSTRUCTION),
                 },
             );
+            if let Some((hook_path, kind)) = hook {
+                targets.insert(
+                    format!("{name}.hook"),
+                    Target {
+                        path: hook_path,
+                        kind,
+                    },
+                );
+            }
         }
         clients.push((Client::Agy, "agy".into(), detected));
         for (name, path, dest) in [
@@ -444,22 +571,14 @@ impl Plan {
         // An inactive profile is metadata only. Never resolve a path taken
         // from the manifest, even when uninstalling or repairing.
         let inactive = manifest.entries.iter().any(|(key, r)| {
-            matches!(
-                key.as_str(),
-                "codex-active.mcp" | "codex-active.instructions"
-            ) && targets.get(key).is_none_or(|t| t.path != r.path)
+            codex_active_key(key) && targets.get(key).is_none_or(|t| t.path != r.path)
         });
         if inactive {
             clients.retain(|(_, n, _)| n != "codex-active");
             targets.retain(|k, _| !k.starts_with("codex-active."));
         }
         for (key, r) in &manifest.entries {
-            if inactive
-                && matches!(
-                    key.as_str(),
-                    "codex-active.mcp" | "codex-active.instructions"
-                )
-            {
+            if inactive && codex_active_key(key) {
                 continue;
             }
             if targets.get(key).is_none_or(|t| t.path != r.path) {
@@ -495,6 +614,11 @@ impl Plan {
         if self.inactive && key.starts_with("codex-active.") {
             return Ok(());
         }
+        if !self.targets.contains_key(key) {
+            return Err(io::Error::other(format!(
+                "{key} is not available for this client"
+            )));
+        }
         let target = &self.targets[key];
         let old = self.manifest.entries.get(key);
         if !enable && old.is_none() {
@@ -509,6 +633,14 @@ impl Plan {
         {
             return Err(io::Error::other(format!("{key} was edited, preserving it")));
         }
+        let created_parents = if matches!(target.kind, Kind::Hook(_)) {
+            Some(
+                before == Node::Missing
+                    || !registry::array_present("json", text(&before)?, HOOK_ARRAY)?,
+            )
+        } else {
+            None
+        };
         let mut record = Record {
             path: target.path.clone(),
             created: before == Node::Missing,
@@ -521,11 +653,15 @@ impl Plan {
             } else {
                 None
             },
+            created_parents,
         };
         if let Some(rec) = old {
             if actual.is_some() {
                 record.created = rec.created;
                 record.newline = rec.newline;
+                if record.created_parents.is_none() {
+                    record.created_parents = rec.created_parents;
+                }
             }
             if record.host.is_none() {
                 record.host.clone_from(&rec.host)
@@ -601,6 +737,12 @@ impl Plan {
         }
         self.notes
             .push(format!("{action} {key}  {}", target.path.display()));
+        if enable
+            && matches!(key, "codex.hook" | "codex-active.hook")
+            && !self.notes.iter().any(|note| note == CODEX_HOOK_NOTE)
+        {
+            self.notes.push(CODEX_HOOK_NOTE.to_owned());
+        }
         if before != after {
             self.changes.push(Change {
                 path: target.path.clone(),
@@ -677,13 +819,16 @@ impl Plan {
             (Some(_), Ok(None)) => "missing",
             (Some(r), Ok(Some(hash))) if hash != r.hash => "edited",
             (Some(r), _)
-                if matches!(t.kind, Kind::Mcp(_) | Kind::Link(_))
-                    && t.render(&Node::Missing, &self.exe, r, true)
-                        .and_then(|n| t.observed(&n))
-                        .ok()
-                        .flatten()
-                        .as_ref()
-                        != Some(&r.hash) =>
+                if matches!(
+                    t.kind,
+                    Kind::Mcp(_) | Kind::Link(_) | Kind::Hook(_) | Kind::Plugin
+                ) && t
+                    .render(&Node::Missing, &self.exe, r, true)
+                    .and_then(|n| t.observed(&n))
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    != Some(&r.hash) =>
             {
                 "stale"
             }
@@ -703,13 +848,19 @@ impl Plan {
                 continue;
             }
             let link = format!("{name}.link");
+            let hook = format!("{name}.hook");
             list.push(format!(
-                "{name} · {} · MCP {} · instructions {}{}",
+                "{name} · {} · MCP {} · instructions {}{}{}",
                 if *detected { "detected" } else { "absent" },
                 self.status(&format!("{name}.mcp")),
                 self.status(&format!("{name}.instructions")),
                 if self.targets.contains_key(&link) {
                     format!(" · link {}", self.status(&link))
+                } else {
+                    String::new()
+                },
+                if self.targets.contains_key(&hook) {
+                    format!(" · hook {}", self.status(&hook))
                 } else {
                     String::new()
                 }
@@ -740,15 +891,20 @@ impl Plan {
         }
         list
     }
+    fn client_needed(&self, name: &str) -> bool {
+        self.manifest.entries.contains_key(&format!("{name}.mcp"))
+            || self.manifest.entries.contains_key(&format!("{name}.hook"))
+    }
     fn select(
         &mut self,
         names: &[String],
         instructions: bool,
+        hooks: bool,
         enable: bool,
         adopt: bool,
         host: Option<&str>,
     ) -> io::Result<()> {
-        let resolved = if enable && !instructions && !names.is_empty() {
+        let resolved = if enable && !instructions && !hooks && !names.is_empty() {
             Some(host_id(host)?)
         } else {
             None
@@ -758,14 +914,23 @@ impl Plan {
                 self.change(&format!("{name}.instructions"), enable, false, None)?;
                 continue;
             }
-            self.change(&format!("{name}.mcp"), enable, adopt, resolved.as_deref())?;
+            if hooks {
+                self.change(&format!("{name}.hook"), enable, adopt, None)?;
+            } else {
+                self.change(&format!("{name}.mcp"), enable, adopt, resolved.as_deref())?;
+            }
             let link = format!("{name}.link");
             if self.targets.contains_key(&link) {
-                self.change(&link, enable, adopt, None)?;
+                let needed = self.client_needed(name);
+                self.change(&link, needed, adopt, None)?;
             }
         }
         if !instructions && !names.is_empty() {
-            let needed = self.manifest.entries.keys().any(|k| k.ends_with(".mcp"));
+            let needed = self
+                .manifest
+                .entries
+                .keys()
+                .any(|k| k.ends_with(".mcp") || k.ends_with(".hook"));
             if enable || !needed {
                 self.change("shared.skill", needed, adopt, None)?;
             }
@@ -828,6 +993,16 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
         crate::onboard::require_single()?;
     }
     let mut plan = Plan::open()?;
+    if selection.hooks && matches!(selection.client, Client::Pi | Client::Agy) {
+        let name = if selection.client == Client::Pi {
+            "pi"
+        } else {
+            "agy"
+        };
+        return Err(io::Error::other(format!(
+            "hooks are not available for {name} yet"
+        )));
+    }
     if selection.client == Client::Agy && selection.instructions {
         return Err(io::Error::other(
             "agy uses the shared skill, no instruction file",
@@ -836,16 +1011,26 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
     let names = plan
         .clients
         .iter()
-        .filter(|(c, _, _)| {
-            selection.client == *c
-                || (selection.client == Client::All
-                    && (*c != Client::Agy || (!enable && !selection.instructions)))
+        .filter(|(c, _, detected)| {
+            if selection.hooks {
+                matches!(c, Client::Claude | Client::Codex | Client::Opencode)
+                    && if selection.client == Client::All {
+                        *detected
+                    } else {
+                        selection.client == *c
+                    }
+            } else {
+                selection.client == *c
+                    || (selection.client == Client::All
+                        && (*c != Client::Agy || (!enable && !selection.instructions)))
+            }
         })
         .map(|(_, n, _)| n.clone())
         .collect::<Vec<_>>();
     plan.select(
         &names,
         selection.instructions,
+        selection.hooks,
         enable,
         adopt,
         host.as_deref(),
@@ -892,6 +1077,7 @@ pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
     let mut plan = Plan::open()?;
     let mut names = Vec::new();
     let mut instructions = Vec::new();
+    let mut hook_names = Vec::new();
     let mut adopt = options.adopt;
     let mut host = options.host.clone();
     let offline = host.is_none()
@@ -927,6 +1113,21 @@ pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
         names = opts.clients;
         instructions = opts.instructions;
         adopt |= opts.adopt;
+        let detected_hooks = plan
+            .clients
+            .iter()
+            .filter(|(c, _, detected)| {
+                *detected && matches!(c, Client::Claude | Client::Codex | Client::Opencode)
+            })
+            .map(|(_, n, _)| n.clone())
+            .collect::<Vec<_>>();
+        if !detected_hooks.is_empty()
+            && ask(
+                "Install agent hooks for detected clients? They queue recognized shell builds through puffkip run.",
+            )?
+        {
+            hook_names = detected_hooks;
+        }
         if let Some(profile) = opts.shims {
             plan.shim_plan(
                 Some(if profile.eq_ignore_ascii_case("extended") {
@@ -988,8 +1189,11 @@ pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
             }
         }
     }
-    plan.select(&names, false, true, adopt, host.as_deref())?;
-    plan.select(&instructions, true, true, false, None)?;
+    plan.select(&names, false, false, true, adopt, host.as_deref())?;
+    plan.select(&instructions, true, false, true, false, None)?;
+    if !hook_names.is_empty() {
+        plan.select(&hook_names, false, true, true, adopt, None)?;
+    }
     let apply = options.yes
         || if interactive && !plan.notes.is_empty() {
             eprintln!("Review these changes\n{}", plan.notes.join("\n"));
@@ -1303,6 +1507,7 @@ mod tests {
                 created: false,
                 newline: false,
                 host: None,
+                created_parents: None,
             },
         );
         let plan = plan_for(&home, &exe, manifest, Node::Missing);

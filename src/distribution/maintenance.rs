@@ -244,14 +244,36 @@ fn compatible(install: &Install, next: &Path) -> io::Result<()> {
         .map(|(v, _)| v)
         .ok_or_else(|| invalid("invalid release target"))?;
     // The entry is always HOME/.local/bin/puffkip.
-    if let Some(home) = install.link.ancestors().nth(3)
-        && crate::latest::compare(version, "0.22.0")?.is_lt()
-        && fs::read_link(home.join(crate::integrations::DIR).join("npx"))
-            .is_ok_and(|target| target == install.link)
-    {
-        return Err(invalid(
-            "Rollback blocked. Versions before 0.22 do not know the npx shim and would break npx. Run rm ~/.local/share/puffkip/shims/npx and retry rollback.",
-        ));
+    if let Some(home) = install.link.ancestors().nth(3) {
+        if crate::latest::compare(version, "0.22.0")?.is_lt()
+            && fs::read_link(home.join(crate::integrations::DIR).join("npx"))
+                .is_ok_and(|target| target == install.link)
+        {
+            return Err(invalid(
+                "Rollback blocked. Versions before 0.22 do not know the npx shim and would break npx. Run rm ~/.local/share/puffkip/shims/npx and retry rollback.",
+            ));
+        }
+        let manifest = home.join(".puffkip/integrations.json");
+        if crate::latest::compare(version, "0.23.0")?.is_lt() {
+            match crate::changes::read(&manifest)? {
+                crate::changes::Node::Missing => {}
+                crate::changes::Node::File(bytes) => {
+                    let saved: serde_json::Value = serde_json::from_slice(&bytes)?;
+                    let has_hook = saved
+                        .get("entries")
+                        .and_then(|entries| entries.as_object())
+                        .is_some_and(|entries| entries.keys().any(|key| key.ends_with(".hook")));
+                    if has_hook {
+                        return Err(invalid(
+                            "Rollback blocked. Versions before 0.23 cannot read agent hooks. Run puffkip integrations disable all --hooks --yes and retry rollback.",
+                        ));
+                    }
+                }
+                crate::changes::Node::Link(_) => {
+                    return Err(invalid("cannot verify linked integrations before rollback"));
+                }
+            }
+        }
     }
     if !crate::latest::compare(version, "0.11.0")?.is_lt() {
         return Ok(());

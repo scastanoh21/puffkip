@@ -106,6 +106,545 @@ pub fn edit(
     }
 }
 
+/// Read the single JSON array element at `path` matching `matches`.
+///
+/// A missing document or array returns `Ok(None)`. More than one matching
+/// element is rejected as ambiguous.
+pub fn array_entry(
+    format: &str,
+    text: &str,
+    path: &str,
+    matches: &dyn Fn(&Value) -> bool,
+) -> io::Result<Option<Value>> {
+    let jsonc = json_format(format)?;
+    let path = section_path(path)?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let root = parse_json_root(text, jsonc)?;
+    let Some(array) = json_array_node(&root, &path)? else {
+        return Ok(None);
+    };
+    let JsonKind::Array(items) = &array.kind else {
+        unreachable!()
+    };
+    let index = find_array_match(items, matches)?;
+    Ok(index.map(|index| json_node_to_value(&items[index].value)))
+}
+
+/// Report whether a JSON array already exists at `path`.
+pub fn array_present(format: &str, text: &str, path: &str) -> io::Result<bool> {
+    let jsonc = json_format(format)?;
+    let path = section_path(path)?;
+    if text.is_empty() {
+        return Ok(false);
+    }
+    let root = parse_json_root(text, jsonc)?;
+    Ok(json_array_node(&root, &path)?.is_some())
+}
+
+/// Append one element to the JSON array at `path`, creating missing parents.
+///
+/// Existing elements keep their bytes and order, and the new element goes last.
+pub fn array_append(format: &str, text: &str, path: &str, value: &Value) -> io::Result<String> {
+    let jsonc = json_format(format)?;
+    let path = section_path(path)?;
+    if text.is_empty() {
+        let document = build_json_path_value(&path, &Value::Array(vec![value.clone()]));
+        let mut output = String::new();
+        write_json_pretty(&document, "", "  ", &mut output);
+        output.push('\n');
+        return Ok(output);
+    }
+    let root = parse_json_root(text, jsonc)?;
+    let mut current = &root;
+    for (index, segment) in path.iter().enumerate() {
+        let JsonKind::Object(members) = &current.kind else {
+            let prefix = path[..index].join(".");
+            if prefix.is_empty() {
+                return Err(invalid_data("JSON config root must be an object"));
+            }
+            return Err(invalid_data(format!(
+                "JSON section `{prefix}` is not an object"
+            )));
+        };
+        match members
+            .iter()
+            .find(|member| member.key.as_str() == *segment)
+        {
+            Some(member) => {
+                if index + 1 == path.len() {
+                    return json_array_append_node(text, &member.value, value);
+                }
+                current = &member.value;
+            }
+            None => {
+                let leaf = Value::Array(vec![value.clone()]);
+                let nested = build_json_path_value(&path[index + 1..], &leaf);
+                return json_insert_member(text, current, segment, &nested);
+            }
+        }
+    }
+    Err(invalid_data("JSON section path is empty"))
+}
+
+/// Replace the single JSON array element at `path` matching `matches`.
+pub fn array_replace(
+    format: &str,
+    text: &str,
+    path: &str,
+    matches: &dyn Fn(&Value) -> bool,
+    value: &Value,
+) -> io::Result<String> {
+    let jsonc = json_format(format)?;
+    let path = section_path(path)?;
+    if text.is_empty() {
+        return Err(invalid_input(
+            "cannot replace an element in an empty document",
+        ));
+    }
+    let root = parse_json_root(text, jsonc)?;
+    let Some(array) = json_array_node(&root, &path)? else {
+        return Err(invalid_input(format!(
+            "JSON array `{}` is missing",
+            path.join(".")
+        )));
+    };
+    let JsonKind::Array(items) = &array.kind else {
+        unreachable!()
+    };
+    let Some(index) = find_array_match(items, matches)? else {
+        return Err(invalid_input(format!(
+            "JSON array `{}` has no matching element",
+            path.join(".")
+        )));
+    };
+    let item = &items[index];
+    if &json_node_to_value(&item.value) == value {
+        return Ok(text.to_owned());
+    }
+    let multiline = text[item.value.start..item.value.end].contains('\n');
+    let indent = line_indent_at(text, item.value.start);
+    let rendered = render_json_value(value, &indent, multiline, &indent_unit(text));
+    Ok(apply_edits(
+        text,
+        vec![Edit {
+            start: item.value.start,
+            end: item.value.end,
+            replacement: rendered,
+        }],
+    ))
+}
+
+/// Remove the single JSON array element at `path` matching `matches`.
+///
+/// When `prune` is true, removing the last element also removes the now-empty
+/// array and its now-empty parent objects. A missing array or element is left
+/// unchanged.
+pub fn array_remove(
+    format: &str,
+    text: &str,
+    path: &str,
+    matches: &dyn Fn(&Value) -> bool,
+    prune: bool,
+) -> io::Result<String> {
+    let jsonc = json_format(format)?;
+    let path = section_path(path)?;
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let root = parse_json_root(text, jsonc)?;
+    let Some(array) = json_array_node(&root, &path)? else {
+        return Ok(text.to_owned());
+    };
+    let JsonKind::Array(items) = &array.kind else {
+        unreachable!()
+    };
+    let Some(index) = find_array_match(items, matches)? else {
+        return Ok(text.to_owned());
+    };
+    let single = items.len() == 1;
+    let updated = array_remove_node(text, array, index)?;
+    if !prune || !single {
+        return Ok(updated);
+    }
+    prune_json_path(jsonc, &updated, &path)
+}
+
+fn json_format(format: &str) -> io::Result<bool> {
+    match ConfigFormat::parse(format)? {
+        ConfigFormat::Json => Ok(false),
+        ConfigFormat::Jsonc => Ok(true),
+        ConfigFormat::Toml => Err(invalid_input(
+            "array operations require the json or jsonc format",
+        )),
+    }
+}
+
+fn parse_json_root(text: &str, jsonc: bool) -> io::Result<JsonNode> {
+    let root = parse_json_document(text, jsonc)?;
+    if !matches!(&root.kind, JsonKind::Object(_)) {
+        return Err(invalid_data("JSON config root must be an object"));
+    }
+    Ok(root)
+}
+
+fn build_json_path_value(path: &[&str], leaf: &Value) -> Value {
+    let mut current = leaf.clone();
+    for segment in path.iter().rev() {
+        let mut map = Map::new();
+        map.insert((*segment).to_owned(), current);
+        current = Value::Object(map);
+    }
+    current
+}
+
+fn json_value_at<'a>(root: &'a JsonNode, path: &[&str]) -> io::Result<Option<&'a JsonNode>> {
+    let mut current = root;
+    for (index, segment) in path.iter().enumerate() {
+        let JsonKind::Object(members) = &current.kind else {
+            let prefix = path[..index].join(".");
+            if prefix.is_empty() {
+                return Err(invalid_data("JSON config root must be an object"));
+            }
+            return Err(invalid_data(format!(
+                "JSON section `{prefix}` is not an object"
+            )));
+        };
+        let Some(member) = members
+            .iter()
+            .find(|member| member.key.as_str() == *segment)
+        else {
+            return Ok(None);
+        };
+        current = &member.value;
+    }
+    Ok(Some(current))
+}
+
+fn json_array_node<'a>(root: &'a JsonNode, path: &[&str]) -> io::Result<Option<&'a JsonNode>> {
+    let Some(node) = json_value_at(root, path)? else {
+        return Ok(None);
+    };
+    if matches!(&node.kind, JsonKind::Array(_)) {
+        Ok(Some(node))
+    } else {
+        Err(invalid_data(format!(
+            "JSON section `{}` is not an array",
+            path.join(".")
+        )))
+    }
+}
+
+fn find_array_match(
+    items: &[JsonItem],
+    matches: &dyn Fn(&Value) -> bool,
+) -> io::Result<Option<usize>> {
+    let mut found = None;
+    for (index, item) in items.iter().enumerate() {
+        if matches(&json_node_to_value(&item.value)) {
+            if found.is_some() {
+                return Err(invalid_data("ambiguous JSON array element match"));
+            }
+            found = Some(index);
+        }
+    }
+    Ok(found)
+}
+
+fn is_horizontal_space(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\r')
+}
+
+fn line_ending(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn line_end_position(text: &str, from: usize) -> (usize, usize) {
+    match text.as_bytes()[from..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+    {
+        Some(offset) => {
+            let newline = from + offset;
+            (newline, newline + 1)
+        }
+        None => (text.len(), text.len()),
+    }
+}
+
+fn indent_unit(text: &str) -> String {
+    let mut previous: Option<&str> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches(|c| c == ' ' || c == '\t');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = &line[..line.len() - trimmed.len()];
+        if let Some(prefix) = previous {
+            if indent.starts_with(prefix) && indent.len() > prefix.len() {
+                return indent[prefix.len()..].to_owned();
+            }
+            if prefix.starts_with(indent) && prefix.len() > indent.len() {
+                return prefix[indent.len()..].to_owned();
+            }
+        }
+        previous = Some(indent);
+    }
+    if text.lines().any(|line| line.starts_with('\t')) {
+        "\t".to_owned()
+    } else {
+        "  ".to_owned()
+    }
+}
+
+fn json_array_append_node(text: &str, node: &JsonNode, value: &Value) -> io::Result<String> {
+    let JsonKind::Array(items) = &node.kind else {
+        return Err(invalid_data("JSON section is not an array"));
+    };
+    let open = node.start;
+    let close = node.end - 1;
+    let unit = indent_unit(text);
+    if items.is_empty() {
+        let multiline = text[open..node.end].contains('\n');
+        if multiline {
+            let line_start = line_start_at(text, close);
+            let close_prefix = &text[line_start..close];
+            if line_start > open && close_prefix.chars().all(is_horizontal_space) {
+                let indent = format!("{close_prefix}{unit}");
+                let rendered = render_json_value(value, &indent, true, &unit);
+                let eol = line_ending(text);
+                return Ok(apply_edits(
+                    text,
+                    vec![Edit {
+                        start: line_start,
+                        end: line_start,
+                        replacement: format!("{indent}{rendered}{eol}"),
+                    }],
+                ));
+            }
+        }
+        let rendered = render_json_value(value, "", false, &unit);
+        return Ok(apply_edits(
+            text,
+            vec![Edit {
+                start: close,
+                end: close,
+                replacement: rendered,
+            }],
+        ));
+    }
+    let last = &items[items.len() - 1];
+    let multiline = text[open..node.end].contains('\n');
+    let close_line = line_start_at(text, close);
+    let close_own = close_line > open && text[close_line..close].chars().all(is_horizontal_space);
+    if multiline && close_own {
+        let last_line = line_start_at(text, last.value.start);
+        let last_own = last_line > open
+            && text[last_line..last.value.start]
+                .chars()
+                .all(is_horizontal_space);
+        let indent = if last_own {
+            text[last_line..last.value.start].to_owned()
+        } else {
+            format!("{}{unit}", &text[close_line..close])
+        };
+        let rendered = render_json_value(value, &indent, true, &unit);
+        let eol = line_ending(text);
+        let mut edits = Vec::new();
+        if last.comma.is_none() {
+            edits.push(Edit {
+                start: last.value.end,
+                end: last.value.end,
+                replacement: ",".to_owned(),
+            });
+        }
+        edits.push(Edit {
+            start: close_line,
+            end: close_line,
+            replacement: format!("{indent}{rendered}{eol}"),
+        });
+        return Ok(apply_edits(text, edits));
+    }
+    let rendered = render_json_value(value, "", false, &unit);
+    let insertion = if last.comma.is_some() {
+        format!(" {rendered}")
+    } else {
+        format!(", {rendered}")
+    };
+    Ok(apply_edits(
+        text,
+        vec![Edit {
+            start: close,
+            end: close,
+            replacement: insertion,
+        }],
+    ))
+}
+
+fn array_remove_node(text: &str, array: &JsonNode, index: usize) -> io::Result<String> {
+    let JsonKind::Array(items) = &array.kind else {
+        return Err(invalid_data("JSON section is not an array"));
+    };
+    let item = &items[index];
+    let node = &item.value;
+    let node_end = item.comma.map_or(node.end, |comma| comma + 1);
+    let start_line = line_start_at(text, node.start);
+    let prefix_ws = text[start_line..node.start]
+        .chars()
+        .all(is_horizontal_space);
+    let (suffix_end, after_line) = line_end_position(text, node_end);
+    let suffix_ws = text[node_end..suffix_end].chars().all(is_horizontal_space);
+    let owns_line = start_line > array.start && prefix_ws && suffix_ws;
+    let edit = if items.len() == 1 {
+        if owns_line {
+            Edit {
+                start: start_line,
+                end: after_line,
+                replacement: String::new(),
+            }
+        } else {
+            Edit {
+                start: node.start,
+                end: node_end,
+                replacement: String::new(),
+            }
+        }
+    } else if index + 1 < items.len() {
+        let next = &items[index + 1];
+        let next_line = line_start_at(text, next.value.start);
+        if owns_line && next_line > start_line {
+            Edit {
+                start: start_line,
+                end: next_line,
+                replacement: String::new(),
+            }
+        } else {
+            Edit {
+                start: node.start,
+                end: next.value.start,
+                replacement: String::new(),
+            }
+        }
+    } else {
+        let previous = &items[index - 1];
+        let previous_end = previous.comma.unwrap_or(previous.value.end);
+        Edit {
+            start: previous_end,
+            end: node_end,
+            replacement: String::new(),
+        }
+    };
+    Ok(apply_edits(text, vec![edit]))
+}
+
+fn prune_json_path(jsonc: bool, text: &str, path: &[&str]) -> io::Result<String> {
+    let root = parse_json_root(text, jsonc)?;
+    let Some(array) = json_array_node(&root, path)? else {
+        return Ok(text.to_owned());
+    };
+    let JsonKind::Array(items) = &array.kind else {
+        unreachable!()
+    };
+    if !items.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let mut current = text.to_owned();
+    let mut member_path = path.to_vec();
+    while !member_path.is_empty() {
+        let root = parse_json_root(&current, jsonc)?;
+        let parent_path = &member_path[..member_path.len() - 1];
+        let key = member_path[member_path.len() - 1];
+        let parent = if parent_path.is_empty() {
+            Some(&root)
+        } else {
+            json_value_at(&root, parent_path)?
+        };
+        let Some(parent) = parent else {
+            break;
+        };
+        let JsonKind::Object(members) = &parent.kind else {
+            return Err(invalid_data(format!(
+                "JSON section `{}` is not an object",
+                parent_path.join(".")
+            )));
+        };
+        let Some((index, _)) = members
+            .iter()
+            .enumerate()
+            .find(|(_, member)| member.key.as_str() == key)
+        else {
+            break;
+        };
+        let parent_empty = members.len() == 1;
+        let edits = json_remove_member_edits_exact(&current, parent, members, index);
+        current = apply_edits(&current, edits);
+        if !parent_empty {
+            break;
+        }
+        member_path.pop();
+    }
+    Ok(current)
+}
+
+fn json_remove_member_edits_exact(
+    text: &str,
+    object: &JsonNode,
+    members: &[JsonMember],
+    index: usize,
+) -> Vec<Edit> {
+    let member = &members[index];
+    let end_with_comma = member.comma.map_or(member.value.end, |comma| comma + 1);
+    let start_line = line_start_at(text, member.key_start);
+    let prefix_ws = text[start_line..member.key_start]
+        .chars()
+        .all(is_horizontal_space);
+    let (suffix_end, after_line) = line_end_position(text, end_with_comma);
+    let suffix_ws = text[end_with_comma..suffix_end]
+        .chars()
+        .all(is_horizontal_space);
+    let owns_line = start_line > object.start && prefix_ws && suffix_ws;
+    if members.len() == 1 {
+        if owns_line {
+            vec![Edit {
+                start: start_line,
+                end: after_line,
+                replacement: String::new(),
+            }]
+        } else {
+            vec![Edit {
+                start: member.key_start,
+                end: end_with_comma,
+                replacement: String::new(),
+            }]
+        }
+    } else if index + 1 < members.len() {
+        let next = &members[index + 1];
+        let next_line = line_start_at(text, next.key_start);
+        if owns_line && next_line > start_line {
+            vec![Edit {
+                start: start_line,
+                end: next_line,
+                replacement: String::new(),
+            }]
+        } else {
+            vec![Edit {
+                start: member.key_start,
+                end: end_with_comma,
+                replacement: String::new(),
+            }]
+        }
+    } else {
+        let previous = &members[index - 1];
+        let previous_end = previous.comma.unwrap_or(previous.value.end);
+        vec![Edit {
+            start: previous_end,
+            end: end_with_comma,
+            replacement: String::new(),
+        }]
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSON / JSONC
 // ---------------------------------------------------------------------------
@@ -120,11 +659,17 @@ struct JsonNode {
 #[derive(Debug)]
 enum JsonKind {
     Object(Vec<JsonMember>),
-    Array(Vec<JsonNode>),
+    Array(Vec<JsonItem>),
     String(String),
     Number(Number),
     Bool(bool),
     Null,
+}
+
+#[derive(Debug)]
+struct JsonItem {
+    value: JsonNode,
+    comma: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -347,11 +892,15 @@ impl<'a> JsonParser<'a> {
         }
         loop {
             let value = self.parse_value(depth + 1)?;
-            items.push(value);
             self.skip_ws()?;
             match self.bytes.get(self.pos).copied() {
                 Some(b',') => {
+                    let comma = self.pos;
                     self.pos += 1;
+                    items.push(JsonItem {
+                        value,
+                        comma: Some(comma),
+                    });
                     self.skip_ws()?;
                     if self.bytes.get(self.pos).copied() == Some(b']') {
                         if !self.jsonc {
@@ -366,6 +915,7 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 Some(b']') => {
+                    items.push(JsonItem { value, comma: None });
                     self.pos += 1;
                     return Ok(JsonNode {
                         kind: JsonKind::Array(items),
@@ -477,7 +1027,12 @@ fn json_node_to_value(node: &JsonNode) -> Value {
             }
             Value::Object(map)
         }
-        JsonKind::Array(items) => Value::Array(items.iter().map(json_node_to_value).collect()),
+        JsonKind::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| json_node_to_value(&item.value))
+                .collect(),
+        ),
         JsonKind::String(value) => Value::String(value.clone()),
         JsonKind::Number(value) => Value::Number(value.clone()),
         JsonKind::Bool(value) => Value::Bool(*value),
@@ -554,7 +1109,7 @@ fn render_new_json_document(path: &[&str], key: &str, value: &Value) -> String {
         build_json_section(&path[1..], key, value),
     );
     let mut output = String::new();
-    write_json_pretty(&Value::Object(root), "", &mut output);
+    write_json_pretty(&Value::Object(root), "", "  ", &mut output);
     output.push('\n');
     output
 }
@@ -660,7 +1215,7 @@ fn json_set_key_in_object(
         }
         let indent = line_indent_at(text, member.key_start);
         let multiline = text[member.value.start..member.value.end].contains('\n');
-        let rendered = render_json_value(value, &indent, multiline);
+        let rendered = render_json_value(value, &indent, multiline, &indent_unit(text));
         return Ok(apply_edits(
             text,
             vec![Edit {
@@ -694,7 +1249,7 @@ fn json_insert_member(
     if members.is_empty() {
         if multiline {
             let child_indent = object_child_indent(text, object, members);
-            let rendered = render_json_value(value, &child_indent, true);
+            let rendered = render_json_value(value, &child_indent, true, &indent_unit(text));
             let insertion = format!("\n{child_indent}{key_json}: {rendered}");
             return Ok(apply_edits(
                 text,
@@ -705,7 +1260,7 @@ fn json_insert_member(
                 }],
             ));
         }
-        let rendered = render_json_value(value, "", false);
+        let rendered = render_json_value(value, "", false, &indent_unit(text));
         let insertion = format!("{key_json}: {rendered}");
         return Ok(apply_edits(
             text,
@@ -723,7 +1278,7 @@ fn json_insert_member(
         let line_start = line_start_at(text, close);
         let close_prefix = &text[line_start..close];
         if close_prefix.chars().all(|c| c == ' ' || c == '\t') {
-            let rendered = render_json_value(value, &child_indent, true);
+            let rendered = render_json_value(value, &child_indent, true, &indent_unit(text));
             let mut edits = Vec::new();
             if last.comma.is_none() {
                 edits.push(Edit {
@@ -740,7 +1295,7 @@ fn json_insert_member(
             return Ok(apply_edits(text, edits));
         }
     }
-    let rendered = render_json_value(value, "", false);
+    let rendered = render_json_value(value, "", false, &indent_unit(text));
     let insertion = if last.comma.is_some() {
         format!(" {key_json}: {rendered}")
     } else {
@@ -867,21 +1422,21 @@ fn is_nonempty_container(value: &Value) -> bool {
         || matches!(value, Value::Array(items) if !items.is_empty())
 }
 
-fn render_json_value(value: &Value, indent: &str, pretty: bool) -> String {
+fn render_json_value(value: &Value, indent: &str, pretty: bool, unit: &str) -> String {
     if pretty && is_nonempty_container(value) {
         let mut output = String::new();
-        write_json_pretty(value, indent, &mut output);
+        write_json_pretty(value, indent, unit, &mut output);
         output
     } else {
         render_json_compact(value)
     }
 }
 
-fn write_json_pretty(value: &Value, indent: &str, output: &mut String) {
+fn write_json_pretty(value: &Value, indent: &str, unit: &str, output: &mut String) {
     match value {
         Value::Object(map) if !map.is_empty() => {
             output.push_str("{\n");
-            let child_indent = format!("{indent}  ");
+            let child_indent = format!("{indent}{unit}");
             for (index, (key, item)) in map.iter().enumerate() {
                 if index > 0 {
                     output.push_str(",\n");
@@ -889,7 +1444,7 @@ fn write_json_pretty(value: &Value, indent: &str, output: &mut String) {
                 output.push_str(&child_indent);
                 output.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned()));
                 output.push_str(": ");
-                write_json_pretty(item, &child_indent, output);
+                write_json_pretty(item, &child_indent, unit, output);
             }
             output.push('\n');
             output.push_str(indent);
@@ -897,13 +1452,13 @@ fn write_json_pretty(value: &Value, indent: &str, output: &mut String) {
         }
         Value::Array(items) if !items.is_empty() => {
             output.push_str("[\n");
-            let child_indent = format!("{indent}  ");
+            let child_indent = format!("{indent}{unit}");
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     output.push_str(",\n");
                 }
                 output.push_str(&child_indent);
-                write_json_pretty(item, &child_indent, output);
+                write_json_pretty(item, &child_indent, unit, output);
             }
             output.push('\n');
             output.push_str(indent);
@@ -1288,7 +1843,9 @@ fn toml_edit_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{edit, entry};
+    use super::{
+        array_append, array_entry, array_present, array_remove, array_replace, edit, entry,
+    };
     use serde_json::json;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1618,6 +2175,151 @@ env = { KEEP = "yes" }
             entry("toml", &edited_inline, "mcp_servers", "puffkip").unwrap(),
             Some(updated)
         );
+    }
+
+    fn hook_value(command: &str) -> serde_json::Value {
+        json!({
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": command, "timeout": 10}]
+        })
+    }
+
+    fn is_our_hook(value: &serde_json::Value) -> bool {
+        value["hooks"][0]["command"]
+            .as_str()
+            .is_some_and(|command| command.contains("puffkip") && command.contains(" hook claude"))
+    }
+
+    #[test]
+    fn json_array_round_trips_ugly_input_and_preserves_foreign_elements() {
+        let command = "\"/synthetic/puffkip\" hook claude 2>/dev/null || true";
+        let ours = hook_value(command);
+        let foreign =
+            json!({"matcher": "Edit", "hooks": [{"type": "command", "command": "other"}]});
+
+        let cases = [
+            // Multiline, tabs, CRLF, pre-existing empty array.
+            "{\r\n\t\"hooks\": {\r\n\t\t\"PreToolUse\": [\r\n\t\t]\r\n\t},\r\n\t\"theme\": \"dark\"\r\n}\r\n",
+            // One line, no trailing newline, empty array.
+            "{\"hooks\":{\"PreToolUse\":[]}}",
+            // One line with an existing foreign hook and trailing newline.
+            "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Edit\",\"hooks\":[{\"type\":\"command\",\"command\":\"other\"}]}]}}\n",
+            // Multiline with nested empty arrays and tabs.
+            "{\n\t\"hooks\": {\n\t\t\"PreToolUse\": [\n\t\t\t{\n\t\t\t\t\"matcher\": \"Edit\",\n\t\t\t\t\"hooks\": []\n\t\t\t}\n\t\t]\n\t},\n\t\"nested\": [[]]\n}\n",
+        ];
+        for original in cases {
+            let appended = array_append("json", original, "hooks.PreToolUse", &ours).unwrap();
+            assert_eq!(
+                array_entry("json", &appended, "hooks.PreToolUse", &is_our_hook).unwrap(),
+                Some(ours.clone())
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&appended).unwrap();
+            let items = parsed["hooks"]["PreToolUse"].as_array().unwrap();
+            assert_eq!(items.last().unwrap(), &ours);
+            let removed =
+                array_remove("json", &appended, "hooks.PreToolUse", &is_our_hook, false).unwrap();
+            assert_eq!(removed, original);
+        }
+
+        // Foreign hooks survive a middle removal byte for byte.
+        let middle = format!(
+            "{{\n\t\"hooks\": {{\n\t\t\"PreToolUse\": [\n\t\t\t{},\n\t\t\t{},\n\t\t\t{}\n\t\t]\n\t}}\n}}\n",
+            foreign,
+            ours,
+            json!({"matcher": "Read", "hooks": [{"type": "command", "command": "after"}]})
+        );
+        let removed =
+            array_remove("json", &middle, "hooks.PreToolUse", &is_our_hook, false).unwrap();
+        assert!(!removed.contains("hook claude"));
+        assert!(removed.contains("\t\t\t{\"matcher\":\"Edit\",\"hooks\":[{\"type\":\"command\",\"command\":\"other\"}]},\n"));
+        assert!(removed.contains("\t\t\t{\"matcher\":\"Read\",\"hooks\":[{\"type\":\"command\",\"command\":\"after\"}]}\n"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&removed).unwrap()["hooks"]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Replacing only touches the matched element and keeps its layout style.
+        let replaced_value = hook_value("\"/new/puffkip\" hook claude 2>/dev/null || true");
+        let replaced = array_replace(
+            "json",
+            &middle,
+            "hooks.PreToolUse",
+            &is_our_hook,
+            &replaced_value,
+        )
+        .unwrap();
+        assert!(replaced.contains("other") && replaced.contains("after"));
+        assert!(replaced.contains("\"/new/puffkip\" hook claude"));
+        assert_eq!(
+            array_entry("json", &replaced, "hooks.PreToolUse", &is_our_hook).unwrap(),
+            Some(replaced_value)
+        );
+    }
+
+    #[test]
+    fn json_array_rejects_ambiguous_matches_and_creates_and_prunes_parents() {
+        let ours = hook_value("\"/synthetic/puffkip\" hook claude 2>/dev/null || true");
+        let ambiguous = format!("{{\"hooks\":{{\"PreToolUse\":[{},{}]}}}}", ours, ours);
+        for error in [
+            array_entry("json", &ambiguous, "hooks.PreToolUse", &is_our_hook).unwrap_err(),
+            array_replace("json", &ambiguous, "hooks.PreToolUse", &is_our_hook, &ours).unwrap_err(),
+            array_remove("json", &ambiguous, "hooks.PreToolUse", &is_our_hook, false).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("ambiguous"));
+        }
+
+        let nested = array_append("json", "{}", "hooks.PreToolUse", &ours).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&nested).unwrap(),
+            json!({"hooks": {"PreToolUse": [ours.clone()]}})
+        );
+        assert!(array_present("json", &nested, "hooks.PreToolUse").unwrap());
+        assert_eq!(
+            array_remove("json", &nested, "hooks.PreToolUse", &is_our_hook, true).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            array_remove("json", &nested, "hooks.PreToolUse", &is_our_hook, false).unwrap(),
+            "{\"hooks\":{\"PreToolUse\":[]}}"
+        );
+
+        let pretty = "{\n\t\"theme\": \"dark\"\n}\n";
+        let appended = array_append("json", pretty, "hooks.PreToolUse", &ours).unwrap();
+        assert!(appended.contains("\t\"hooks\": {"));
+        assert!(appended.contains("\t\t\"PreToolUse\": ["));
+        assert_eq!(
+            array_remove("json", &appended, "hooks.PreToolUse", &is_our_hook, true).unwrap(),
+            pretty
+        );
+
+        let existing = "{\"hooks\":{\"PreToolUse\":[]}}";
+        let appended = array_append("json", existing, "hooks.PreToolUse", &ours).unwrap();
+        assert_eq!(
+            array_remove("json", &appended, "hooks.PreToolUse", &is_our_hook, false).unwrap(),
+            existing
+        );
+        assert_eq!(
+            array_remove("json", &appended, "hooks.PreToolUse", &is_our_hook, true).unwrap(),
+            "{}"
+        );
+
+        let created = array_append("json", "", "hooks.PreToolUse", &ours).unwrap();
+        assert!(created.contains("\"PreToolUse\": ["));
+        let pruned =
+            array_remove("json", &created, "hooks.PreToolUse", &is_our_hook, true).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&pruned).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            array_remove("json", "{\"other\":1}", "hooks.missing", &is_our_hook, true).unwrap(),
+            "{\"other\":1}"
+        );
+        assert!(array_append("json", "{}", "", &ours).is_err());
+        assert!(array_append("json", "{\"hooks\":[]}", "hooks.PreToolUse", &ours).is_err());
     }
 
     #[test]

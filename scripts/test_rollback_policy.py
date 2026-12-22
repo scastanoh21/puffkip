@@ -44,6 +44,15 @@ def test(home):
     assert result.returncode and b"npx" in result.stderr, result
     assert (entry.readlink(), previous.readlink()) == before[:2] and npx.is_symlink()
     npx.unlink()
+    cli("integrations", "enable", "claude", "--hooks", "--yes")
+    hooks = home / ".claude/settings.json"
+    assert hooks.is_file()
+    result = sp.run([entry, "rollback"], env=env, cwd=home, capture_output=True, timeout=30)
+    assert result.returncode and b"Rollback blocked. Versions before 0.23 cannot read agent hooks." in result.stderr, result
+    assert b"puffkip integrations disable all --hooks --yes and retry rollback." in result.stderr, result
+    assert (entry.readlink(), previous.readlink()) == before[:2] and hooks.is_file()
+    cli("integrations", "disable", "all", "--hooks", "--yes")
+    assert not hooks.exists()
     cli("rollback")
     assert (entry.readlink(), previous.readlink()) == (before[1], before[0])
     if CLI != OLD:
