@@ -19,7 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "target/dist"
 FILES = (
     "CHANGELOG.md",
+    "LICENSE",
     "README.md",
+    "THIRD_PARTY_LICENSES",
     "assets/puffkip.svg",
     "docs/CALIBRATION.md",
     "docs/COMPARISON.md",

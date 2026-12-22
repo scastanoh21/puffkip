@@ -2,6 +2,10 @@
 
 User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadmap and implementation ledger](docs/ROADMAP.md), which records the verification evidence for each round. Public releases are tagged `vX.Y.Z` on GitHub. Versions 0.7.0 and 0.8.0 were candidates without a public tag, and 0.1.0–0.3.0 were private builds under the earlier name Esclusa.
 
+## Unreleased
+
+* License Puffkip under Apache-2.0 and ship third-party notices in release archives.
+
 ## 0.21.0 · 2026-12-21
 
 * R57 shows live run and queue durations in the job list. Selected running jobs also show their original queue wait.

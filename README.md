@@ -180,3 +180,9 @@ For a local daemon, run `target/debug/puffkip daemon` in the foreground on each 
 * [Comparison with eight related projects](docs/COMPARISON.md)
 * [Roadmap and implementation ledger](docs/ROADMAP.md)
 * [Changelog](CHANGELOG.md)
+
+## License
+
+Copyright 2026 Sebastián Castaño. Licensed under the [Apache License 2.0](LICENSE).
+
+Release archives include the notices of bundled dependencies in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). Run `python3 scripts/third_party.py` after changing `Cargo.lock`.

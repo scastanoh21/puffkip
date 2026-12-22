@@ -21,6 +21,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain
       - run: cargo fmt --all -- --check
+      - run: python3 -B scripts/third_party.py --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - name: Exercise usage tracking under process churn
