@@ -193,25 +193,6 @@ fn hook_agent(client: Client) -> io::Result<crate::hooks::Agent> {
         _ => Err(io::Error::other("hooks are not available for this client")),
     }
 }
-fn installed_command(agent: crate::hooks::Agent, exe: &str) -> String {
-    let command = crate::hooks::installed_command(agent, exe);
-    if !command.is_empty() {
-        return command;
-    }
-    let name = match agent {
-        crate::hooks::Agent::Claude => "claude",
-        crate::hooks::Agent::Codex => "codex",
-        crate::hooks::Agent::Opencode => "opencode",
-    };
-    format!("\"{exe}\" hook {name} 2>/dev/null || true")
-}
-fn opencode_plugin(exe: &str) -> String {
-    let plugin = crate::hooks::opencode_plugin(exe);
-    if !plugin.is_empty() {
-        return plugin;
-    }
-    format!("// puffkip opencode plugin for \"{exe}\"\nexport default {{}};\n")
-}
 fn is_our_hook(value: &Value, client: Client) -> bool {
     let needle = match client {
         Client::Claude => " hook claude",
@@ -233,7 +214,7 @@ fn hook_element(client: Client, exe: &Path) -> io::Result<Value> {
     let exe = exe
         .to_str()
         .ok_or_else(|| io::Error::other("expected UTF-8 executable path"))?;
-    let command = installed_command(hook_agent(client)?, exe);
+    let command = crate::hooks::installed_command(hook_agent(client)?, exe);
     Ok(json!({
         "matcher": "Bash",
         "hooks": [{"type": "command", "command": command, "timeout": 10}]
@@ -342,7 +323,7 @@ impl Target {
                     let exe = exe
                         .to_str()
                         .ok_or_else(|| io::Error::other("expected UTF-8 executable path"))?;
-                    Node::File(opencode_plugin(exe).into_bytes())
+                    Node::File(crate::hooks::opencode_plugin(exe).into_bytes())
                 } else {
                     Node::Missing
                 });
@@ -659,9 +640,7 @@ impl Plan {
             if actual.is_some() {
                 record.created = rec.created;
                 record.newline = rec.newline;
-                if record.created_parents.is_none() {
-                    record.created_parents = rec.created_parents;
-                }
+                record.created_parents = rec.created_parents;
             }
             if record.host.is_none() {
                 record.host.clone_from(&rec.host)

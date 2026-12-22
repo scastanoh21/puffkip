@@ -528,14 +528,12 @@ fn top_level_separator_between(command: &str, start: usize, end: usize) -> bool 
 }
 
 /// The text of the managed OpenCode plugin for this executable.
-#[allow(dead_code)]
 pub(crate) fn opencode_plugin(exe: &str) -> String {
     let encoded = Value::String(exe.to_owned()).to_string();
     include_str!("../integrations/opencode-plugin.js").replace(PLACEHOLDER, &encoded)
 }
 
 /// The shell command that Claude Code or Codex runs for each event.
-#[allow(dead_code)]
 pub(crate) fn installed_command(agent: Agent, exe: &str) -> String {
     let hook = match agent {
         Agent::Claude => "claude",
