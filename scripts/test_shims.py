@@ -438,6 +438,87 @@ def test_fast_bypass_without_daemon(home):
     )
 
 
+def test_agent_fallback_and_small_vitest(home):
+    home.mkdir(mode=0o700)
+    mise = home / "mise shims"
+    write_fake_tools(mise, "mise")
+    project = home / "project dir & such"
+    project.mkdir()
+    env = clean_env(home, [mise])
+    shims = home / ".local/share/puffkip/shims"
+    expect_ok(
+        cli(home, env, "shims", "enable", "extended", "--shell", "bash", "--yes"),
+        "enable extended for fallback checks",
+    )
+    assert_profile(shims, MANAGED)
+
+    fallback_env = clean_env(
+        home, [shims, mise], SHIM_PASSTHROUGH="fallback", SHIM_EXIT="23"
+    )
+    args = ["build", "two words", "", "--flag=a b c"]
+    before = snapshot(home)
+    for command in (
+        [BINARY, "shims", "exec", "--", "cargo", *args],
+        [shims / "cargo", *args],
+    ):
+        result = run_command(command, home, fallback_env, cwd=project, timeout=5)
+        assert result.returncode == 23, (
+            result.returncode,
+            result.stdout,
+            result.stderr,
+        )
+        parse_fake(
+            result, "cargo", "mise", project, args, env_value="fallback"
+        )
+        lines = result.stderr.splitlines()
+        assert len(lines) == 1, result.stderr
+        assert lines[0].startswith(
+            "puffkip: scheduler unreachable ("
+        ) and lines[0].endswith("), running without the queue"), lines[0]
+    assert snapshot(home) == before, "agent fallback created scheduler state"
+
+    fail_env = clean_env(
+        home,
+        [shims, mise],
+        SHIM_PASSTHROUGH="fail",
+        PUFFKIP_ON_DAEMON_DOWN="fail",
+    )
+    failed = run_command(
+        [shims / "cargo", *args], home, fail_env, cwd=project, timeout=5
+    )
+    assert failed.returncode != 0, (failed.returncode, failed.stdout, failed.stderr)
+    assert failed.stdout == "", failed.stdout
+    assert snapshot(home) == before, "failed agent fallback created scheduler state"
+
+    state_dir = home / ".puffkip"
+    state_dir.mkdir(mode=0o700)
+    (state_dir / "socket").write_text("not a socket")
+    before_small = snapshot(home)
+    small_args = ["run", "a.test.ts", "two words.spec.tsx"]
+    small_env = clean_env(
+        home, [shims, mise], SHIM_PASSTHROUGH="small", SHIM_EXIT="7"
+    )
+    for command in (
+        [shims / "vitest", *small_args],
+        [BINARY, "shims", "exec", "--", "vitest", *small_args],
+    ):
+        result = run_command(command, home, small_env, cwd=project, timeout=5)
+        assert result.returncode == 7, (
+            result.returncode,
+            result.stdout,
+            result.stderr,
+        )
+        parse_fake(
+            result, "vitest", "mise", project, small_args, env_value="small"
+        )
+        assert result.stderr == "", result.stderr
+    assert snapshot(home) == before_small, "small vitest run created state or a ticket"
+    print(
+        "agent fallback runs the real tool once with one notice and exit 23; "
+        "small vitest run is direct with no notice or ticket OK"
+    )
+
+
 def test_non_clobber_unrelated(home):
     home.mkdir(mode=0o700)
     mise = home / "mise shims"
@@ -576,6 +657,7 @@ def main():
         ("default_profile", test_default_profile),
         ("exec_path_argv", test_exec_path_argv),
         ("fast_bypass_without_daemon", test_fast_bypass_without_daemon),
+        ("agent_fallback_and_small_vitest", test_agent_fallback_and_small_vitest),
         ("non_clobber_unrelated", test_non_clobber_unrelated),
         ("non_clobber_collision", test_non_clobber_collision),
         ("perf_comparison", test_perf_comparison),

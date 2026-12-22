@@ -119,6 +119,9 @@ pub fn execute(tool: &str, args: Vec<OsString>) -> io::Result<i32> {
     let mut argv = adapter_argv(tool, args);
     let path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from(DEFAULT_PATH));
     let executable = resolve_and_guard(tool, path.as_os_str(), &std::env::current_exe()?)?;
+    if small(tool, &argv[1..]) {
+        return direct_execute(tool, &argv, &executable);
+    }
     if is_expensive(tool, &argv[1..]) {
         // Schedule the resolved executable so the gated child cannot re-enter
         // the managed shim directory for the same tool. Nested tools still
@@ -130,7 +133,7 @@ pub fn execute(tool: &str, args: Vec<OsString>) -> io::Result<i32> {
                 mode: None,
                 mib: session_mib(std::env::var_os("PUFFKIP_ADAPTER_MIB"))?,
                 scope: false,
-                agent: false,
+                agent: true,
                 argv,
             },
             false,
@@ -289,8 +292,8 @@ pub(crate) fn profile_once(tool: &str, args: &[OsString]) -> Option<Profile> {
 
 /// A Vitest call limited to one or two named test files. It is cheaper to run
 /// than to queue, so shims, hooks and `run --agent` launch it directly.
-pub(crate) fn small(_tool: &str, _args: &[OsString]) -> bool {
-    false
+pub(crate) fn small(tool: &str, args: &[OsString]) -> bool {
+    crate::javascript::small(tool, args)
 }
 
 fn classify(tool: &str, args: &[OsString], once: bool) -> Option<Profile> {
@@ -658,6 +661,19 @@ mod tests {
         ] {
             assert!(!expensive("go", items), "go {items:?}");
         }
+    }
+
+    #[test]
+    fn small_vitest_runs_delegate_to_the_javascript_classifier() {
+        assert!(small("vitest", &args(&["run", "a.test.ts"])));
+        assert!(small(
+            "/opt/tools/vitest",
+            &args(&["run", "src/a.spec.tsx"])
+        ));
+        assert!(small("npx", &args(&["vitest", "run", "a.test.js"])));
+        assert!(!small("vitest", &args(&["run", "*.test.ts"])));
+        assert!(!small("vitest", &args(&["run", "a.test.ts", "--coverage"])));
+        assert!(!small("pnpm", &args(&["test", "--", "a.test.ts"])));
     }
 
     #[test]

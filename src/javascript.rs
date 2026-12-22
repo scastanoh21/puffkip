@@ -437,21 +437,150 @@ pub(crate) fn script_profile(script: &OsStr, tail: &[OsString]) -> Option<Profil
     tail_ok(tail, true).then_some(resolved.profile)
 }
 
-struct Resolved {
-    profile: Profile,
-    script: Option<&'static str>,
+/// Whether a command is a one-shot Vitest run of one or two named test files.
+pub(crate) fn small(tool: &str, args: &[OsString]) -> bool {
+    if args.iter().any(|arg| small_forbidden(arg)) {
+        return false;
+    }
+    let Some(resolved) = resolve_at(
+        tool,
+        args,
+        At {
+            depth: 0,
+            once: true,
+        },
+    ) else {
+        return false;
+    };
+    resolved.profile == Profile::Vitest && resolved.vitest_args.is_some_and(small_vitest_args)
 }
 
-impl Resolved {
+fn small_forbidden(arg: &OsString) -> bool {
+    let bytes = arg_bytes(arg);
+    if bytes.starts_with(b"--coverage") && bytes != b"--coverage=false" {
+        return true;
+    }
+    if bytes.starts_with(b"--browser")
+        || bytes.starts_with(b"--workspace")
+        || bytes.starts_with(b"--watch")
+        || bytes.starts_with(b"--ui")
+    {
+        return true;
+    }
+    if bytes == b"related" || bytes == b"workspace" {
+        return true;
+    }
+    const LONG_FLAGS: &[&str] = &[
+        "--project",
+        "--recursive",
+        "--filter",
+        "--parallel",
+        "--standalone",
+    ];
+    if LONG_FLAGS.iter().any(|flag| long_flag_bytes(bytes, flag)) {
+        return true;
+    }
+    bytes.starts_with(b"-r") || bytes.starts_with(b"-F") || bytes == b"-w" || bytes == b"-ws"
+}
+
+fn small_vitest_args(args: &[OsString]) -> bool {
+    let mut positionals: Vec<&OsString> = Vec::new();
+    let mut index = 0;
+    let mut operands_only = false;
+    while index < args.len() {
+        let arg = &args[index];
+        if !operands_only {
+            if arg_is(arg, "--") {
+                operands_only = true;
+                index += 1;
+                continue;
+            }
+            if arg_is(arg, "--run") {
+                index += 1;
+                continue;
+            }
+            if arg_starts_with(arg, "--run") {
+                return false;
+            }
+            match value_option_step(args, index, VITEST_VALUE_OPTIONS, true) {
+                Err(()) => return false,
+                Ok(Some(step)) => {
+                    index += step;
+                    continue;
+                }
+                Ok(None) => {}
+            }
+            if arg_starts_with(arg, "-") {
+                index += 1;
+                continue;
+            }
+        }
+        positionals.push(arg);
+        index += 1;
+    }
+    let files = match positionals.first() {
+        Some(first) if arg_is(first, "run") => &positionals[1..],
+        _ => &positionals[..],
+    };
+    (1..=2).contains(&files.len()) && files.iter().all(|arg| is_small_test_file(arg))
+}
+
+fn is_small_test_file(arg: &OsString) -> bool {
+    let bytes = arg_bytes(arg);
+    if bytes
+        .iter()
+        .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'$' | b'`'))
+    {
+        return false;
+    }
+    let Some(name) = Path::new(arg).file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"]
+        .iter()
+        .any(|candidate| *candidate == extension)
+    {
+        return false;
+    }
+    let Some(prefix) = stem
+        .strip_suffix(".test")
+        .or_else(|| stem.strip_suffix(".spec"))
+    else {
+        return false;
+    };
+    !prefix.is_empty()
+}
+
+struct Resolved<'a> {
+    profile: Profile,
+    script: Option<&'static str>,
+    /// Arguments of a Vitest invocation when resolution ended at Vitest
+    /// itself rather than a package script or builtin.
+    vitest_args: Option<&'a [OsString]>,
+}
+
+impl<'a> Resolved<'a> {
     fn plain(profile: Profile) -> Self {
         Self {
             profile,
             script: None,
+            vitest_args: None,
+        }
+    }
+
+    fn vitest(args: &'a [OsString]) -> Self {
+        Self {
+            profile: Profile::Vitest,
+            script: None,
+            vitest_args: Some(args),
         }
     }
 }
 
-fn resolve_at(tool: &str, args: &[OsString], at: At) -> Option<Resolved> {
+fn resolve_at<'a>(tool: &str, args: &'a [OsString], at: At) -> Option<Resolved<'a>> {
     if at.depth >= MAX_DEPTH {
         return None;
     }
@@ -459,12 +588,13 @@ fn resolve_at(tool: &str, args: &[OsString], at: At) -> Option<Resolved> {
     match name {
         "tsc" => classify_tsc(args).map(Resolved::plain),
         "vite" => classify_vite(args).map(Resolved::plain),
-        "vitest" => classify_vitest(args, at.once).map(Resolved::plain),
+        "vitest" => classify_vitest(args, at.once).map(|_| Resolved::vitest(args)),
         "eslint" => lints_a_project(args).then_some(Resolved {
             profile: Profile::Build,
             script: Some("lint"),
+            vitest_args: None,
         }),
-        "node" => classify_node(args, at.once).map(Resolved::plain),
+        "node" => classify_node(args, at.once),
         _ if PACKAGE_RUNNERS.contains(&name) => manager_exec(args, at),
         _ => MANAGERS
             .iter()
@@ -613,7 +743,7 @@ fn is_vitest_other_command(arg: &OsString) -> bool {
         .any(|command| arg_is(arg, command))
 }
 
-fn resolve_manager(manager: &Manager, args: &[OsString], at: At) -> Option<Resolved> {
+fn resolve_manager<'a>(manager: &Manager, args: &'a [OsString], at: At) -> Option<Resolved<'a>> {
     for arg in args {
         if is_informational_flag(arg) || long_flag(arg, "--watch") {
             return None;
@@ -647,6 +777,7 @@ fn resolve_manager(manager: &Manager, args: &[OsString], at: At) -> Option<Resol
             return tail_ok(rest, manager.short_watch).then_some(Resolved {
                 profile: builtin.profile,
                 script: builtin.label,
+                vitest_args: None,
             });
         }
         if manager.run.iter().any(|command| arg_is(arg, command)) {
@@ -673,15 +804,15 @@ fn resolve_manager(manager: &Manager, args: &[OsString], at: At) -> Option<Resol
     None
 }
 
-fn runtime_entry(manager: &Manager, args: &[OsString], once: bool) -> Option<Resolved> {
+fn runtime_entry<'a>(manager: &Manager, args: &'a [OsString], once: bool) -> Option<Resolved<'a>> {
     if manager.runtime {
-        classify_node(args, once).map(Resolved::plain)
+        classify_node(args, once)
     } else {
         None
     }
 }
 
-fn script_rule(script: &OsStr) -> Option<Resolved> {
+fn script_rule<'a>(script: &OsStr) -> Option<Resolved<'a>> {
     let bytes = script.as_bytes();
     let (family, variant) = match bytes.iter().position(|byte| *byte == b':') {
         Some(colon) => (&bytes[..colon], Some(&bytes[colon + 1..])),
@@ -703,6 +834,7 @@ fn script_rule(script: &OsStr) -> Option<Resolved> {
     Some(Resolved {
         profile: rule.profile,
         script: rule.label,
+        vitest_args: None,
     })
 }
 
@@ -731,7 +863,7 @@ fn run_script_index(manager: &Manager, args: &[OsString], start: usize) -> Optio
     None
 }
 
-fn manager_exec(args: &[OsString], at: At) -> Option<Resolved> {
+fn manager_exec<'a>(args: &'a [OsString], at: At) -> Option<Resolved<'a>> {
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -762,7 +894,7 @@ fn manager_exec(args: &[OsString], at: At) -> Option<Resolved> {
     resolve_at(tool, &args[index + 1..], at.deeper())
 }
 
-fn classify_node(args: &[OsString], once: bool) -> Option<Profile> {
+fn classify_node<'a>(args: &'a [OsString], once: bool) -> Option<Resolved<'a>> {
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -800,11 +932,15 @@ fn classify_node(args: &[OsString], once: bool) -> Option<Profile> {
     let entry = args.get(index)?.as_os_str();
     let rest = &args[index + 1..];
     match node_entry(entry)? {
-        NodeEntry::Tsc => classify_tsc(rest),
-        NodeEntry::Vite => classify_vite(rest),
-        NodeEntry::Vitest => classify_vitest(rest, once),
-        NodeEntry::Build => script_tail_ok(rest).then_some(Profile::Build),
-        NodeEntry::Typecheck => script_tail_ok(rest).then_some(Profile::Tsc),
+        NodeEntry::Tsc => classify_tsc(rest).map(Resolved::plain),
+        NodeEntry::Vite => classify_vite(rest).map(Resolved::plain),
+        NodeEntry::Vitest => classify_vitest(rest, once).map(|_| Resolved::vitest(rest)),
+        NodeEntry::Build => script_tail_ok(rest)
+            .then_some(Profile::Build)
+            .map(Resolved::plain),
+        NodeEntry::Typecheck => script_tail_ok(rest)
+            .then_some(Profile::Tsc)
+            .map(Resolved::plain),
     }
 }
 
@@ -1781,5 +1917,91 @@ mod tests {
             check("pnpm", &["exec", "eslint", "."]),
             Some(Profile::Build)
         );
+    }
+
+    #[test]
+    fn classifies_small_named_vitest_runs_and_rejects_broad_or_recursive_forms() {
+        let small_cases = |tool: &str, items: &[&str]| small(tool, &args(items));
+        for (tool, items) in [
+            ("vitest", &["run", "a.test.ts"][..]),
+            ("vitest", &["run", "src/a.test.ts", "src/b.spec.tsx"]),
+            ("/usr/local/bin/vitest", &["run", "a.spec.js"]),
+            ("pnpm", &["exec", "vitest", "run", "a.test.mts"]),
+            ("pnpm", &["vitest", "run", "a.test.cts"]),
+            ("npx", &["vitest", "run", "a.test.mjs"]),
+            ("npm", &["exec", "vitest", "run", "a.test.cjs"]),
+            ("yarn", &["vitest", "run", "a.test.jsx"]),
+            ("bunx", &["vitest", "run", "a.test.tsx"]),
+            (
+                "node",
+                &["node_modules/vitest/vitest.mjs", "run", "a.test.ts"],
+            ),
+            ("vitest", &["--run", "a.test.ts"]),
+            ("vitest", &["a.test.ts"]),
+            ("vitest", &["run", "a.test.ts", "--coverage=false"]),
+            (
+                "vitest",
+                &["--config", "vitest.config.ts", "run", "a.test.ts"],
+            ),
+            (
+                "pnpm",
+                &["exec", "--", "vitest", "run", "tests/unit.spec.ts"],
+            ),
+            ("npx", &["vitest@3", "run", "a.test.ts"]),
+        ] {
+            assert!(small_cases(tool, items), "{tool} {items:?}");
+        }
+
+        for (tool, items) in [
+            ("vitest", &["run"][..]),
+            ("vitest", &["run", "a.test.ts", "b.test.ts", "c.test.ts"]),
+            ("vitest", &["run", "a.ts"]),
+            ("vitest", &["run", "a.test.json"]),
+            ("vitest", &["run", "*.test.ts"]),
+            ("vitest", &["run", "a?.test.ts"]),
+            ("vitest", &["run", "a[1].test.ts"]),
+            ("vitest", &["run", "a{b}.test.ts"]),
+            ("vitest", &["run", "$HOME/a.test.ts"]),
+            ("vitest", &["run", "`a`.test.ts"]),
+            ("vitest", &["run", "a.test.ts", "--coverage"]),
+            ("vitest", &["run", "a.test.ts", "--coverage=true"]),
+            ("vitest", &["run", "a.test.ts", "--coverage.enabled=false"]),
+            ("vitest", &["run", "a.test.ts", "--coverage", "false"]),
+            ("vitest", &["run", "a.test.ts", "--browser"]),
+            ("vitest", &["run", "a.test.ts", "--browser=chromium"]),
+            ("vitest", &["run", "a.test.ts", "--browser.headless=false"]),
+            ("vitest", &["run", "--project", "web", "a.test.ts"]),
+            ("vitest", &["run", "--workspace", "web", "a.test.ts"]),
+            ("vitest", &["related", "a.test.ts"]),
+            ("vitest", &["watch", "a.test.ts"]),
+            ("vitest", &["--ui", "a.test.ts"]),
+            ("vitest", &["run", "a.test.ts", "-w"]),
+            ("vitest", &["run", "a.test.ts", "--watch"]),
+            ("pnpm", &["-r", "exec", "vitest", "run", "a.test.ts"]),
+            (
+                "pnpm",
+                &["--recursive", "exec", "vitest", "run", "a.test.ts"],
+            ),
+            (
+                "pnpm",
+                &["--filter", "web", "exec", "vitest", "run", "a.test.ts"],
+            ),
+            ("pnpm", &["-F", "web", "exec", "vitest", "run", "a.test.ts"]),
+            (
+                "pnpm",
+                &["--workspaces", "exec", "vitest", "run", "a.test.ts"],
+            ),
+            ("pnpm", &["-ws", "exec", "vitest", "run", "a.test.ts"]),
+            ("yarn", &["workspace", "web", "vitest", "run", "a.test.ts"]),
+            ("vitest", &["run", "a.test.ts", "--parallel"]),
+            ("pnpm", &["test", "--", "a.test.ts"]),
+            ("pnpm", &["run", "test", "--", "a.test.ts"]),
+            ("npm", &["test", "--", "a.test.ts"]),
+            ("yarn", &["test", "a.test.ts"]),
+            ("bun", &["test", "a.test.ts"]),
+            ("deno", &["vitest", "run", "a.test.ts"]),
+        ] {
+            assert!(!small_cases(tool, items), "{tool} {items:?}");
+        }
     }
 }
