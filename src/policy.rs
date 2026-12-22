@@ -12,7 +12,8 @@ pub struct Sample {
     /// Minimum remaining capacity across constrained ancestors.
     pub ancestor_free: Option<u64>,
     pub pressure_closed: bool,
-    /// True only on macOS when warning pressure is the sole closed cause.
+    /// True only on macOS while admission is closed by warnings alone, with no
+    /// recent critical level, heavy swap-out or missing evidence.
     pub pressure_mild: bool,
 }
 

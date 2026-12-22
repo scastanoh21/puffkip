@@ -376,7 +376,7 @@ fn line_end_position(text: &str, from: usize) -> (usize, usize) {
 fn indent_unit(text: &str) -> String {
     let mut previous: Option<&str> = None;
     for line in text.lines() {
-        let trimmed = line.trim_start_matches(|c| c == ' ' || c == '\t');
+        let trimmed = line.trim_start_matches([' ', '\t']);
         if trimmed.is_empty() {
             continue;
         }

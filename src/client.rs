@@ -2712,8 +2712,10 @@ mod tests {
             child_id,
             bytes,
             &argv,
-            scope_requested,
-            false,
+            Launch {
+                scope: scope_requested,
+                agent: false,
+            },
             &env,
             |_| {
                 launches += 1;

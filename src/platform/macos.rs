@@ -376,7 +376,9 @@ struct PressureTracker {
     calm_since_ms: Option<u64>,
     last_alert_generation: Option<u64>,
     reason: Option<&'static str>,
-    swap_closed: bool,
+    /// Critical, missing or heavy swap-out evidence not yet followed by calm.
+    severe: bool,
+    severe_calm_since_ms: Option<u64>,
 }
 
 impl PressureTracker {
@@ -510,12 +512,10 @@ impl PressureTracker {
                     if self.closed {
                         self.high_since_ms = None;
                         self.reason = Some("closed_swapout_rate_at_or_above_close");
-                        self.swap_closed = true;
                     } else {
                         let since = *self.high_since_ms.get_or_insert(now_ms);
                         if now_ms.saturating_sub(since) >= SWAP_CLOSE_SUSTAIN_MS {
                             self.closed = true;
-                            self.swap_closed = true;
                             self.high_since_ms = None;
                             self.reason = Some("swapout_rate_sustained_close");
                         } else {
@@ -529,7 +529,6 @@ impl PressureTracker {
                         let since = *self.calm_since_ms.get_or_insert(now_ms);
                         if now_ms.saturating_sub(since) >= SWAP_RECOVER_SUSTAIN_MS {
                             self.closed = false;
-                            self.swap_closed = false;
                             self.calm_since_ms = None;
                             self.reason = Some("calm");
                         } else {
@@ -537,7 +536,6 @@ impl PressureTracker {
                         }
                     } else {
                         self.calm_since_ms = None;
-                        self.swap_closed = false;
                         self.reason = Some("calm");
                     }
                 }
@@ -569,15 +567,29 @@ impl PressureTracker {
             }
         }
 
-        let closed = self.closed || !self.baseline_established;
-        let mild = closed
-            && self.closed
-            && self.baseline_established
-            && !skip_thresholds
+        let critical = sysctl_level == Some(LEVEL_CRITICAL)
+            || notification.is_some_and(|snapshot| snapshot.level == LEVEL_CRITICAL);
+        let unknown_alert = notification
+            .is_some_and(|snapshot| !matches!(snapshot.level, LEVEL_NORMAL..=LEVEL_CRITICAL));
+        let heavy_swap = swap_bytes_per_sec.is_some_and(|rate| rate >= SWAP_CLOSE_BYTES_PER_SEC);
+        let quiet = !skip_thresholds
             && !stale_gap
-            && !self.swap_closed
-            && matches!(swap_bytes_per_sec, Some(rate) if rate < SWAP_RECOVER_BYTES_PER_SEC)
-            && mild_warning_pressure(notification, sysctl_level, fresh_alert);
+            && swap_bytes_per_sec.is_some_and(|rate| rate < SWAP_RECOVER_BYTES_PER_SEC);
+        // Kernel warnings come and go for hours on a busy Mac. Severity has
+        // its own calm window, so a warning cannot keep an old burst alive.
+        if critical || unknown_alert || pressure_unavailable || heavy_swap {
+            self.severe = true;
+            self.severe_calm_since_ms = None;
+        } else if quiet {
+            let since = *self.severe_calm_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= SWAP_RECOVER_SUSTAIN_MS {
+                self.severe = false;
+            }
+        } else {
+            self.severe_calm_since_ms = None;
+        }
+        let closed = self.closed || !self.baseline_established;
+        let mild = self.closed && self.baseline_established && quiet && !self.severe;
         PressureObservation {
             closed,
             mild,
@@ -626,33 +638,6 @@ impl PressureTracker {
             }
         }
     }
-}
-
-/// True only when fresh warning evidence is the sole pressure signal:
-/// normal or warning levels on both inputs, at least one warning, and no
-/// critical, unknown or unavailable value. A retained notification warning
-/// with normal sysctl pressure is stale evidence and is not mild.
-fn mild_warning_pressure(
-    notification: Option<NotificationSnapshot>,
-    sysctl_level: Option<u8>,
-    fresh_alert: bool,
-) -> bool {
-    let Some(snapshot) = notification else {
-        return false;
-    };
-    if !matches!(snapshot.level, LEVEL_NORMAL | LEVEL_WARNING) {
-        return false;
-    }
-    let Some(sysctl) = sysctl_level else {
-        return false;
-    };
-    if !matches!(sysctl, LEVEL_NORMAL | LEVEL_WARNING) {
-        return false;
-    }
-    if fresh_alert && snapshot.level != LEVEL_WARNING {
-        return false;
-    }
-    sysctl == LEVEL_WARNING || (snapshot.level == LEVEL_WARNING && fresh_alert)
 }
 
 fn notification_level_name(notification: Option<NotificationSnapshot>) -> &'static str {
@@ -2593,15 +2578,14 @@ mod tests {
         assert!(mild.closed);
         assert!(mild.mild);
 
-        // A fresh notification warning is mild; a retained one with normal
-        // sysctl pressure is stale evidence and is not mild.
+        // A notification warning is mild, and stays so while the gate waits
+        // for its calm period after the kernel level returns to normal.
         let mut fresh = PressureTracker::default();
         observe(&mut fresh, 0, 0, normal, Some(LEVEL_NORMAL));
         let warned = observe(&mut fresh, 500, 0, warning, Some(LEVEL_NORMAL));
         assert!(warned.closed && warned.mild);
         let retained = observe(&mut fresh, 1_000, 0, warning, Some(LEVEL_NORMAL));
-        assert!(retained.closed);
-        assert!(!retained.mild);
+        assert!(retained.closed && retained.mild);
 
         // Critical pressure from either source is never mild.
         let mut critical_sysctl = PressureTracker::default();
@@ -2691,5 +2675,27 @@ mod tests {
             Some(LEVEL_WARNING),
         );
         assert!(calm_warning.closed && !calm_warning.mild);
+    }
+
+    #[test]
+    fn severe_pressure_expires_after_quiet_samples_under_a_lasting_warning() {
+        let warning = Some(LEVEL_WARNING);
+        for critical in [false, true] {
+            let mut tracker = PressureTracker::default();
+            observe(&mut tracker, 0, 0, normal_notification(), warning);
+            let (pages, level) = if critical {
+                (0, Some(LEVEL_CRITICAL))
+            } else {
+                (16_384, warning)
+            };
+            let burst = observe(&mut tracker, 1_000, pages, normal_notification(), level);
+            assert!(burst.closed && !burst.mild);
+            for t in (2_000..32_000).step_by(1_000) {
+                let quiet = observe(&mut tracker, t, pages, normal_notification(), warning);
+                assert!(quiet.closed && !quiet.mild, "early at {t}");
+            }
+            let mild = observe(&mut tracker, 32_000, pages, normal_notification(), warning);
+            assert!(mild.closed && mild.mild);
+        }
     }
 }
