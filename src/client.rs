@@ -220,7 +220,15 @@ where
                 }
                 result => result?,
             };
-            run_job(&socket, &id, bytes, &argv, scope, agent, env, launch)
+            run_job(
+                &socket,
+                &id,
+                bytes,
+                &argv,
+                Launch { scope, agent },
+                env,
+                launch,
+            )
         }
         ClientCommand::Plan { mib, argv, .. } => {
             if mib.is_none() && argv.is_empty() {
@@ -1066,13 +1074,19 @@ fn wait_for_permit(
     }
 }
 
+/// How one run may start.
+#[derive(Clone, Copy, Default)]
+struct Launch {
+    scope: bool,
+    agent: bool,
+}
+
 fn run_job<E, F>(
     path: &Path,
     id: &str,
     bytes: u64,
     argv: &[OsString],
-    scope_requested: bool,
-    agent: bool,
+    mode: Launch,
     env: &E,
     launch: F,
 ) -> io::Result<i32>
@@ -1080,6 +1094,10 @@ where
     E: ExecutionEnvironment + ?Sized,
     F: FnOnce(&[OsString]) -> io::Result<i32>,
 {
+    let Launch {
+        scope: scope_requested,
+        agent,
+    } = mode;
     ensure_job_id(id)?;
     let attribution = env.attribution();
     let max_wait = env.max_wait()?;
@@ -1987,7 +2005,7 @@ mod tests {
         let argv = vec![OsString::from("cargo")];
         let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, false, false, &env, |_| {
+        let error = run_job(&path, id, bytes, &argv, Launch::default(), &env, |_| {
             launches += 1;
             Ok(0)
         })
@@ -2471,8 +2489,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2509,8 +2526,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2543,8 +2559,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2571,8 +2586,10 @@ mod tests {
             id,
             bytes,
             &argv,
-            true,
-            false,
+            Launch {
+                scope: true,
+                agent: false,
+            },
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2601,8 +2618,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2645,8 +2661,7 @@ mod tests {
             child_id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |received| {
                 launched = Some(received.to_vec());
@@ -2784,8 +2799,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2813,8 +2827,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2848,8 +2861,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2911,8 +2923,10 @@ mod tests {
             id,
             bytes,
             &argv,
-            true,
-            false,
+            Launch {
+                scope: true,
+                agent: false,
+            },
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -2966,8 +2980,10 @@ mod tests {
             id,
             bytes,
             &argv,
-            true,
-            false,
+            Launch {
+                scope: true,
+                agent: false,
+            },
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -3003,8 +3019,7 @@ mod tests {
                 id,
                 MIB,
                 &[OsString::from("cargo")],
-                false,
-                false,
+                Launch::default(),
                 &env,
                 |_| panic!("unexpected direct execution")
             )
@@ -3038,8 +3053,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -3073,8 +3087,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -3110,8 +3123,7 @@ mod tests {
             id,
             bytes,
             &argv,
-            false,
-            false,
+            Launch::default(),
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -3143,8 +3155,10 @@ mod tests {
             id,
             bytes,
             &argv,
-            true,
-            false,
+            Launch {
+                scope: true,
+                agent: false,
+            },
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
@@ -3201,7 +3215,7 @@ mod tests {
         let argv = vec![OsString::from("cargo")];
         let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, false, false, &env, |_| {
+        let error = run_job(&path, id, bytes, &argv, Launch::default(), &env, |_| {
             launches += 1;
             Ok(0)
         })
@@ -3244,7 +3258,7 @@ mod tests {
         });
         let argv = vec![OsString::from("cargo")];
         let env = MockEnvironment::new();
-        let error = run_job(&path, id, bytes, &argv, false, false, &env, |_| Ok(0))
+        let error = run_job(&path, id, bytes, &argv, Launch::default(), &env, |_| Ok(0))
             .expect_err("host change must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         server.join().expect("synthetic server");
@@ -3275,7 +3289,7 @@ mod tests {
         });
         let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, false, false, &env, |_| {
+        let error = run_job(&path, id, bytes, &argv, Launch::default(), &env, |_| {
             launches += 1;
             Ok(0)
         })
@@ -3314,7 +3328,7 @@ mod tests {
         let argv = vec![OsString::from("cargo")];
         let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let code = run_job(&path, id, bytes, &argv, false, false, &env, |_| {
+        let code = run_job(&path, id, bytes, &argv, Launch::default(), &env, |_| {
             launches += 1;
             Ok(0)
         })
@@ -3906,10 +3920,21 @@ mod tests {
             env.state.borrow_mut().max_wait = Some(Duration::from_millis(50));
             let argv = vec![OsString::from("cargo"), OsString::from("build")];
             let mut launches = 0usize;
-            let code = run_job(&path, id, bytes, &argv, false, agent, &env, |_| {
-                launches += 1;
-                Ok(0)
-            })
+            let code = run_job(
+                &path,
+                id,
+                bytes,
+                &argv,
+                Launch {
+                    scope: false,
+                    agent,
+                },
+                &env,
+                |_| {
+                    launches += 1;
+                    Ok(0)
+                },
+            )
             .expect("max wait returns 75 without error");
             assert_eq!(code, 75, "agent={agent}");
             assert_eq!(launches, 0, "agent={agent}");

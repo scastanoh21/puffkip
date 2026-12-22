@@ -439,7 +439,7 @@ pub(crate) fn script_profile(script: &OsStr, tail: &[OsString]) -> Option<Profil
 
 /// Whether a command is a one-shot Vitest run of one or two named test files.
 pub(crate) fn small(tool: &str, args: &[OsString]) -> bool {
-    if args.iter().any(|arg| small_forbidden(arg)) {
+    if args.iter().any(small_forbidden) {
         return false;
     }
     let Some(resolved) = resolve_at(
@@ -539,10 +539,7 @@ fn is_small_test_file(arg: &OsString) -> bool {
     let Some((stem, extension)) = name.rsplit_once('.') else {
         return false;
     };
-    if !["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"]
-        .iter()
-        .any(|candidate| *candidate == extension)
-    {
+    if !["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"].contains(&extension) {
         return false;
     }
     let Some(prefix) = stem
