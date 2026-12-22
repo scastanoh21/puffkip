@@ -35,6 +35,7 @@ impl Sampler for Fixed {
                 available: 8394 << 20,
                 ancestor_free: None,
                 pressure_closed: false,
+                pressure_mild: false,
             }),
             degraded: false,
             diagnostics: vec![],

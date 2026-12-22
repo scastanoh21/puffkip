@@ -43,6 +43,7 @@ struct Queue {
     config: crate::adaptive::Config,
     elastic: crate::elastic::Elastic,
     cpu: crate::cpu_gate::Gate,
+    mild: crate::policy::MildPressure,
     overtakes: BTreeMap<u64, u32>,
     usage: crate::usage::Tracker,
     observations: BTreeMap<usize, crate::calibration::Observation>,
@@ -939,6 +940,7 @@ impl Queue {
         }
         if !respond(&mut socket, &self.state.host, Reply::Offer(job.clone())) {
             self.state.cancel(i, "offer_failed")?;
+            self.mild.reset();
             return Ok(());
         }
         match self.answer(i, &mut socket, Instant::now() + Duration::from_millis(500)) {
@@ -946,10 +948,12 @@ impl Queue {
             Answer::Pending => {
                 self.unanswered.insert(job.ticket);
                 self.streams.insert(i, socket);
+                self.mild.reset();
                 return Ok(());
             }
             Answer::Lost => {
                 self.state.cancel(i, "offer_failed")?;
+                self.mild.reset();
                 return Ok(());
             }
         }
@@ -961,9 +965,11 @@ impl Queue {
             self.decision(job.bytes, job.ticket)
         };
         if recheck.outcome != Outcome::Grant {
+            self.mild.reset();
             return self.requeue(i, socket);
         }
         self.state.transition(i, Phase::Running)?;
+        self.mild.reset();
         self.record_grant(i);
         self.issued.insert(i, Instant::now());
         if respond(
@@ -1168,6 +1174,7 @@ fn serve_inner(
         config,
         elastic: Default::default(),
         cpu: Default::default(),
+        mild: Default::default(),
         overtakes: Default::default(),
         usage: Default::default(),
         observations: BTreeMap::new(),
@@ -1273,6 +1280,7 @@ mod tests {
             config: Default::default(),
             elastic: Default::default(),
             cpu: Default::default(),
+            mild: Default::default(),
             overtakes: Default::default(),
             usage: Default::default(),
             observations: BTreeMap::new(),

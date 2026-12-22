@@ -39,6 +39,7 @@ impl Sampler for NativeFixed {
                 available: 12 << 30,
                 ancestor_free: None,
                 pressure_closed: false,
+                pressure_mild: false,
             }),
             degraded: false,
             diagnostics: vec![],

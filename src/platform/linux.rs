@@ -423,6 +423,7 @@ impl Monitor {
                 available: meminfo.available,
                 ancestor_free: ancestor.free,
                 pressure_closed,
+                pressure_mild: false,
             }),
             degraded: false,
             diagnostics,
@@ -1127,6 +1128,7 @@ mod tests {
         assert_eq!(sample.available, 8394 * MIB);
         assert_eq!(sample.ancestor_free, Some(412 * MIB));
         assert!(!sample.pressure_closed);
+        assert!(!sample.pressure_mild);
     }
 
     #[test]
@@ -1137,6 +1139,7 @@ mod tests {
         assert!(monitor.read(0).sample.is_none());
         let sample = monitor.read(1000).sample.unwrap();
         assert!(sample.pressure_closed);
+        assert!(!sample.pressure_mild, "Linux never reports mild pressure");
 
         let fixture = Fixture::new();
         fixture.write_meminfo(11671 * 1024, 8394 * 1024, 0, 0);

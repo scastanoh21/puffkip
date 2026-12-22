@@ -1,6 +1,8 @@
 //! Pure host-local admission contract. All sizes in bytes, all times monotonic.
 mod decision;
+mod mild;
 pub use decision::{decide, decide_with_ceiling};
+pub(crate) use mild::MildPressure;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -10,6 +12,8 @@ pub struct Sample {
     /// Minimum remaining capacity across constrained ancestors.
     pub ancestor_free: Option<u64>,
     pub pressure_closed: bool,
+    /// True only on macOS when warning pressure is the sole closed cause.
+    pub pressure_mild: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +34,8 @@ pub struct Input<'a> {
     pub ticket: u64,
     /// Zero means an ordinary command.
     pub requested: u64,
+    /// The daemon allows one idle grant to ignore mild closed pressure.
+    pub allow_mild_pressure: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

@@ -112,6 +112,7 @@ mod tests {
             available,
             ancestor_free,
             pressure_closed,
+            pressure_mild: false,
         }
     }
     fn ok(t: u64) -> Sample {

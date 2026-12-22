@@ -15,6 +15,7 @@ fn external_consumption_blocks_until_it_disappears() {
                 available: free * MIB,
                 ancestor_free: None,
                 pressure_closed: false,
+                pressure_mild: false,
             }),
         )
     };

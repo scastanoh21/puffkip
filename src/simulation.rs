@@ -210,6 +210,7 @@ impl Simulator {
                         head_ticket: self.next_ticket,
                         ticket: self.next_ticket,
                         requested: 0,
+                        allow_mild_pressure: false,
                     });
                     self.bypasses.push(BypassEvidence {
                         at_ms: timed.at_ms,
@@ -273,6 +274,7 @@ impl Simulator {
                 head_ticket: front.ticket,
                 ticket: front.ticket,
                 requested: front.requested,
+                allow_mild_pressure: false,
             });
 
             match decision.outcome {

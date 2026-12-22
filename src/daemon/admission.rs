@@ -38,6 +38,15 @@ impl Queue {
             .iter()
             .find_map(|s| s.strip_prefix("cpu_bp=")?.parse().ok())
     }
+    fn idle(&self) -> bool {
+        self.unanswered.is_empty()
+            && self.issued.is_empty()
+            && self
+                .state
+                .jobs
+                .iter()
+                .all(|j| !matches!(j.phase, Phase::Running | Phase::Uncertain))
+    }
     pub(super) fn update_cpu(&mut self, now: u64) {
         // A second slot helps when any waiting reservation fits. One large
         // or unrelated request must not close it for the others.
@@ -48,6 +57,8 @@ impl Queue {
             .filter(|j| self.eligible(j))
             .map(|j| j.bytes)
             .min();
+        let idle = self.idle();
+        self.mild.update(now, self.reading.sample, idle);
         self.elastic.update(
             now,
             &self.config,
@@ -123,9 +134,17 @@ impl Queue {
                 }
             })
             .collect();
+        let now_ms = self.start.elapsed().as_millis() as u64;
+        let mild_sample = self.reading.sample.is_some_and(|sample| {
+            sample.pressure_closed
+                && sample.pressure_mild
+                && sample.measured_ms <= now_ms
+                && now_ms - sample.measured_ms <= 1500
+        });
+        let allow_mild_pressure = mild_sample && self.idle() && self.mild.ready();
         let mut d = policy::decide_with_ceiling(
             Input {
-                now_ms: self.start.elapsed().as_millis() as u64,
+                now_ms,
                 max_age_ms: 1500,
                 sample: self.reading.sample,
                 margin: self.margin,
@@ -134,6 +153,7 @@ impl Queue {
                 head_ticket: if backfill { ticket } else { head },
                 ticket,
                 requested: bytes,
+                allow_mild_pressure,
             },
             self.reading.ancestor_limit_bytes(),
         );
@@ -175,6 +195,14 @@ impl Queue {
                     }
                 }
             }
+        }
+        if mild_sample && let Some(e) = &mut d.evidence {
+            let label = if d.outcome == Outcome::Grant {
+                "mild_pressure_single"
+            } else {
+                "mild_pressure_wait"
+            };
+            e.pressure = Some(label.to_owned());
         }
         d
     }
@@ -299,6 +327,7 @@ mod tests {
             },
             elastic: Default::default(),
             cpu: Default::default(),
+            mild: Default::default(),
             overtakes: Default::default(),
             usage: Default::default(),
             observations: Default::default(),
@@ -318,6 +347,7 @@ mod tests {
                     available: 600,
                     ancestor_free: None,
                     pressure_closed: false,
+                    pressure_mild: false,
                 }),
                 degraded: false,
                 diagnostics: vec!["cpu_bp=1000".into()],
@@ -509,6 +539,7 @@ mod tests {
                 available: 12 * GIB,
                 ancestor_free: Some(5 * GIB),
                 pressure_closed: false,
+                pressure_mild: false,
             }),
             degraded: false,
             diagnostics: vec![
@@ -541,6 +572,7 @@ mod tests {
             available: (2048 + 5000) << 20,
             ancestor_free: None,
             pressure_closed: false,
+            pressure_mild: false,
         });
         q.turns.idle(1_000, false);
         q
@@ -631,5 +663,69 @@ mod tests {
         q.state.jobs[running].bytes = 6000 << 20;
         q.config.backfill_mib = 2560;
         assert_eq!(mib_of(&q, q.turn(fair).map(|t| t.0)), Some(1200));
+    }
+    fn mild_sample(at_ms: u64) -> policy::Sample {
+        policy::Sample {
+            measured_ms: at_ms,
+            total: 16_384 << 20,
+            available: (2048 + 5000) << 20,
+            ancestor_free: None,
+            pressure_closed: true,
+            pressure_mild: true,
+        }
+    }
+    fn feed_mild_gate(q: &mut Queue, from_ms: u64, until_ms: u64) {
+        for t in (from_ms..=until_ms).step_by(500) {
+            let sample = mild_sample(t);
+            q.reading.sample = Some(sample);
+            let idle = q.idle();
+            q.mild.update(t, Some(sample), idle);
+        }
+    }
+    #[test]
+    fn mild_pressure_allows_one_idle_job_after_ten_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = idle_queue(dir.path(), &[1000, 1000]);
+        feed_mild_gate(&mut q, 0, 9_500);
+        let first = q.state.jobs[5].ticket;
+        q.start = Instant::now() - Duration::from_millis(9_500);
+        let waiting = q.decision(1000 << 20, first);
+        assert_eq!(waiting.outcome, Outcome::Wait);
+        let evidence = waiting.evidence.unwrap();
+        assert_eq!(evidence.pressure.as_deref(), Some("mild_pressure_wait"));
+
+        feed_mild_gate(&mut q, 10_000, 10_000);
+        assert!(q.mild.ready());
+        q.start = Instant::now() - Duration::from_millis(10_000);
+        let granted = q.decision(1000 << 20, first);
+        assert_eq!(granted.outcome, Outcome::Grant);
+        assert!(granted.reasons.is_empty());
+        let evidence = granted.evidence.unwrap();
+        assert_eq!(evidence.pressure.as_deref(), Some("mild_pressure_single"));
+
+        q.state.transition(5, Phase::Running).unwrap();
+        q.record_grant(5);
+        q.mild.reset();
+        let second = q.state.jobs[6].ticket;
+        q.start = Instant::now() - Duration::from_millis(10_000);
+        let refused = q.decision(1000 << 20, second);
+        assert_eq!(refused.outcome, Outcome::Wait);
+        assert!(refused.reasons.contains(&Reason::Pressure));
+        let evidence = refused.evidence.unwrap();
+        assert_eq!(evidence.pressure.as_deref(), Some("mild_pressure_wait"));
+    }
+    #[test]
+    fn mild_pressure_refuses_request_over_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = idle_queue(dir.path(), &[6000]);
+        feed_mild_gate(&mut q, 0, 10_000);
+        assert!(q.mild.ready());
+        q.start = Instant::now() - Duration::from_millis(10_000);
+        let ticket = q.state.jobs[5].ticket;
+        let decision = q.decision(6000 << 20, ticket);
+        assert_eq!(decision.outcome, Outcome::Wait);
+        assert_eq!(decision.reasons, vec![Reason::InsufficientMemory]);
+        let evidence = decision.evidence.unwrap();
+        assert_eq!(evidence.pressure.as_deref(), Some("mild_pressure_wait"));
     }
 }
