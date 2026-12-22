@@ -4,6 +4,8 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
+* Agent hooks now write the stable `~/.local/bin/puffkip` or Homebrew link into the command instead of the versioned binary, so a client permission rule keeps matching after an update.
+
 ## 0.23.0 · 2026-12-22
 
 ### Agent hooks (R62–R63)

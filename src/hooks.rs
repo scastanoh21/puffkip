@@ -87,16 +87,7 @@ pub(crate) struct Context {
 impl Context {
     fn from_env() -> Option<Self> {
         let current = env::current_exe().ok()?;
-        let shown = match env::var_os("HOME") {
-            Some(home) => {
-                let link = PathBuf::from(home).join(".local/bin/puffkip");
-                match (link.canonicalize(), current.canonicalize()) {
-                    (Ok(link), Ok(current)) if link == current => link,
-                    _ => current,
-                }
-            }
-            None => current,
-        };
+        let shown = stable_executable(env::var_os("HOME").map(PathBuf::from).as_deref(), current);
         let executable = shown.to_str()?.to_owned();
         Some(Self {
             executable,
@@ -104,6 +95,20 @@ impl Context {
             disabled: hook_disabled(),
         })
     }
+}
+
+/// Name the link that survives updates, so client permission rules written for
+/// the rewritten command keep matching after the next version.
+fn stable_executable(home: Option<&Path>, current: PathBuf) -> PathBuf {
+    if let Some(home) = home {
+        let link = home.join(".local/bin/puffkip");
+        if let (Ok(target), Ok(real)) = (link.canonicalize(), current.canonicalize())
+            && target == real
+        {
+            return link;
+        }
+    }
+    crate::onboard::brew_link(&current).unwrap_or(current)
 }
 
 pub fn execute(command: Command, json: bool) -> io::Result<i32> {
@@ -590,6 +595,26 @@ mod tests {
             assignments: Vec::new(),
             words,
         }
+    }
+
+    #[test]
+    fn rewrites_name_the_link_that_survives_updates() {
+        let dir = tempfile::tempdir().expect("synthetic home");
+        let home = dir.path().canonicalize().expect("real home");
+        let real = home.join(".local/opt/puffkip/puffkip-9.9.9-abc");
+        let link = home.join(".local/bin/puffkip");
+        for path in [&real, &link] {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        }
+        std::fs::write(&real, "").expect("binary");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        assert_eq!(stable_executable(Some(&home), real.clone()), link);
+        assert_eq!(stable_executable(Some(&home), link.clone()), link);
+        // A copy the link does not name keeps its own path.
+        let other = home.join("other");
+        std::fs::write(&other, "").expect("other binary");
+        assert_eq!(stable_executable(Some(&home), other.clone()), other);
+        assert_eq!(stable_executable(None, real.clone()), real);
     }
 
     fn context(exe: &str) -> Context {
