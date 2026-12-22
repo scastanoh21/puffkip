@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, io};
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS external_incidents(\
     seq INTEGER PRIMARY KEY, created INTEGER NOT NULL, agent TEXT NOT NULL,\
     profile TEXT NOT NULL, rss_bytes INTEGER)";
-const MAX_ROWS: usize = 512;
+const MAX_ROWS: usize = 4096;
 const MAX_LATEST: usize = 8;
 const PROFILES: [&str; 7] = ["cargo", "rustc", "docker", "tsc", "vite", "vitest", "build"];
 const UNAVAILABLE: &str = "External incident history is unavailable; inspect current external builds with puffkip doctor.";
@@ -52,7 +52,7 @@ fn shell() -> Value {
         "recommendations": [UNAVAILABLE]})
 }
 
-/// Append one external build observation, keeping only the newest 512 rows.
+/// Append one external build observation, keeping only the newest 4096 rows.
 /// Values outside the allowlists or integer RSS range collapse to unknown.
 pub(crate) fn record(
     c: &Connection,
@@ -140,7 +140,7 @@ pub(crate) fn report(c: &Connection, hours: u64) -> Value {
             recommendations.push("Some external builds have unknown agent attribution; start agents with puffkip agent or puffkip herdr run and check PATH coverage in puffkip doctor.");
         }
         if count > unknown {
-            recommendations.push("Review agent PATH coverage with puffkip doctor and prefer puffkip agent or puffkip herdr run for new sessions.");
+            recommendations.push("Review agent PATH coverage with puffkip doctor and prefer puffkip agent or puffkip herdr run for new sessions. A command that puts another directory first in PATH, such as an nvm version, bypasses the shims even under a covered agent.");
         }
         if max_rss >= 2 * 1024 * 1024 * 1024 {
             recommendations.push("External builds used substantial memory; leave headroom and avoid concurrent builds.");
@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn ledger_is_bounded_and_latest_is_capped() {
         let c = open();
-        for i in 0..520u64 {
+        for i in 0..MAX_ROWS as u64 + 8 {
             record(
                 &c,
                 if i % 2 == 0 { "claude" } else { "custom" },
@@ -248,13 +248,16 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(count(&c, "SELECT COUNT(*) FROM external_incidents"), 512);
+        assert_eq!(
+            count(&c, "SELECT COUNT(*) FROM external_incidents"),
+            MAX_ROWS as i64
+        );
         assert_eq!(count(&c, "SELECT MIN(seq) FROM external_incidents"), 9);
         let value = report(&c, 1);
         assert_eq!(value["available"], true);
-        assert_eq!(value["count"], 512);
-        assert_eq!(value["by_agent"]["claude"], 256);
-        assert_eq!(value["by_agent"]["unknown"], 256);
+        assert_eq!(value["count"], MAX_ROWS);
+        assert_eq!(value["by_agent"]["claude"], MAX_ROWS / 2);
+        assert_eq!(value["by_agent"]["unknown"], MAX_ROWS / 2);
         assert_eq!(value["by_agent"]["codex"], 0);
         let latest = value["latest"].as_array().unwrap();
         assert_eq!(latest.len(), 8);

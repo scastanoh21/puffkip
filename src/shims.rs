@@ -43,9 +43,22 @@ pub const EXTENDED: &[&str] = &[
     "rustc",
 ];
 
-/// Optional shims for other package managers and Go. They are linked by the
-/// extended profile only and are never required for launcher validation.
-pub const POLYGLOT: &[&str] = &["npm", "yarn", "bun", "go"];
+/// Optional shims for other package managers and Go. They are never required
+/// for launcher validation.
+pub const POLYGLOT: &[&str] = &["npm", "yarn", "bun", "go", "npx"];
+
+/// Links created by the standard profile: [`STANDARD`] plus `npx`, which stays
+/// optional so a host set up by an earlier release keeps validating.
+pub const STANDARD_LINKS: &[&str] = &[
+    "pnpm",
+    "cargo",
+    "tsc",
+    "vite",
+    "vitest",
+    "docker",
+    "docker-compose",
+    "npx",
+];
 
 /// Every tool name a managed shim may carry: [`EXTENDED`] plus [`POLYGLOT`].
 pub const MANAGED: &[&str] = &[
@@ -62,6 +75,7 @@ pub const MANAGED: &[&str] = &[
     "yarn",
     "bun",
     "go",
+    "npx",
 ];
 
 fn home_directory() -> io::Result<PathBuf> {
@@ -282,6 +296,11 @@ fn resolve_shim(
             io::ErrorKind::PermissionDenied,
             format!("{tool} was found on PATH but is not executable"),
         ))
+    } else if let Some(local) = std::env::current_dir()
+        .ok()
+        .and_then(|directory| adapters::project_binary(tool, &directory))
+    {
+        Ok(Some(local))
     } else {
         Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -443,7 +462,9 @@ mod tests {
             assert!(EXTENDED.contains(tool), "{tool}");
         }
         assert_eq!(EXTENDED.len(), STANDARD.len() + 2);
-        assert_eq!(POLYGLOT, &["npm", "yarn", "bun", "go"]);
+        assert_eq!(POLYGLOT, &["npm", "yarn", "bun", "go", "npx"]);
+        assert_eq!(&STANDARD_LINKS[..STANDARD.len()], STANDARD);
+        assert_eq!(&STANDARD_LINKS[STANDARD.len()..], &["npx"]);
         assert_eq!(MANAGED.len(), EXTENDED.len() + POLYGLOT.len());
         assert_eq!(&MANAGED[..EXTENDED.len()], EXTENDED);
         assert_eq!(&MANAGED[EXTENDED.len()..], POLYGLOT);
@@ -459,7 +480,7 @@ mod tests {
             let path = Path::new("/opt/tools").join(tool);
             assert_eq!(tool_name(path.as_os_str()), Some(*tool));
         }
-        for name in ["puffkip", "npx", "sh", "", "cargo.exe", "CARGO"] {
+        for name in ["puffkip", "pnpx", "sh", "", "cargo.exe", "CARGO"] {
             assert_eq!(tool_name(OsStr::new(name)), None, "{name}");
         }
         assert_eq!(tool_name(OsStr::new("cargo\nextra")), None);

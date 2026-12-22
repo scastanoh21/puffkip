@@ -19,8 +19,9 @@ pub(crate) fn private(path: &Path) -> io::Result<()> {
         || m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o077 != 0
         || (m.len() == 0
-            && !path.to_string_lossy().ends_with("-journal")
-            && !path.to_string_lossy().ends_with("-wal"))
+            && !["-journal", "-wal", "-shm"]
+                .iter()
+                .any(|suffix| path.to_string_lossy().ends_with(suffix)))
     {
         return Err(io::Error::other("expected private nonempty database file"));
     }

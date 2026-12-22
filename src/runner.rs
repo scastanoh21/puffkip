@@ -125,7 +125,12 @@ impl Running {
             // SAFETY: wait4 targets only the exact spawned child pid with valid pointers.
             let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
             // SAFETY: status and usage are valid writable pointers for wait4.
-            let waited = unsafe { libc::wait4(pid, &mut raw_status, 0, &mut usage) };
+            let waited = unsafe { libc::wait4(pid, &mut raw_status, libc::WUNTRACED, &mut usage) };
+            if waited == pid && libc::WIFSTOPPED(raw_status) {
+                self.foreground
+                    .child_stopped(libc::WSTOPSIG(raw_status), pid);
+                continue;
+            }
             if waited == pid {
                 break (ExitStatus::from_raw(raw_status), usage);
             }
@@ -142,6 +147,13 @@ impl Running {
         self.status = Some(code);
         self.peak_bytes = platform_rss_unit().and_then(|unit| rss_to_bytes(usage.ru_maxrss, unit));
         self.child = None;
+        if let Some(target) = FORWARD_TARGET
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
+            target.main_exited = true;
+        }
         self.foreground.restore();
         Ok(code)
     }
@@ -478,6 +490,10 @@ struct SignalForward {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ForwardTarget {
     leader: Identity,
+    /// The main child was reaped and only its process group may remain.
+    main_exited: bool,
+    /// A signal already reached that remaining group.
+    group_signalled: bool,
 }
 
 impl SignalForward {
@@ -510,7 +526,11 @@ impl SignalForward {
             let mut target = FORWARD_TARGET
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            *target = Some(ForwardTarget { leader });
+            *target = Some(ForwardTarget {
+                leader,
+                main_exited: false,
+                group_signalled: false,
+            });
         }
         SIGNAL_WRITE_FD.store(write_fd, Ordering::Release);
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -558,23 +578,42 @@ impl Drop for SignalForward {
 }
 
 fn deliver_forwarded(signal: libc::c_int) {
-    let guard = FORWARD_TARGET
+    let mut guard = FORWARD_TARGET
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let Some(target) = guard.as_ref() else {
+    let Some(target) = guard.as_mut() else {
         return;
     };
-    if !owns_group(target) {
-        return;
-    }
     let Ok(pgid) = i32::try_from(target.leader.group) else {
         return;
     };
     if pgid <= 0 {
         return;
     }
-    // SAFETY: the negative pid targets a group whose live leader identity was verified.
-    unsafe { libc::kill(-pgid, signal) };
+    if owns_group(target) {
+        // SAFETY: the negative pid targets a group whose live leader identity was verified.
+        unsafe { libc::kill(-pgid, signal) };
+        return;
+    }
+    if !target.main_exited {
+        return;
+    }
+    // The build finished but a helper it left behind keeps the group alive.
+    // Ask that group once. A repeated request, or nothing left to ask, ends
+    // the wrapper. The daemon then releases the reservation only after it
+    // verifies that the group is gone.
+    if !target.group_signalled && matches!(identity::group_alive(&target.leader), Ok(true)) {
+        target.group_signalled = true;
+        // SAFETY: the group still holds members started after our own leader,
+        // so its id cannot have been reused.
+        unsafe { libc::kill(-pgid, signal) };
+        return;
+    }
+    // SAFETY: restores the default action and signals only this process.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::kill(libc::getpid(), signal);
+    }
 }
 
 fn owns_group(target: &ForwardTarget) -> bool {
@@ -617,6 +656,14 @@ impl Foreground {
         }
         // SAFETY: getpgrp has no preconditions.
         let own = unsafe { libc::getpgrp() };
+        if shares_pipeline(own) {
+            return Self::inactive();
+        }
+        Self::take(child, own)
+    }
+
+    /// Hand the terminal to `child` when our own group currently holds it.
+    fn take(child: libc::pid_t, own: libc::pid_t) -> Self {
         let mut chosen = None;
         for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
             // SAFETY: tcgetpgrp only reads terminal state for the given fd.
@@ -640,6 +687,33 @@ impl Foreground {
         }
     }
 
+    /// React to a child stopped by the terminal. Any other stop is somebody
+    /// else's decision and only that party may resume it.
+    fn child_stopped(&mut self, signal: libc::c_int, child: libc::pid_t) {
+        if !matches!(signal, libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU) {
+            return;
+        }
+        // SAFETY: getpgrp has no preconditions.
+        let own = unsafe { libc::getpgrp() };
+        let resume = || {
+            // SAFETY: child is our unreaped stopped child and leads its group.
+            unsafe { libc::kill(-child, libc::SIGCONT) };
+        };
+        if signal != libc::SIGTSTP && !self.active {
+            // A pipeline member that does need the terminal gets it on demand.
+            *self = Self::take(child, own);
+            if self.active {
+                return resume();
+            }
+        }
+        self.restore();
+        let suspended = suspend_own_group();
+        if suspended || signal == libc::SIGTSTP {
+            *self = Self::take(child, own);
+            resume();
+        }
+    }
+
     fn restore(&mut self) {
         if !self.active {
             return;
@@ -657,6 +731,68 @@ impl Drop for Foreground {
     fn drop(&mut self) {
         self.restore();
     }
+}
+
+static CONTINUED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn note_continued(_: libc::c_int) {
+    CONTINUED.store(true, Ordering::Release);
+}
+
+/// Stop our whole job as Ctrl-Z would, so the shell regains its prompt.
+/// Returns after the shell resumes it, or false when no shell stopped it.
+fn suspend_own_group() -> bool {
+    CONTINUED.store(false, Ordering::Release);
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    let handler: extern "C" fn(libc::c_int) = note_continued;
+    action.sa_sigaction = handler as *const () as libc::sighandler_t;
+    action.sa_flags = libc::SA_RESTART;
+    let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: both actions are initialized and the handler only stores a flag.
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(libc::SIGCONT, &action, &mut previous) != 0 {
+            return false;
+        }
+        libc::kill(0, libc::SIGTSTP);
+    }
+    // The stop freezes this loop. An orphaned group ignores it and times out.
+    let mut resumed = false;
+    for _ in 0..20 {
+        resumed = CONTINUED.load(Ordering::Acquire);
+        if resumed {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // SAFETY: restores the action saved above.
+    unsafe { libc::sigaction(libc::SIGCONT, &previous, std::ptr::null_mut()) };
+    resumed
+}
+
+/// Report whether our output feeds another live member of the same job.
+/// Such a member, for example a pager, may read the terminal itself.
+fn shares_pipeline(own: libc::pid_t) -> bool {
+    // SAFETY: isatty only inspects the descriptor.
+    if unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1 {
+        return false;
+    }
+    let Ok(members) = u32::try_from(own)
+        .map_err(|_| io::Error::other("invalid process group"))
+        .and_then(identity::group_members)
+    else {
+        return false;
+    };
+    // Shell scripts and package managers above us only wait for the result.
+    let mut lineage = vec![std::process::id()];
+    while lineage.len() < 64 {
+        let current = lineage[lineage.len() - 1];
+        match identity::inspect(current) {
+            Ok(Some(process)) if process.parent > 1 => lineage.push(process.parent),
+            _ => break,
+        }
+    }
+    members.iter().any(|pid| !lineage.contains(pid))
 }
 
 fn set_terminal_foreground(fd: RawFd, pgid: libc::pid_t) -> io::Result<()> {
@@ -797,6 +933,8 @@ mod tests {
         };
         let target = ForwardTarget {
             leader: leader.clone(),
+            main_exited: false,
+            group_signalled: false,
         };
         assert!(target_matches(&target, Some(leader.clone())));
 

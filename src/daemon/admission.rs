@@ -11,7 +11,9 @@ impl Queue {
             .remaining(self.now(), *self.keys.get(&ticket)?)
     }
     pub(super) fn eligible(&self, j: &crate::protocol::Job) -> bool {
-        j.phase == Phase::Queued && self.cooling(j.ticket).is_none()
+        j.phase == Phase::Queued
+            && !self.unanswered.contains(&j.ticket)
+            && self.cooling(j.ticket).is_none()
     }
     pub(super) fn preview(&self, bytes: u64, key: Option<crate::prevention::Key>) -> Decision {
         let mut d = self.decision(bytes, u64::MAX);
@@ -37,18 +39,22 @@ impl Queue {
             .find_map(|s| s.strip_prefix("cpu_bp=")?.parse().ok())
     }
     pub(super) fn update_cpu(&mut self, now: u64) {
-        let recent_peak = self
-            .hints
+        // A second slot helps when any waiting reservation fits. One large
+        // or unrelated request must not close it for the others.
+        let smallest_waiting = self
+            .state
+            .jobs
             .iter()
-            .find(|(i, h)| !h.unclassified && self.state.jobs[**i].phase == Phase::Queued)
-            .and_then(|(_, h)| self.book.recent_peak(h.work));
+            .filter(|j| self.eligible(j))
+            .map(|j| j.bytes)
+            .min();
         self.elastic.update(
             now,
             &self.config,
             self.reading.sample,
             self.cpu_bp(),
             self.margin,
-            recent_peak,
+            smallest_waiting,
         );
         self.protection.pressure(
             now,
@@ -190,15 +196,18 @@ impl Queue {
         {
             return None;
         }
+        let idle = self.idle_pass();
         let mut previous = head.ticket;
         let candidates = waiting
             .map(|(i, j)| (i, j.ticket, j.bytes))
             .chain(preview.map(|bytes| (usize::MAX, u64::MAX, bytes)));
         for (i, ticket, bytes) in candidates.take(8) {
-            if self.overtakes.get(&previous).copied().unwrap_or(0) >= self.config.max_bypasses {
+            if !idle
+                && self.overtakes.get(&previous).copied().unwrap_or(0) >= self.config.max_bypasses
+            {
                 return None;
             }
-            if bytes <= self.config.backfill_mib << 20
+            if (idle || bytes <= self.config.backfill_mib << 20)
                 && self.raw(bytes, ticket, head.ticket, true).outcome == Outcome::Grant
             {
                 return Some(i);
@@ -296,6 +305,7 @@ mod tests {
             state: State::open(dir).unwrap(),
             streams: Default::default(),
             issued: Default::default(),
+            unanswered: Default::default(),
             incoming: Default::default(),
             frames: Default::default(),
             finishing: Default::default(),
@@ -510,5 +520,116 @@ mod tests {
         let decision = q.raw(5 * GIB, 1, 1, false);
         assert_eq!(decision.outcome, Outcome::Reject);
         assert!(decision.reasons.contains(&Reason::Impossible));
+    }
+
+    /// Replace the fixture jobs and leave the host idle past the grace period.
+    fn idle_queue(dir: &Path, mib: &[u64]) -> Queue {
+        let mut q = queue(dir);
+        for i in 0..q.state.jobs.len() {
+            q.state.transition(i, Phase::Cancelled).unwrap();
+        }
+        for bytes in mib {
+            q.state
+                .enqueue(format!("idle-{bytes}"), bytes << 20)
+                .unwrap();
+        }
+        q.margin = 2048 << 20;
+        q.start = Instant::now() - Duration::from_secs(5);
+        q.reading.sample = Some(policy::Sample {
+            measured_ms: 5_000,
+            total: 16_384 << 20,
+            available: (2048 + 5000) << 20,
+            ancestor_free: None,
+            pressure_closed: false,
+        });
+        q.turns.idle(1_000, false);
+        q
+    }
+    fn mib_of(q: &Queue, picked: Option<usize>) -> Option<u64> {
+        picked.map(|i| q.state.jobs[i].bytes >> 20)
+    }
+    #[test]
+    fn an_idle_host_runs_what_fits_behind_a_blocked_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = idle_queue(dir.path(), &[5659, 3000, 2560]);
+        let fair = crate::adaptive::Fairness::default();
+        // 3000 MiB is over the 256 MiB backfill size, which only applies
+        // while something is running.
+        assert_eq!(mib_of(&q, q.backfill(None)), Some(3000));
+        assert_eq!(q.turn(fair).map(|t| t.1), Some(true));
+        // Spent passes do not leave the machine empty either.
+        let head = q.state.jobs[5].ticket;
+        q.overtakes.insert(head, 99);
+        assert_eq!(mib_of(&q, q.backfill(None)), Some(3000));
+        assert_eq!(mib_of(&q, q.turn(fair).map(|t| t.0)), Some(3000));
+        // The head still goes first as soon as it fits.
+        q.reading.sample.as_mut().unwrap().available = 9000 << 20;
+        assert_eq!(q.backfill(None), None);
+        assert_eq!(q.turn(fair), Some((5, false)));
+    }
+    #[test]
+    fn idle_pass_needs_the_grace_period_and_respects_every_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = idle_queue(dir.path(), &[5659, 3000]);
+        let fair = crate::adaptive::Fairness::default();
+        let blocked = |q: &Queue| q.backfill(None).is_none() && q.turn(fair).is_none();
+        assert!(!blocked(&q));
+        q.turns.idle(4_000, true);
+        assert!(blocked(&q));
+        q.turns.idle(4_500, false);
+        assert!(blocked(&q));
+        q.turns = Default::default();
+        q.turns.idle(1_000, false);
+        q.config.backfill_mib = 0;
+        assert!(blocked(&q));
+        q.config.backfill_mib = 256;
+        q.reading.sample.as_mut().unwrap().pressure_closed = true;
+        assert!(blocked(&q));
+        q.reading.sample.as_mut().unwrap().pressure_closed = false;
+        q.state.draining = true;
+        assert!(blocked(&q));
+    }
+    #[test]
+    fn an_impossible_request_does_not_hide_later_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        // 15000 MiB can never fit under 16384 minus the 2048 MiB margin.
+        let mut q = idle_queue(dir.path(), &[1000, 15_000, 1200]);
+        q.turns = Default::default();
+        let running = 5;
+        let fair = crate::adaptive::Fairness::default();
+        assert_eq!(mib_of(&q, q.turn(fair).map(|t| t.0)), Some(1000));
+        q.unanswered.insert(q.state.jobs[running].ticket);
+        // The impossible request is now the head and gets its own rejection.
+        assert_eq!(
+            q.decision(15_000 << 20, q.state.jobs[6].ticket).outcome,
+            Outcome::Reject
+        );
+        q.unanswered.clear();
+        // A blocked head and an impossible request, each from its own session.
+        for i in 5..8 {
+            let origin = crate::origin::Origin {
+                version: 1,
+                session: crate::origin::Field {
+                    value: Some(i.to_string().repeat(64)),
+                    source: crate::origin::Evidence::Declared,
+                    confidence: crate::origin::Confidence::Medium,
+                },
+                ..Default::default()
+            };
+            q.state.attributions.insert(
+                q.state.jobs[i].ticket,
+                crate::integration::Attribution {
+                    source: crate::integration::Source::Shell,
+                    terminal: None,
+                    parent: None,
+                    workspace: None,
+                    degraded: false,
+                    origin: Some(Box::new(origin)),
+                },
+            );
+        }
+        q.state.jobs[running].bytes = 6000 << 20;
+        q.config.backfill_mib = 2560;
+        assert_eq!(mib_of(&q, q.turn(fair).map(|t| t.0)), Some(1200));
     }
 }

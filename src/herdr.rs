@@ -1653,8 +1653,8 @@ mod tests {
         assert_eq!(
             detailed["coverage"],
             serde_json::json!({
-                "inherited": {"covered": 0, "total": 13, "status": "missing"},
-                "effective": {"covered": 13, "total": 13, "status": "covered"},
+                "inherited": {"covered": 0, "total": shims::MANAGED.len(), "status": "missing"},
+                "effective": {"covered": shims::MANAGED.len(), "total": shims::MANAGED.len(), "status": "covered"},
             })
         );
 
@@ -1702,7 +1702,7 @@ mod tests {
         assert_eq!(detailed["effective"], serde_json::json!(shims::STANDARD));
         assert_eq!(
             detailed["coverage"]["inherited"],
-            serde_json::json!({"covered": 13, "total": 13, "status": "covered"})
+            serde_json::json!({"covered": shims::MANAGED.len(), "total": shims::MANAGED.len(), "status": "covered"})
         );
     }
 }

@@ -382,6 +382,14 @@ impl State {
             eprintln!("puffkip: external history unavailable");
         }
     }
+    /// Mark a change of version or policy for later comparison.
+    pub(crate) fn record_epoch(&self, policy: &serde_json::Value) {
+        if let Ok(c) = self.conn()
+            && crate::trend::mark(c, crate::brand::VERSION, policy).is_err()
+        {
+            eprintln!("puffkip: policy history unavailable");
+        }
+    }
     pub fn save(&self) -> io::Result<()> {
         self.save_work(None, None)
     }

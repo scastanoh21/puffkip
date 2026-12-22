@@ -1494,6 +1494,7 @@ const DIRECT_NODE_ACTION: [&str; 2] = [
 ];
 
 const WRAPPER_ACTION: &str = "JS runtime wrapper build observed outside Standard shims. Launch new agents with puffkip agent or puffkip herdr run and enable standard shims, or wrap the build explicitly with puffkip run.";
+const ESCAPE_ACTION: &str = "The agent started with the shims first, but this build did not go through them. Look for a command, profile or project instruction that puts another directory such as an nvm version ahead, and prepend the directory from puffkip shims path there too, or wrap the build with puffkip run.";
 const UNATTRIBUTED_ACTION: &str = "External build has no observed agent ancestor. Start agent sessions with puffkip agent or puffkip herdr run so children inherit verified PATH coverage, or wrap the build with puffkip run.";
 const SCAN_ACTION: &str = "Process scan is incomplete; some builds may be outside observed coverage. Rerun puffkip doctor, let existing work finish, and wrap new builds with puffkip run.";
 
@@ -1529,9 +1530,17 @@ fn coverage_context_action(agent: &str, herdr: &str, counts: &CoverageCounts) ->
     action
 }
 
-fn agent_remediation(agent: &str, path: &str, direct: bool, wrapper: bool) -> String {
+fn agent_remediation(
+    agent: &str,
+    path: &str,
+    direct: bool,
+    wrapper: bool,
+    escaped: bool,
+) -> String {
     let mut action = if is_path_gap(path) {
         path_gap_action(agent, path)
+    } else if escaped {
+        ESCAPE_ACTION.to_owned()
     } else {
         format!(
             "No path gap observed for {agent}; keep starting new sessions with puffkip agent -- {agent} or puffkip herdr run -- {agent}."
@@ -1560,6 +1569,9 @@ fn analyze(
     let mut uncertain = 0usize;
     let mut lost = BTreeSet::new();
     let mut tree_gaps: BTreeMap<(u32, &'static str), (bool, bool)> = BTreeMap::new();
+    // Build trees outside the queue under an agent that did start covered,
+    // and whether the build's own PATH had lost the shims.
+    let mut escaped: BTreeMap<&'static str, BTreeMap<u32, bool>> = BTreeMap::new();
     // Covered and measured tool slots per agent context, and per-tool states
     // across every observed agent process.
     let mut tool_ratios: BTreeMap<(&'static str, &'static str), (usize, usize)> = BTreeMap::new();
@@ -1628,6 +1640,15 @@ fn analyze(
             {
                 lost.insert(pid);
             }
+            if let Some(agent) = agent_pid.and_then(|pid| rows.get(&pid))
+                && agent.path == "covered"
+            {
+                *escaped
+                    .entry(owner)
+                    .or_default()
+                    .entry(top.id.pid)
+                    .or_default() |= matches!(p.path, "missing" | "broken");
+            }
             // Prefer a verified ancestry chain. A known launcher label can
             // fill a gap, but never override an observed ancestor.
             if owner == "unknown" {
@@ -1647,6 +1668,11 @@ fn analyze(
             gap.1 |= profile.wrapper;
         }
     }
+    // Node entries and runtime wrappers already have a more precise gap.
+    for (agent, trees) in &mut escaped {
+        trees.retain(|pid, _| tree_gaps.get(&(*pid, *agent)) == Some(&(false, false)));
+    }
+    escaped.retain(|_, trees| !trees.is_empty());
     partial |= builds.len() > 64 || agents.len() > 64;
     let count = if partial && builds.is_empty() {
         "unknown".to_owned()
@@ -1777,6 +1803,10 @@ fn analyze(
         if wrapper > 0 {
             names.push("runtime_wrapper");
         }
+        let escapes = escaped.get(agent);
+        if escapes.is_some() {
+            names.push("covered_agent");
+        }
         let gaps = if names.is_empty() {
             "none".to_owned()
         } else {
@@ -1788,7 +1818,13 @@ fn analyze(
             coverage.herdr,
             coverage.processes,
             gaps,
-            agent_remediation(agent, coverage.path, direct > 0, wrapper > 0)
+            agent_remediation(
+                agent,
+                coverage.path,
+                direct > 0,
+                wrapper > 0,
+                escapes.is_some()
+            )
         ));
         if has_path_gap {
             gap_lines += 1;
@@ -1797,6 +1833,14 @@ fn analyze(
                 coverage.path,
                 coverage.herdr,
                 path_gap_action(agent, coverage.path)
+            ));
+        }
+        if let Some(trees) = escapes {
+            gap_lines += 1;
+            let reordered = trees.values().filter(|lost| **lost).count();
+            out.push(format!(
+                "coverage_gap=covered_agent agent={agent} trees={} path_changed={reordered} action={ESCAPE_ACTION}",
+                trees.len()
             ));
         }
         if direct > 0 {
@@ -2247,7 +2291,7 @@ mod tests {
             (&["npm", "run", "test"], Vitest, false, true),
             (&["yarn", "build"], Build, false, true),
             (&["yarn", "dlx", "vitest", "--run"], Vitest, false, true),
-            (&["pnpm", "dlx", "tsc", "-b"], Tsc, false, true),
+            (&["pnpm", "dlx", "tsc", "-b"], Tsc, false, false),
             (
                 &["pnpm", "exec", "tsx", "scripts/build.ts"],
                 Build,
@@ -2680,17 +2724,49 @@ mod tests {
                 Some(tool_build(Profile::Tsc)),
             ),
         ];
+        // A covered agent whose build still ran outside the queue is a gap.
         let lines = summarize(clean, &[], false);
         assert!(lines.contains(&"external_builds=1".to_owned()));
-        assert!(lines.contains(&"coverage_gap=none".to_owned()));
         assert!(lines.iter().any(|line| {
             line.starts_with(
-                "agent_action=claude path=covered herdr=yes processes=1 gaps=none action=",
+                "coverage_gap=covered_agent agent=claude trees=1 path_changed=0 action=",
+            )
+        }));
+        assert!(lines.iter().any(|line| {
+            line.starts_with(
+                "agent_action=claude path=covered herdr=yes processes=1 gaps=covered_agent action=The agent started",
             )
         }));
         assert!(lines.contains(
-            &"coverage_summary=agents=1 covered=1 missing=0 broken=0 unknown=0 direct_node=0 runtime_wrapper=0 unattributed=0 gap_lines=0".to_owned()
+            &"coverage_summary=agents=1 covered=1 missing=0 broken=0 unknown=0 direct_node=0 runtime_wrapper=0 unattributed=0 gap_lines=1".to_owned()
         ));
+        // Without a build, the same agent has no gap.
+        let idle = vec![synthetic_row(
+            10,
+            1,
+            1,
+            Some("claude"),
+            "covered",
+            "yes",
+            None,
+        )];
+        assert!(summarize(idle, &[], false).contains(&"coverage_gap=none".to_owned()));
+        // A build whose own PATH lost the shims says so.
+        let moved = vec![
+            synthetic_row(10, 1, 1, Some("codex"), "covered", "no", None),
+            synthetic_row(
+                11,
+                10,
+                2,
+                None,
+                "missing",
+                "unknown",
+                Some(tool_build(Profile::Tsc)),
+            ),
+        ];
+        assert!(summarize(moved, &[], false).iter().any(|line| {
+            line.starts_with("coverage_gap=covered_agent agent=codex trees=1 path_changed=1 ")
+        }));
 
         let managed_root = Identity {
             pid: 2,

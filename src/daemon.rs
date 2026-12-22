@@ -52,6 +52,8 @@ struct Queue {
     margin: u64,
     start: Instant,
     issued: BTreeMap<usize, Instant>,
+    /// Queued jobs whose client has not answered an offer in time.
+    unanswered: std::collections::BTreeSet<u64>,
     finishing: BTreeMap<usize, (Instant, Request)>,
 }
 
@@ -199,7 +201,7 @@ impl Queue {
                 let changed = matches!(command, crate::prevention::Command::Set { yes: true, .. });
                 match self.protection.control(command, self.now()) {
                     Ok(v) => {
-                        if changed { self.generation += 1; }
+                        if changed { self.generation += 1; self.record_epoch(); }
                         Reply::Read(v)
                     }
                     Err(e) => Reply::Error(e.to_string()),
@@ -214,7 +216,7 @@ impl Queue {
                 match self.book.control(command) {
                     Err(e) => Reply::Error(e.to_string()),
                     Ok(v) => {
-                        if changed { self.generation += 1; }
+                        if changed { self.generation += 1; self.record_epoch(); }
                         if invalidate {
                             self.measurements.clear();
                             self.ignore_before = self.state.jobs.len();
@@ -472,15 +474,10 @@ impl Queue {
                 available: self.reading.sample.map(|s| s.available),
             },
             Request::Plan { bytes,hint,key } => Reply::Plan(self.explain(self.preview(self.book.bytes(bytes,hint),key),u64::MAX)),
-            Request::Why { id } => jobs
-                .iter()
-                .position(|j| j.id == id)
+            Request::Why { id } => named(jobs, &id)
                 .map_or_else(|| Reply::Error("unknown request".into()), |i| self.view(i)),
             Request::Cancel { id } => {
-                if let Some(i) = jobs
-                    .iter()
-                    .position(|j| j.id == id && j.phase == Phase::Queued)
-                {
+                if let Some(i) = named(jobs, &id).filter(|i| jobs[*i].phase == Phase::Queued) {
                     self.state.cancel(i,"requested")?;
                     if let Some(mut waiter) = self.streams.remove(&i) {
                         respond(&mut waiter, &self.state.host, self.view(i));
@@ -525,6 +522,47 @@ impl Queue {
         };
         respond(&mut socket, &self.state.host, reply);
         Ok(())
+    }
+
+    /// Read the answer to an offer. Partial frames survive until a later call.
+    fn answer(&mut self, i: usize, socket: &mut UnixStream, deadline: Instant) -> Answer {
+        let job = &self.state.jobs[i];
+        let frame = self.frames.entry(i).or_default();
+        let answer = loop {
+            let read = socket.set_nonblocking(true).and_then(|()| {
+                let read = frame.poll::<Request>(socket);
+                socket.set_nonblocking(false).and(read)
+            });
+            match read {
+                Ok(None) => match ipc::readable(socket, deadline) {
+                    Ok(true) => continue,
+                    Ok(false) => return Answer::Pending,
+                    Err(_) => break Answer::Lost,
+                },
+                Ok(Some(Request::Confirm { id, ticket }))
+                    if id == job.id && ticket == job.ticket =>
+                {
+                    break Answer::Confirmed;
+                }
+                _ => break Answer::Lost,
+            }
+        };
+        self.frames.remove(&i);
+        if matches!(answer, Answer::Confirmed) && !ipc::connected(socket).unwrap_or(false) {
+            return Answer::Lost;
+        }
+        answer
+    }
+
+    /// Keep a confirmed job in its place when it cannot start right now.
+    fn requeue(&mut self, i: usize, mut socket: UnixStream) -> io::Result<()> {
+        let job = self.annotated(&self.state.jobs[i]);
+        if respond(&mut socket, &self.state.host, Reply::Queued(job)) {
+            self.streams.insert(i, socket);
+            Ok(())
+        } else {
+            self.state.cancel(i, "disconnected")
+        }
     }
 
     fn reconcile(&mut self) -> io::Result<()> {
@@ -575,8 +613,20 @@ impl Queue {
                 .any(|i| self.state.jobs[*i].ticket == *t)
         });
         self.hints.retain(|i, _| self.streams.contains_key(i));
+        self.unanswered.retain(|t| {
+            self.streams
+                .keys()
+                .any(|i| self.state.jobs[*i].ticket == *t)
+        });
         self.measurements
             .retain(|i, _| self.streams.contains_key(i));
+        let now = self.now();
+        let busy = self
+            .state
+            .jobs
+            .iter()
+            .any(|j| matches!(j.phase, Phase::Running | Phase::Uncertain));
+        self.turns.idle(now, busy);
         let mut head = None;
         for i in self.streams.keys().copied().collect::<Vec<_>>() {
             let stream = &self.streams[&i];
@@ -600,9 +650,10 @@ impl Queue {
                 let finish = if let Some((_, request)) = pending {
                     Some(request)
                 } else {
-                    socket.set_nonblocking(true)?;
-                    let read = self.frames.entry(i).or_default().poll::<Request>(socket);
-                    socket.set_nonblocking(false)?;
+                    let read = socket.set_nonblocking(true).and_then(|()| {
+                        let read = self.frames.entry(i).or_default().poll::<Request>(socket);
+                        socket.set_nonblocking(false).and(read)
+                    });
                     match read {
                         Ok(None) => continue,
                         result => {
@@ -620,7 +671,9 @@ impl Queue {
                     scope_unit,
                 }) = finish.as_ref()
                 {
-                    let leader = identity::inspect(*pid).ok().flatten();
+                    let peer = ipc::authenticate(socket).ok();
+                    let leader =
+                        peer.and_then(|peer| identity::gated_child(peer, *pid).ok().flatten());
                     if *id == job.id
                         && *ticket == job.ticket
                         && !self.state.launches.contains_key(ticket)
@@ -629,9 +682,8 @@ impl Queue {
                             .get(&i)
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
                         && let Some(leader) = leader
-                        && leader.group == *pid
-                        && Some(leader.parent) == ipc::authenticate(socket).ok()
                     {
+                        let host_pid = leader.pid;
                         if self.book.enabled()
                             && i >= self.ignore_before
                             && !*external
@@ -650,7 +702,7 @@ impl Queue {
                                 external: *external,
                                 scoped: *scoped,
                                 scope_path: scope_unit.as_deref().filter(|_| *scoped).and_then(
-                                    |unit| crate::scope::verified_path(*pid, unit, job.bytes),
+                                    |unit| crate::scope::verified_path(host_pid, unit, job.bytes),
                                 ),
                                 identity_verified: false,
                                 quarantine_until_ms: None,
@@ -790,8 +842,28 @@ impl Queue {
                 self.issued.remove(&i);
                 self.observations.remove(&i);
             } else if !ipc::connected(stream).unwrap_or(false) {
+                self.unanswered.remove(&job.ticket);
                 self.state.cancel(i, "disconnected")?;
                 self.streams.remove(&i);
+                self.frames.remove(&i);
+            } else if self.unanswered.contains(&job.ticket) {
+                // The offer lapsed while the client was stalled, often by swap.
+                // Its late answer returns the job to its place in the queue.
+                let ticket = job.ticket;
+                let mut socket = self.streams.remove(&i).expect("live waiter");
+                match self.answer(i, &mut socket, Instant::now()) {
+                    Answer::Pending => {
+                        self.streams.insert(i, socket);
+                    }
+                    Answer::Confirmed => {
+                        self.unanswered.remove(&ticket);
+                        self.requeue(i, socket)?;
+                    }
+                    Answer::Lost => {
+                        self.unanswered.remove(&ticket);
+                        self.state.cancel(i, "offer_failed")?;
+                    }
+                }
             } else if head.is_none() {
                 head = Some(i);
             }
@@ -803,7 +875,9 @@ impl Queue {
         let mut blockers = Vec::new();
         for &idx in self.streams.keys() {
             let j = &self.state.jobs[idx];
-            if j.phase == Phase::Queued && !self.eligible(j) {
+            if self.unanswered.contains(&j.ticket) {
+                blockers.push((j.ticket, "queue"));
+            } else if j.phase == Phase::Queued && !self.eligible(j) {
                 blockers.push((j.ticket, "cooldown"));
             }
         }
@@ -859,22 +933,31 @@ impl Queue {
             );
             return Ok(());
         }
-        let failed = !respond(&mut socket, &self.state.host, Reply::Offer(job.clone()))
-            || !matches!(ipc::receive_with_deadline::<Request>(&mut socket,Instant::now()+Duration::from_millis(500)),Ok(Request::Confirm{id,ticket}) if id==job.id && ticket==job.ticket)
-            || !ipc::connected(&socket).unwrap_or(false);
-        if failed
-            // The synchronous offer fixes ordering. Recheck all resource gates
-            // without cancelling an offered job if an age boundary elapsed.
-            || (if self.config.fairness.is_some() {
-                self.raw(job.bytes,job.ticket,job.ticket,false)
-            } else {
-                self.decision(job.bytes,job.ticket)
-            }).outcome != Outcome::Grant
-        {
-            self.state
-                .cancel(i, if failed { "offer_failed" } else { "recheck" })?;
-            respond(&mut socket, &self.state.host, self.view(i));
+        if !respond(&mut socket, &self.state.host, Reply::Offer(job.clone())) {
+            self.state.cancel(i, "offer_failed")?;
             return Ok(());
+        }
+        match self.answer(i, &mut socket, Instant::now() + Duration::from_millis(500)) {
+            Answer::Confirmed => (),
+            Answer::Pending => {
+                self.unanswered.insert(job.ticket);
+                self.streams.insert(i, socket);
+                return Ok(());
+            }
+            Answer::Lost => {
+                self.state.cancel(i, "offer_failed")?;
+                return Ok(());
+            }
+        }
+        // The synchronous offer fixes ordering. Recheck all resource gates
+        // without withdrawing the offer if only an age boundary elapsed.
+        let recheck = if self.config.fairness.is_some() {
+            self.raw(job.bytes, job.ticket, job.ticket, false)
+        } else {
+            self.decision(job.bytes, job.ticket)
+        };
+        if recheck.outcome != Outcome::Grant {
+            return self.requeue(i, socket);
         }
         self.state.transition(i, Phase::Running)?;
         self.record_grant(i);
@@ -901,13 +984,32 @@ impl Queue {
             let (socket, _) = match listener.accept() {
                 Ok(pair) => pair,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // The peer can leave between the handshake and accept.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue;
+                }
+                // Running jobs matter more than new peers. Retry next tick.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                    ) =>
+                {
+                    break;
+                }
                 Err(e) => return Err(e),
             };
             let Ok(pid) = ipc::authenticate(&socket) else {
                 continue;
             };
-            socket.set_nonblocking(true)?;
+            if socket.set_nonblocking(true).is_err() {
+                continue;
+            }
             self.incoming.push(Peer {
                 socket,
                 pid,
@@ -927,9 +1029,16 @@ impl Queue {
             match peer.frame.poll::<Request>(&peer.socket) {
                 Ok(None) => self.incoming.push(peer),
                 Ok(Some(request)) => {
-                    peer.socket.set_nonblocking(false)?;
-                    peer.socket
-                        .set_write_timeout(Some(Duration::from_millis(250)))?;
+                    // macOS reports EINVAL here once the peer has closed.
+                    // Only storage errors from handle may stop the service.
+                    if peer.socket.set_nonblocking(false).is_err()
+                        || peer
+                            .socket
+                            .set_write_timeout(Some(Duration::from_millis(250)))
+                            .is_err()
+                    {
+                        continue;
+                    }
                     self.handle(peer.socket, peer.pid, request)?;
                 }
                 Err(_) => continue,
@@ -937,6 +1046,20 @@ impl Queue {
         }
         Ok(())
     }
+}
+
+/// Find a job by request ID, or by ticket when no request has that ID.
+fn named(jobs: &[crate::protocol::Job], name: &str) -> Option<usize> {
+    jobs.iter().position(|j| j.id == name).or_else(|| {
+        let ticket: u64 = name.parse().ok()?;
+        jobs.iter().position(|j| j.ticket == ticket)
+    })
+}
+
+enum Answer {
+    Confirmed,
+    Pending,
+    Lost,
 }
 
 enum Nested {
@@ -1047,6 +1170,7 @@ fn serve_inner(
         state,
         streams: BTreeMap::new(),
         issued: BTreeMap::new(),
+        unanswered: Default::default(),
         incoming: Default::default(),
         frames: Default::default(),
         finishing: Default::default(),
@@ -1056,6 +1180,7 @@ fn serve_inner(
     };
     queue.update_cpu(0);
     queue.reconcile()?;
+    queue.record_epoch();
     // Clients resolve project and origin salts before submitting. Socket
     // readiness must imply SQLite migration and recovery have completed.
     let listener = UnixListener::bind(dir.join("socket"))?;
@@ -1150,6 +1275,7 @@ mod tests {
             state,
             streams: BTreeMap::from([(index, server)]),
             issued: BTreeMap::from([(index, Instant::now() - Duration::from_secs(11))]),
+            unanswered: Default::default(),
             incoming: Default::default(),
             frames: Default::default(),
             finishing: Default::default(),

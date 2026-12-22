@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target/debug/puffkip"
 STANDARD = ["pnpm", "cargo", "tsc", "vite", "vitest", "docker", "docker-compose"]
 EXTENDED = [*STANDARD, "node", "rustc"]
-POLYGLOT = ["npm", "yarn", "bun", "go"]
+POLYGLOT = ["npm", "yarn", "bun", "go", "npx"]
+STANDARD_LINKS = [*STANDARD, "npx"]
 MANAGED = [*EXTENDED, *POLYGLOT]
 PERF_REPS = 10
 BASH = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
@@ -185,7 +186,7 @@ def test_profiles_and_shell(home):
         cli(home, env, "shims", "enable", "standard", "--shell", "bash", "--yes"),
         "shims enable standard",
     )
-    assert_profile(shims, STANDARD)
+    assert_profile(shims, STANDARD_LINKS)
     assert rc.read_text().startswith(original_rc)
     assert rc.read_text() != original_rc
     paths = path_after_rc(home, env, cwd=project)
@@ -257,7 +258,7 @@ def test_profiles_and_shell(home):
         cli(home, env, "shims", "enable", "standard", "--shell", "bash", "--yes"),
         "shims transition back to standard",
     )
-    assert_profile(shims, STANDARD)
+    assert_profile(shims, STANDARD_LINKS)
     assert resolved_after_rc(home, env, "cargo", cwd=project) == shims / "cargo"
     for tool in ("node", "rustc", *POLYGLOT):
         assert resolved_after_rc(home, env, tool, cwd=project) == mise / tool
@@ -282,7 +283,7 @@ def test_profiles_and_shell(home):
         cli(home, env, "shims", "enable", "standard", "--shell", "bash", "--yes"),
         "re-enable after disable",
     )
-    assert_profile(shims, STANDARD)
+    assert_profile(shims, STANDARD_LINKS)
     assert resolved_after_rc(home, env, "cargo", cwd=project) == shims / "cargo"
     expect_ok(cli(home, env, "shims", "disable", "--yes"), "final disable")
     assert_no_managed(shims)
@@ -305,7 +306,7 @@ def test_default_profile(home):
         cli(home, env, "shims", "enable", "--shell", "bash", "--yes"),
         "shims enable with default profile",
     )
-    assert_profile(shims, STANDARD)
+    assert_profile(shims, STANDARD_LINKS)
     paths = path_after_rc(home, env, cwd=project)
     assert paths[0] == str(shims) and paths.count(str(shims)) == 1, paths
     assert resolved_after_rc(home, env, "cargo", cwd=project) == shims / "cargo"
@@ -454,7 +455,7 @@ def test_non_clobber_unrelated(home):
         cli(home, env, "shims", "enable", "standard", "--shell", "bash", "--yes"),
         "enable with unrelated foreign file",
     )
-    assert_profile(shims, STANDARD)
+    assert_profile(shims, STANDARD_LINKS)
     assert foreign.is_file() and not foreign.is_symlink()
     assert foreign.read_text() == "foreign unrelated shim\n"
     assert rc.read_text().startswith(original_rc)

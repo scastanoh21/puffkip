@@ -183,7 +183,7 @@ pub fn exchange_timeout(
         ));
     }
     let mut stream = UnixStream::connect(path)?;
-    authenticate(&stream)?;
+    authenticate_daemon(&stream)?;
     send_by_deadline(&mut stream, req, deadline)?;
     receive_with_deadline(&mut stream, deadline)
 }
@@ -323,6 +323,23 @@ pub fn authenticate(stream: &UnixStream) -> io::Result<u32> {
     }
 }
 
+/// Authenticate the daemon end of a client connection by user.
+///
+/// A client inside a Linux PID namespace, such as an agent sandbox, cannot see
+/// the daemon's process and the kernel reports PID 0. The user check is what
+/// protects the client, so that value is accepted here. The daemon itself
+/// still requires a visible PID for every client.
+pub fn authenticate_daemon(stream: &UnixStream) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::credentials(stream).map(|_| ())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        authenticate(stream).map(|_| ())
+    }
+}
+
 /// Report whether the peer end of `stream` is still connected.
 ///
 /// Uses a nonblocking one-byte `recv(..., MSG_PEEK | MSG_DONTWAIT)` so that no
@@ -373,7 +390,7 @@ fn peer_pid(pid: libc::pid_t) -> io::Result<u32> {
     if pid <= 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "peer did not report a valid process id",
+            "peer process is not visible from this PID namespace. Run Puffkip on the host that owns the queue",
         ));
     }
     Ok(pid as u32)
@@ -387,6 +404,11 @@ mod linux {
     use std::os::unix::net::UnixStream;
 
     pub fn authenticate(stream: &UnixStream) -> io::Result<u32> {
+        peer_pid(credentials(stream)?)
+    }
+
+    /// Verify the peer user and return its PID as this namespace sees it.
+    pub fn credentials(stream: &UnixStream) -> io::Result<libc::pid_t> {
         let fd = stream.as_raw_fd();
         let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
         let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -409,7 +431,7 @@ mod linux {
             ));
         }
         verify_peer_uid(credentials.uid)?;
-        peer_pid(credentials.pid)
+        Ok(credentials.pid)
     }
 }
 

@@ -184,25 +184,6 @@ impl Book {
     pub fn enabled(&self) -> bool {
         self.data.mode != Setting::Off
     }
-    pub(crate) fn recent_peak(&self, work: Work) -> Option<u64> {
-        if self.failed || !matches!(self.mode(), Setting::Apply | Setting::Reduce) {
-            return None;
-        }
-        let peaks: Vec<_> = self
-            .data
-            .history
-            .rows(work)
-            .iter()
-            .rev()
-            .take(8)
-            .filter(|s| reduction::is_trusted(s))
-            .filter_map(|s| s.peak_bytes)
-            .collect();
-        if peaks.len() < 3 {
-            return None;
-        }
-        peaks.into_iter().max().map(reduction::with_quarter_margin)
-    }
     pub fn capacity(&mut self, total: Option<u64>, margin: u64, slots: usize) {
         self.capacity = total.map(|total| (total, margin, slots));
     }
@@ -765,13 +746,13 @@ mod project_tests {
         for _ in 0..35 {
             observe_work(&mut b, 12, Work::Typecheck, 600, true);
         }
+        // The old peak still protects, but light trusted runs bring it down.
+        let faded = b.bytes(BASE, Some(hint_work(12, Work::Typecheck)));
+        assert!(((1024 << 20)..(6656 << 20)).contains(&faded), "{faded}");
         drop(b);
         let mut b = Book::open(dir.path()).unwrap();
         b.capacity(Some(16 << 30), 2 << 30, 4);
-        assert_eq!(
-            b.bytes(BASE, Some(hint_work(12, Work::Typecheck))),
-            6656 << 20
-        );
+        assert_eq!(b.bytes(BASE, Some(hint_work(12, Work::Typecheck))), faded);
         b.control(Command::Clear { yes: true }).unwrap();
         assert_eq!(
             b.bytes(BASE, Some(hint_work(12, Work::Typecheck))),

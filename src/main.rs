@@ -33,6 +33,7 @@ const FAMILIES: [(&str, &[&str]); 5] = [
             "doctor",
             "timeline",
             "performance",
+            "trend",
             "history",
             "stats",
             "incidents",
@@ -153,6 +154,13 @@ enum Action {
     Performance {
         #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u32).range(1..=720))]
         hours: u32,
+    },
+    /// Compare queue health by day, or by version and policy.
+    Trend {
+        #[arg(long,default_value_t=14,value_parser=clap::value_parser!(u32).range(1..=90))]
+        days: u32,
+        #[arg(long, value_enum, default_value = "day")]
+        by: puffkip::trend::By,
     },
     /// Inspect private origin evidence by ticket or preview the current context.
     Origin { ticket: Option<u64> },
@@ -330,6 +338,15 @@ fn run() -> io::Result<i32> {
                 for line in puffkip::performance::full_lines(&value) {
                     println!("{line}");
                 }
+            }
+            Ok(0)
+        }
+        Action::Trend { days, by } => {
+            let value = puffkip::trend::report(days, by)?;
+            if cli.json {
+                println!("{value}");
+            } else {
+                println!("{}", puffkip::trend::lines(&value).join("\n"));
             }
             Ok(0)
         }

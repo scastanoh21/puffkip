@@ -355,6 +355,27 @@ pub(super) fn executable(pid: c_int) -> Option<std::path::PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+/// Resident bytes of the smallest virtual machine owned by this user.
+pub(crate) fn smallest_virtual_machine() -> Option<u64> {
+    let (pids, _) = list_pids().ok()?;
+    pids.into_iter()
+        .filter(|pid| {
+            executable(*pid as c_int)
+                .as_deref()
+                .and_then(|path| path.file_name()?.to_str())
+                .is_some_and(is_virtual_machine)
+        })
+        .filter(|pid| owned(*pid))
+        .filter_map(|pid| Some(task_info(pid as c_int).ok()??.pti_resident_size))
+        .min()
+}
+
+fn is_virtual_machine(name: &str) -> bool {
+    name == "com.apple.Virtualization.VirtualMachine"
+        || name == "krunkit"
+        || name.starts_with("qemu-system-")
+}
+
 pub(super) fn scan(salt: Option<&[u8; 32]>) -> io::Result<(Vec<super::Process>, bool)> {
     let started = Instant::now();
     let (pids, mut partial) = list_pids()?;
@@ -384,6 +405,8 @@ pub(super) fn scan(salt: Option<&[u8; 32]>) -> io::Result<(Vec<super::Process>, 
         let bsd = match read_bsdinfo(pid_c) {
             Ok(Some(info)) => info,
             Ok(None) => continue,
+            // libproc refuses processes of other users, which are out of scope.
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => continue,
             Err(_) => {
                 partial = true;
                 continue;
@@ -496,6 +519,41 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     use super::*;
+
+    #[test]
+    fn other_users_and_zombies_are_out_of_scope_instead_of_missing() {
+        // launchd belongs to root and always exists.
+        assert_eq!(
+            read_bsdinfo(1).err().and_then(|e| e.raw_os_error()),
+            Some(libc::EPERM)
+        );
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while read_bsdinfo(child.id() as c_int).unwrap().is_some() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait().unwrap();
+        // The time budget can still cut a scan short on a loaded host.
+        let started = Instant::now();
+        let (rows, partial) = scan(None).unwrap();
+        assert!(!rows.is_empty());
+        println!(
+            "partial={partial} rows={} in {:?}",
+            rows.len(),
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn recognizes_virtual_machine_processes() {
+        assert!(is_virtual_machine(
+            "com.apple.Virtualization.VirtualMachine"
+        ));
+        assert!(is_virtual_machine("qemu-system-aarch64"));
+        assert!(!is_virtual_machine("com.docker.backend"));
+        let _ = smallest_virtual_machine();
+    }
 
     fn build_block(
         argc: i32,

@@ -2114,3 +2114,91 @@ fn trim_remaps_running_and_waiting_streams_by_ticket() {
         Reply::Error(_)
     ));
 }
+
+#[test]
+fn late_answers_keep_their_place_and_departing_peers_never_stop_the_host() {
+    let h = Host::new();
+    let mut one = h.submit(1);
+    assert!(matches!(reply(&mut one), Reply::Offer(j) if j.ticket == 1));
+    thread::sleep(Duration::from_millis(900));
+    // Peers that vanish at every stage while the answer is outstanding.
+    for i in 0..200 {
+        // A burst can fill the listen backlog, which macOS reports as refused.
+        let start = Instant::now();
+        let mut s = loop {
+            match UnixStream::connect(h.dir.path().join("socket")) {
+                Ok(s) => break s,
+                Err(e) => assert!(start.elapsed() < Duration::from_secs(5), "{e}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        if i % 2 == 0 {
+            ipc::send(&mut s, &Request::Status).unwrap();
+        }
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+    // Another job is served meanwhile.
+    let mut two = h.submit(2);
+    grant(&mut two, 2);
+    finish(&mut two, 2);
+    ipc::send(
+        &mut one,
+        &Request::Confirm {
+            id: "1".into(),
+            ticket: 1,
+        },
+    )
+    .unwrap();
+    assert!(matches!(reply(&mut one), Reply::Queued(j) if j.ticket == 1));
+    grant(&mut one, 1);
+    finish(&mut one, 1);
+}
+
+#[test]
+fn controls_accept_a_ticket_when_no_request_has_that_id() {
+    let h = Host::new();
+    let submit = |id: &str| {
+        let mut s = h.send(Request::Submit {
+            warn_duplicates: false,
+            key: None,
+            hint: None,
+            attribution: None,
+            id: id.into(),
+            bytes: 1 << 20,
+        });
+        assert!(matches!(reply(&mut s), Reply::Queued(_)));
+        s
+    };
+    let mut one = submit("first");
+    assert!(matches!(reply(&mut one), Reply::Offer(j) if j.ticket == 1));
+    ipc::send(
+        &mut one,
+        &Request::Confirm {
+            id: "first".into(),
+            ticket: 1,
+        },
+    )
+    .unwrap();
+    assert!(matches!(reply(&mut one), Reply::Permit(_)));
+    // Ticket 2 is called "3", and ticket 3 has a plain name.
+    let _two = submit("3");
+    let mut three = submit("third");
+    let why = |name: &str| {
+        let out = h.cli(&["why", name, "--json"]);
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(why("1")["result"]["Job"]["job"]["id"], "first");
+    // An exact request ID wins over a ticket.
+    assert_eq!(why("3")["result"]["Job"]["job"]["ticket"], 2);
+    assert!(h.cli(&["cancel", "2"]).status.success());
+    assert!(!h.cli(&["cancel", "1"]).status.success());
+    assert!(h.cli(&["cancel", "third"]).status.success());
+    assert!(matches!(reply(&mut three), Reply::Job { .. }));
+    assert_eq!(h.cli(&["wait", "2"]).status.code(), Some(1));
+    // Marks the version and policy of this host once.
+    let trend = h.cli(&["trend", "--by", "policy", "--json"]);
+    let value: serde_json::Value = serde_json::from_slice(&trend.stdout).unwrap();
+    assert_eq!(value["periods"].as_array().unwrap().len(), 1, "{value}");
+    assert_eq!(value["periods"][0]["jobs"], 3);
+    assert!(h.cli(&["trend"]).status.success());
+}

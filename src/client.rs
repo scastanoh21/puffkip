@@ -13,8 +13,9 @@ use clap::Subcommand;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,7 @@ pub enum ClientCommand {
     },
     /// Explain the state and decision history of one job.
     Why {
+        /// Request ID or ticket number.
         #[arg(value_parser = parse_job_id)]
         id: String,
     },
@@ -93,6 +95,7 @@ pub enum ClientCommand {
     Status(crate::views::Filters),
     /// Poll one job until it reaches a terminal phase.
     Wait {
+        /// Request ID or ticket number.
         #[arg(value_parser = parse_job_id)]
         id: String,
     },
@@ -102,6 +105,7 @@ pub enum ClientCommand {
     Resume,
     /// Request cancellation of one job.
     Cancel {
+        /// Request ID or ticket number.
         #[arg(value_parser = parse_job_id)]
         id: String,
     },
@@ -239,7 +243,7 @@ where
             let socket = socket_path()?;
             let response = single(&socket, Request::Why { id: id.clone() })?;
             if let Reply::Job { job, .. } = &response.result {
-                validate_job_identity(job, &id)?;
+                validate_named_job(job, &id)?;
             }
             print_response(&response, json)?;
             Ok(response_exit_code(&response.result))
@@ -331,11 +335,11 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
             work: crate::learning::Work::Build,
         });
     };
-    let script = if Path::new(&argv[0]).file_name()? == "pnpm" {
-        crate::javascript::pnpm_script(&argv[1..])
-    } else {
-        None
-    };
+    let inner = crate::launchers::inner(argv);
+    let script = crate::javascript::script_label(
+        Path::new(inner.first()?).file_name()?.to_str()?,
+        &inner[1..],
+    );
     let mut hint = crate::learning::Hint::classify(profile, mode, script, explicit);
     hint.root = project;
     hint.project = project.and_then(|stable| {
@@ -346,12 +350,13 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
 }
 
 fn command_profile(argv: &[OsString]) -> Option<Profile> {
+    let argv = crate::launchers::inner(argv);
     let name = Path::new(argv.first()?).file_name()?.to_str()?;
     // Preserve explicit R6 run/plan reservations for custom Rust subcommands.
     match name {
         "cargo" => Some(Profile::Cargo),
         "rustc" => Some(Profile::Rustc),
-        _ => crate::adapters::profile(name, &argv[1..]),
+        _ => crate::adapters::profile_here(name, &argv[1..]),
     }
 }
 
@@ -360,7 +365,15 @@ fn is_external_build(argv: &[OsString]) -> bool {
 }
 
 fn estimate_bytes(argv: &[OsString]) -> u64 {
-    command_profile(argv).map_or(0, crate::calibration::fixed_bytes)
+    let Some(profile) = command_profile(argv) else {
+        return 0;
+    };
+    let fixed = crate::calibration::fixed_bytes(profile);
+    if profile == Profile::Docker {
+        crate::docker_vm::reservation(&crate::launchers::inner(argv)[1..], fixed)
+    } else {
+        fixed
+    }
 }
 
 fn requested_bytes(mib: Option<u64>, argv: &[OsString]) -> io::Result<u64> {
@@ -417,12 +430,15 @@ fn wait_until_terminal(
 ) -> io::Result<(Response, i32)> {
     ensure_job_id(id)?;
     let mut host = None;
+    // A ticket is resolved once. Later polls follow the request it named.
+    let mut id = id.to_owned();
     loop {
-        let response = single(path, Request::Why { id: id.to_owned() })?;
+        let response = single(path, Request::Why { id: id.clone() })?;
         record_host(&mut host, &response.host)?;
         let terminal_code = match &response.result {
             Reply::Job { job, .. } => {
-                validate_job_identity(job, id)?;
+                validate_named_job(job, &id)?;
+                id.clone_from(&job.id);
                 if is_terminal(&job.phase) {
                     Some(phase_exit_code(&job.phase))
                 } else {
@@ -447,6 +463,15 @@ fn validate_job_identity(job: &Job, expected_id: &str) -> io::Result<()> {
             "job id {} does not match expected {expected_id}",
             job.id
         )))
+    }
+}
+
+/// Accept the request named by `name`, which is an ID or a ticket.
+fn validate_named_job(job: &Job, name: &str) -> io::Result<()> {
+    if name.parse() == Ok(job.ticket) {
+        Ok(())
+    } else {
+        validate_job_identity(job, name)
     }
 }
 
@@ -793,7 +818,16 @@ where
                 env.sleep(WAIT_POLL_INTERVAL);
                 continue;
             }
-            result => result?,
+            Ok(alive) => alive,
+            // The build already has a result. Leave the reservation to the
+            // daemon, which releases it after its own verified check.
+            Err(error) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "puffkip: could not verify that ticket #{ticket} released its processes ({error}), child exited {code}"
+                );
+                return Ok(code);
+            }
         };
         if !group_alive {
             let populated = match &scope {
@@ -871,10 +905,10 @@ where
     };
     let warn_duplicates = std::env::var_os("PUFFKIP_DUPLICATE_WARNINGS").as_deref()
         != Some(std::ffi::OsStr::new("0"))
-        && argv
+        && crate::launchers::inner(argv)
             .split_first()
             .and_then(|(tool, args)| {
-                crate::adapters::profile(Path::new(tool).file_name()?.to_str()?, args)
+                crate::adapters::profile_here(Path::new(tool).file_name()?.to_str()?, args)
             })
             .is_some();
     let mut connection = match UnixStream::connect(path) {
@@ -949,38 +983,55 @@ where
         }
         e
     };
-    let offered_response = connection.receive_until(deadline).map_err(on_timeout)?;
-    let offered = match offered_response.result {
-        Reply::Offer(job) => job,
-        Reply::Job { job, .. } => return terminal_job_code(&job, id),
-        Reply::Error(message) => return Err(io::Error::other(message)),
-        _ => return Err(protocol_error("expected Offer, Job or Error after Queued")),
+    let cancelled = |job: &Job| {
+        let _ = writeln!(
+            io::stderr(),
+            "puffkip: ticket #{ticket} ended as {} before it started. The command did not run. Check puffkip timeline {ticket}",
+            phase_label(&job.phase)
+        );
+        terminal_job_code(job, id)
     };
-    validate_run_job(&offered, id, bytes, &Phase::Queued)?;
-    if offered.ticket != ticket {
-        return Err(protocol_error(
-            "offer ticket does not match the queued ticket",
-        ));
-    }
-
-    ipc::send(
-        &mut connection.stream,
-        &Request::Confirm {
-            id: offered.id.clone(),
-            ticket,
-        },
-    )?;
-    let confirmed = connection
-        .receive_until(deadline.or_else(|| Some(Instant::now() + Duration::from_secs(5))))
-        .map_err(on_timeout)?;
-    let permit = match confirmed.result {
-        Reply::Permit(job) => job,
-        Reply::Job { job, .. } => return terminal_job_code(&job, id),
-        Reply::Error(message) => return Err(io::Error::other(message)),
-        _ => {
+    let permit = loop {
+        let offered_response = connection.receive_until(deadline).map_err(on_timeout)?;
+        let offered = match offered_response.result {
+            Reply::Offer(job) => job,
+            Reply::Job { job, .. } => return cancelled(&job),
+            Reply::Error(message) => return Err(io::Error::other(message)),
+            _ => return Err(protocol_error("expected Offer, Job or Error after Queued")),
+        };
+        validate_run_job(&offered, id, bytes, &Phase::Queued)?;
+        if offered.ticket != ticket {
             return Err(protocol_error(
-                "expected Permit, Job or Error in response to Confirm",
+                "offer ticket does not match the queued ticket",
             ));
+        }
+
+        ipc::send(
+            &mut connection.stream,
+            &Request::Confirm {
+                id: offered.id.clone(),
+                ticket,
+            },
+        )?;
+        let confirmed = connection
+            .receive_until(deadline.or_else(|| Some(Instant::now() + Duration::from_secs(5))))
+            .map_err(on_timeout)?;
+        match confirmed.result {
+            Reply::Permit(job) => break job,
+            // The slot closed or our answer was late. The ticket keeps its place.
+            Reply::Queued(job) => {
+                validate_run_job(&job, id, bytes, &Phase::Queued)?;
+                if job.ticket != ticket {
+                    return Err(protocol_error("requeued ticket does not match"));
+                }
+            }
+            Reply::Job { job, .. } => return cancelled(&job),
+            Reply::Error(message) => return Err(io::Error::other(message)),
+            _ => {
+                return Err(protocol_error(
+                    "expected Permit, Queued, Job or Error in response to Confirm",
+                ));
+            }
         }
     };
     validate_run_job(&permit, id, bytes, &Phase::Running)?;
@@ -1008,22 +1059,9 @@ fn launch_command(argv: &[OsString]) -> io::Result<i32> {
             "missing command after --",
         ));
     };
-    let status = Command::new(program).args(arguments).status()?;
-    Ok(exit_status_code(status))
-}
-
-fn exit_status_code(status: ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        return code;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return 128 + signal;
-        }
-    }
-    1
+    // Become the command so signals, exit status and job control reach it
+    // directly. A waiting parent here could die and leave it running.
+    Err(Command::new(program).args(arguments).exec())
 }
 
 fn protocol_error(message: impl Into<String>) -> io::Error {
@@ -1051,7 +1089,7 @@ struct Connection {
 impl Connection {
     fn open(stream: UnixStream) -> io::Result<Self> {
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        ipc::authenticate(&stream)?;
+        ipc::authenticate_daemon(&stream)?;
         Ok(Self { stream, host: None })
     }
 
@@ -2187,13 +2225,19 @@ mod tests {
             estimate_bytes(&argv(&["rustc", "src/main.rs"])),
             COMMAND_MIB * MIB
         );
+        // The amount depends on the engine of the host that runs the test.
+        for command in [
+            &["/usr/bin/docker", "build", "."][..],
+            &["docker", "buildx", "build", "."],
+            &["env", "DOCKER_BUILDKIT=1", "docker", "build", "."],
+        ] {
+            let bytes = estimate_bytes(&argv(command));
+            assert!((512 * MIB..=BUILD_MIB * MIB).contains(&bytes), "{bytes}");
+            assert!(is_external_build(&argv(command)));
+        }
         assert_eq!(
-            estimate_bytes(&argv(&["/usr/bin/docker", "build", "."])),
-            BUILD_MIB * MIB
-        );
-        assert_eq!(
-            estimate_bytes(&argv(&["docker", "buildx", "build", "."])),
-            BUILD_MIB * MIB
+            estimate_bytes(&argv(&["timeout", "600", "npx", "tsc", "-b"])),
+            crate::calibration::fixed_bytes(Profile::Tsc)
         );
         assert_eq!(estimate_bytes(&argv(&["echo", "hello"])), 0);
         assert_eq!(estimate_bytes(&argv(&["docker", "run", "image"])), 0);
@@ -2856,7 +2900,8 @@ mod tests {
         let env = MockEnvironment::new();
         env.state.borrow_mut().group_alive_results =
             VecDeque::from([Err::<bool, io::ErrorKind>(io::ErrorKind::PermissionDenied); 4]);
-        let error = run_job(
+        // The command already finished, so its own code is what the caller needs.
+        let code = run_job(
             &path,
             id,
             bytes,
@@ -2865,8 +2910,8 @@ mod tests {
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
-        .expect_err("group liveness error");
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        .expect("the command's own exit code survives a group probe failure");
+        assert_eq!(code, 0);
         let state = env.state.borrow();
         assert_eq!(state.group_checks, 4);
         assert_eq!(state.sleeps, vec![WAIT_POLL_INTERVAL; 3]);

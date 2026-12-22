@@ -36,10 +36,27 @@ pub fn same_process(a: &Identity, b: &Identity) -> bool {
 /// Inspect a live process.
 ///
 /// Returns `Ok(None)` only when the operating system confirms that no process
-/// with `pid` exists. Permission errors, malformed kernel data or any other
+/// with `pid` exists. Processes of other users are readable on macOS and Linux
+/// for identity only. Permission errors, malformed kernel data or any other
 /// uncertainty are returned as `Err`.
 pub fn inspect(pid: u32) -> io::Result<Option<Identity>> {
     inspect_with(&SystemProbe, pid)
+}
+
+/// Resolve the gated child a verified wrapper `peer` just prepared.
+///
+/// The child must be the leader of its own process group and a direct child of
+/// `peer`. A wrapper inside a Linux PID namespace, such as an agent sandbox,
+/// reports `pid` as it sees it. In that case the claim is matched against the
+/// namespaced PIDs of the wrapper's own children only, so a forged number can
+/// never name an unrelated process.
+pub(crate) fn gated_child(peer: u32, pid: u32) -> io::Result<Option<Identity>> {
+    let owned = |found: &Identity| found.group == found.pid && found.parent == peer;
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = linux::namespaced_child(std::path::Path::new("/proc"), peer, pid)? {
+        return Ok(inspect(pid)?.filter(owned));
+    }
+    Ok(inspect(pid)?.filter(owned))
 }
 
 /// Verify that `candidate` belongs to the leader's dedicated process group and
@@ -67,6 +84,11 @@ pub fn descendant(leader: &Identity, candidate: u32) -> io::Result<bool> {
 
 pub(crate) fn ancestry(leader: &Identity, candidate: u32) -> io::Result<Descendant> {
     descendant_with(&SystemProbe, leader, candidate)
+}
+
+/// Live members of a process group.
+pub(crate) fn group_members(group: u32) -> io::Result<Vec<u32>> {
+    SystemProbe.pids(group)
 }
 
 /// Report whether any process in the leader's dedicated process group is
@@ -445,7 +467,13 @@ pub(crate) mod linux {
         let stat_path = root.join(pid.to_string()).join("stat");
         let raw = match fs::read_to_string(&stat_path) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            // The process can be reaped between open and read, which is ESRCH.
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let stat = parse_stat(pid, &raw)?;
@@ -495,6 +523,46 @@ pub(crate) mod linux {
             group,
             started,
         })
+    }
+
+    /// PIDs of one process from the outermost visible namespace inwards.
+    fn namespace_pids(root: &Path, pid: u32) -> Option<Vec<u32>> {
+        let status = fs::read_to_string(root.join(pid.to_string()).join("status")).ok()?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))?
+            .split_whitespace()
+            .map(|value| value.parse().ok())
+            .collect()
+    }
+
+    /// Translate a PID claimed by a wrapper in a nested PID namespace.
+    /// `None` means the wrapper shares our namespace and the claim is literal.
+    pub(crate) fn namespaced_child(
+        root: &Path,
+        peer: u32,
+        claimed: u32,
+    ) -> io::Result<Option<u32>> {
+        let depth = match namespace_pids(root, peer) {
+            Some(pids) if pids.len() > 1 => pids.len(),
+            _ => return Ok(None),
+        };
+        let mut found = None;
+        for pid in list_pids_in(root)? {
+            let Ok(raw) = fs::read_to_string(root.join(pid.to_string()).join("stat")) else {
+                continue;
+            };
+            if parse_stat(pid, &raw).is_ok_and(|stat| stat.parent == peer)
+                && namespace_pids(root, pid)
+                    .is_some_and(|pids| pids.len() == depth && pids.last() == Some(&claimed))
+                && found.replace(pid).is_some()
+            {
+                return Err(invalid_data("ambiguous namespaced child"));
+            }
+        }
+        found
+            .map(Some)
+            .ok_or_else(|| invalid_data("namespaced child is not owned by its wrapper"))
     }
 
     pub(crate) fn list_pids_in(root: &Path) -> io::Result<Vec<u32>> {
@@ -639,6 +707,14 @@ mod macos {
                 Some(0) => Err(uncertainty(format!(
                     "proc_pidinfo returned no data for pid {pid}"
                 ))),
+                // libproc hides processes of other users. A new Terminal tab
+                // descends from a root-owned login, so read the same public
+                // fields that ps uses before calling the ancestry unknown.
+                Some(libc::EPERM) => match foreign(pid_c) {
+                    Ok(Some(process)) => mac_identity_from_bsd(boot_id()?, process).map(Some),
+                    Ok(None) => Ok(None),
+                    Err(_) => Err(error),
+                },
                 _ => Err(error),
             };
         }
@@ -665,6 +741,59 @@ mod macos {
             },
         )
         .map(Some)
+    }
+
+    /// Size of `struct kinfo_proc` and the offsets used from it, 64-bit macOS.
+    const KINFO_SIZE: usize = 648;
+    const KINFO_PID: usize = 40;
+    const KINFO_PARENT: usize = 560;
+    const KINFO_GROUP: usize = 564;
+
+    fn parse_kinfo(raw: &[u8; KINFO_SIZE], pid: c_int) -> io::Result<MacProcess> {
+        let int = |at: usize| i32::from_ne_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+        let unsigned = |at: usize| {
+            u32::try_from(int(at)).map_err(|_| invalid_data("negative kinfo_proc field"))
+        };
+        let mut seconds = [0u8; 8];
+        seconds.copy_from_slice(&raw[..8]);
+        if int(KINFO_PID) != pid {
+            return Err(invalid_data("kinfo_proc describes another process"));
+        }
+        Ok(MacProcess {
+            pid: unsigned(KINFO_PID)?,
+            parent: unsigned(KINFO_PARENT)?,
+            group: unsigned(KINFO_GROUP)?,
+            start_sec: u64::try_from(i64::from_ne_bytes(seconds))
+                .map_err(|_| invalid_data("negative process start"))?,
+            start_usec: u64::from(unsigned(8)?),
+        })
+    }
+
+    /// Read identity fields through `KERN_PROC_PID`, which permits processes
+    /// of other users. It exposes no arguments, environment or memory data.
+    fn foreign(pid: c_int) -> io::Result<Option<MacProcess>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut raw = [0u8; KINFO_SIZE];
+        let mut length = raw.len();
+        // SAFETY: mib has four entries and raw is writable for length bytes.
+        let result = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                raw.as_mut_ptr().cast(),
+                &mut length,
+                null_mut(),
+                0,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        match length {
+            0 => Ok(None),
+            KINFO_SIZE => parse_kinfo(&raw, pid).map(Some),
+            _ => Err(invalid_data("unexpected kinfo_proc size")),
+        }
     }
 
     pub(super) fn pids(group: u32) -> io::Result<Vec<u32>> {
@@ -729,6 +858,31 @@ mod macos {
             return Ok(pids);
         }
         Err(uncertainty("process list did not stabilize"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn foreign_view_matches_libproc_for_our_own_process() {
+            let pid = std::process::id();
+            let expected = inspect(pid).unwrap().unwrap();
+            let seen = foreign(pid as c_int).unwrap().unwrap();
+            assert_eq!(
+                mac_identity_from_bsd(boot_id().unwrap(), seen).unwrap(),
+                expected
+            );
+        }
+
+        #[test]
+        fn processes_of_other_users_have_a_readable_identity() {
+            // launchd belongs to root, so libproc alone returns EPERM.
+            let launchd = inspect(1).unwrap().unwrap();
+            assert_eq!((launchd.pid, launchd.parent), (1, 0));
+            assert!(launchd.started > 0);
+            assert!(foreign(c_int::MAX).unwrap().is_none());
+        }
     }
 }
 
@@ -1488,5 +1642,31 @@ mod tests {
             linux::inspect_in(dir.path(), 300).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn nested_pid_namespaces_map_only_children_of_their_wrapper() {
+        let dir = TempDir::new().unwrap();
+        let add = |pid: u32, parent: u32, nspid: &str| {
+            write_linux_fixture(&dir, pid, &stat_line(pid, "worker", parent, pid, 5));
+            fs::write(
+                dir.path().join(format!("{pid}/status")),
+                format!("Name:\tworker\nNSpid:\t{nspid}\n"),
+            )
+            .unwrap();
+        };
+        add(500, 1, "500 2");
+        add(501, 500, "501 3");
+        add(900, 1, "900 3");
+        add(700, 1, "700");
+        let map = |peer, claimed| linux::namespaced_child(dir.path(), peer, claimed);
+        assert_eq!(map(500, 3).unwrap(), Some(501));
+        // A wrapper in our own namespace makes a literal claim.
+        assert_eq!(map(700, 3).unwrap(), None);
+        // Neither the outer PID nor another sandbox's process is accepted.
+        assert!(map(500, 501).is_err());
+        assert!(map(500, 900).is_err());
+        add(502, 500, "502 3");
+        assert!(map(500, 3).is_err());
     }
 }

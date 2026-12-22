@@ -32,6 +32,7 @@ jobs:
         run: |
           cargo build --locked --bin puffkip
           python3 scripts/test_detached.py target/debug/puffkip
+          python3 -B scripts/test_terminal.py target/debug/puffkip
           python3 scripts/test_policy.py
           python3 scripts/test_database.py
           python3 scripts/test_dashboard.py

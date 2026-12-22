@@ -209,12 +209,41 @@ fn resolve_on_path(
             io::ErrorKind::PermissionDenied,
             format!("{tool} was found on PATH but is not executable"),
         ))
+    } else if let Some(local) = std::env::current_dir()
+        .ok()
+        .and_then(|directory| project_binary(tool, &directory))
+    {
+        Ok(local)
     } else {
         Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("{tool} was not found on PATH"),
         ))
     }
+}
+
+/// Tools that projects install for themselves instead of on `PATH`.
+const PROJECT_TOOLS: &[&str] = &["tsc", "vite", "vitest"];
+
+/// The nearest project copy of `tool`, as package managers resolve it. The
+/// search never leaves the repository that contains `directory`.
+pub(crate) fn project_binary(tool: &str, directory: &Path) -> Option<PathBuf> {
+    if !PROJECT_TOOLS.contains(&tool) {
+        return None;
+    }
+    let root = directory
+        .ancestors()
+        .find(|path| path.join(".git").symlink_metadata().is_ok())?;
+    for path in directory.ancestors() {
+        let candidate = path.join("node_modules/.bin").join(tool);
+        if fs::metadata(&candidate).is_ok_and(|file| file.is_file() && is_executable(&file)) {
+            return Some(candidate);
+        }
+        if path == root {
+            break;
+        }
+    }
+    None
 }
 
 pub(crate) fn is_executable(metadata: &fs::Metadata) -> bool {
@@ -238,10 +267,21 @@ pub(crate) fn same_executable(candidate: &Path, current_exe: &Path) -> bool {
 }
 
 fn is_expensive(tool: &str, args: &[OsString]) -> bool {
-    profile(tool, args).is_some()
+    profile_here(tool, args).is_some()
 }
 
+/// Classify a command observed elsewhere, whose terminal is unknown.
 pub(crate) fn profile(tool: &str, args: &[OsString]) -> Option<Profile> {
+    classify(tool, args, false)
+}
+
+/// Classify a command that inherits this process's standard input.
+pub(crate) fn profile_here(tool: &str, args: &[OsString]) -> Option<Profile> {
+    use std::io::IsTerminal;
+    classify(tool, args, !io::stdin().is_terminal())
+}
+
+fn classify(tool: &str, args: &[OsString], once: bool) -> Option<Profile> {
     match tool {
         "cargo" => cargo_is_expensive(args).then_some(Profile::Cargo),
         "rustc" => rustc_is_expensive(args).then_some(Profile::Rustc),
@@ -249,7 +289,7 @@ pub(crate) fn profile(tool: &str, args: &[OsString]) -> Option<Profile> {
         "docker-compose" => crate::compose::is_build(args).then_some(Profile::Docker),
         // No Go calibration profile exists yet; the generic build one is used.
         "go" => go_is_expensive(args).then_some(Profile::Build),
-        _ => crate::javascript::classify(tool, args),
+        _ => crate::javascript::classify(tool, args, once),
     }
 }
 
@@ -402,6 +442,13 @@ fn rustc_is_expensive(args: &[OsString]) -> bool {
     has_input
 }
 
+/// Whether a Docker option before the subcommand is followed by its value.
+pub(crate) fn docker_option_takes_value(arg: &OsString) -> bool {
+    DOCKER_GLOBAL_VALUE_OPTIONS
+        .iter()
+        .any(|option| arg_is(arg, option))
+}
+
 pub(crate) fn docker_is_expensive(args: &[OsString]) -> bool {
     let mut index = 0;
     while index < args.len() {
@@ -412,10 +459,7 @@ pub(crate) fn docker_is_expensive(args: &[OsString]) -> bool {
         if is_help_flag(arg) || arg_is(arg, "--version") || arg_is(arg, "-v") {
             return false;
         }
-        if DOCKER_GLOBAL_VALUE_OPTIONS
-            .iter()
-            .any(|option| arg_is(arg, option))
-        {
+        if docker_option_takes_value(arg) {
             index += 2;
             continue;
         }
@@ -794,7 +838,7 @@ mod tests {
             let error = script(shell).expect_err("unsupported shell");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
-        for tool in ["", "puffkip", "cargo ", "CARGO", "sh", "npx", "deno"] {
+        for tool in ["", "puffkip", "cargo ", "CARGO", "sh", "pnpx", "deno"] {
             let error = execute(tool, args(&["--version"])).expect_err("unsupported tool");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }

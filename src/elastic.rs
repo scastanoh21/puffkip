@@ -22,7 +22,7 @@ impl Elastic {
         sample: Option<crate::policy::Sample>,
         cpu_bp: Option<u64>,
         margin: u64,
-        recent_peak: Option<u64>,
+        smallest_waiting: Option<u64>,
     ) {
         if self.config.as_ref().is_some_and(|old| old != config) {
             (self.last_ms, self.high_since, self.calm_since) = (None, None, None);
@@ -46,7 +46,7 @@ impl Elastic {
             let free = free.saturating_sub(margin);
             if s.pressure_closed {
                 Some("pressure")
-            } else if free == 0 || recent_peak.is_some_and(|p| free < p) {
+            } else if free == 0 || smallest_waiting.is_some_and(|p| free < p) {
                 Some("low_memory")
             } else {
                 None

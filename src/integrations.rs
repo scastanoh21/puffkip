@@ -97,7 +97,7 @@ pub enum Command {
 }
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    /// pnpm, cargo, tsc, vite, vitest, docker and docker-compose.
+    /// pnpm, cargo, tsc, vite, vitest, docker, docker-compose and npx.
     Standard,
     /// Standard plus node, rustc, npm, yarn, bun and go.
     Extended,
@@ -775,7 +775,7 @@ impl Plan {
     fn shim_plan(&mut self, profile: Option<Profile>, shell: Option<&str>) -> io::Result<()> {
         for tool in shims::MANAGED {
             let enable = match profile {
-                Some(Profile::Standard) => shims::STANDARD.contains(tool),
+                Some(Profile::Standard) => shims::STANDARD_LINKS.contains(tool),
                 Some(Profile::Extended) => true,
                 None => false,
             };
@@ -1008,7 +1008,7 @@ fn profile_name(profile: Profile) -> &'static str {
 }
 fn profile_tools(profile: Profile) -> &'static [&'static str] {
     if profile == Profile::Standard {
-        shims::STANDARD
+        shims::STANDARD_LINKS
     } else {
         shims::MANAGED
     }

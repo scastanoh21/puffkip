@@ -162,6 +162,15 @@ impl Queue {
         }
         self.config = values.policy;
         self.generation += 1;
+        self.record_epoch();
         Ok(self.snapshot(&after))
+    }
+    /// Results are only comparable while version and policy stay the same.
+    pub(super) fn record_epoch(&self) {
+        self.state.record_epoch(&serde_json::json!({
+            "policy": self.config,
+            "learning": self.book.mode(),
+            "prevention": self.protection.mode,
+        }));
     }
 }

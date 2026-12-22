@@ -88,9 +88,6 @@ fn confidence(trusted: usize) -> &'static str {
 impl History {
     /// Record one observation, retaining only the newest 32 rows per work class.
     pub fn observe(&mut self, work: Work, sample: Sample) {
-        // Preserve evidence already present in rows before an append can evict it.
-        self.update_high_water(work);
-
         let bucket = self.rows.entry(work).or_default();
         bucket.push(sample);
         if bucket.len() > MAX_ROWS {
@@ -98,14 +95,13 @@ impl History {
             bucket.drain(..excess);
         }
 
-        if let Some(peak) = sample.peak_bytes {
-            self.max_peaks
-                .entry(work)
-                .and_modify(|known| *known = (*known).max(peak))
-                .or_insert(peak);
-        }
-
-        self.update_high_water(work);
+        // A maximum describes retained rows. Older spikes fade through the
+        // high-water mark instead of fixing the reservation forever.
+        match self.known_max(work) {
+            Some(peak) => self.max_peaks.insert(work, peak),
+            None => self.max_peaks.remove(&work),
+        };
+        self.update_high_water(work, is_trusted(&sample));
     }
 
     /// Retained rows for a work class, oldest first.
@@ -113,17 +109,18 @@ impl History {
         self.rows.get(&work).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// Persistent all-time maximum observed peak for a work class.
+    /// Largest peak among the retained rows for a work class.
     pub(super) fn max_peak(&self, work: Work) -> Option<u64> {
         self.known_max(work)
     }
 
-    /// Persistent high-water reservation floor for a work class.
+    /// Fading high-water reservation floor for a work class.
     pub(super) fn high_water(&self, work: Work) -> u64 {
         self.high_water.get(&work).copied().unwrap_or(0)
     }
 
-    /// Recommend a reservation from trusted percentiles and all known peaks.
+    /// Recommend a reservation from trusted percentiles, retained peaks and
+    /// the fading high-water mark.
     pub fn recommend(&self, work: Work, fixed: u64) -> Report {
         let rows = self.rows(work);
         let samples = rows.len();
@@ -181,41 +178,44 @@ impl History {
     }
 
     fn known_max(&self, work: Work) -> Option<u64> {
-        let stored = self.max_peaks.get(&work).copied();
-        let retained = self
-            .rows(work)
+        self.rows(work)
             .iter()
             .filter_map(|sample| sample.peak_bytes)
-            .max();
-        match (stored, retained) {
-            (Some(left), Some(right)) => Some(left.max(right)),
-            (Some(value), None) | (None, Some(value)) => Some(value),
-            (None, None) => None,
-        }
+            .max()
     }
 
-    fn update_high_water(&mut self, work: Work) {
-        let rows = self.rows(work);
-        let mut peaks: Vec<u64> = rows
+    /// Only a trusted run may lower the mark. Short or failed runs often stop
+    /// before their real peak, so they can raise it but never fade it.
+    fn update_high_water(&mut self, work: Work, trusted: bool) {
+        let mut peaks: Vec<u64> = self
+            .rows(work)
             .iter()
             .filter(|sample| is_trusted(sample))
             .filter_map(|sample| sample.peak_bytes)
             .collect();
         let p90_estimate = nearest_rank(&mut peaks, 90).map(with_p90_margin);
-        let retained_max = rows.iter().filter_map(|sample| sample.peak_bytes).max();
-        let stored_max = self.max_peaks.get(&work).copied();
-        let observed_max = match (stored_max, retained_max) {
-            (Some(left), Some(right)) => Some(left.max(right)),
-            (Some(value), None) | (None, Some(value)) => Some(value),
-            (None, None) => None,
-        };
-        let max_estimate = observed_max.map(with_max_margin);
+        let max_estimate = self.known_max(work).map(with_max_margin);
         let current = p90_estimate.unwrap_or(0).max(max_estimate.unwrap_or(0));
-        let previous = self.high_water.get(&work).copied().unwrap_or(0);
-        let next = previous.max(current);
+        let previous = self.high_water(work);
+        let next = if trusted {
+            fade(previous, current)
+        } else {
+            previous.max(current)
+        };
         if next > 0 {
             self.high_water.insert(work, next);
         }
+    }
+}
+
+/// Lower a high-water mark towards current evidence by a sixteenth of the gap
+/// per trusted run. A spike keeps protecting while its row is retained and then
+/// loses about seven eighths of its excess over the next 32 trusted runs.
+pub(super) fn fade(previous: u64, current: u64) -> u64 {
+    if previous <= current {
+        current
+    } else {
+        previous - (previous - current).div_ceil(16)
     }
 }
 
@@ -393,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn conservative_high_water_survives_eviction_until_clear() {
+    fn failed_runs_never_lower_the_high_water_mark() {
         let mut history = History::default();
         for _ in 0..5 {
             history.observe(Work::CargoCold, trusted(1_000, 10));
@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(after.trusted, 0);
         assert_eq!(after.p90_bytes, None);
         assert_eq!(after.p50_ms, None);
-        assert_eq!(after.max_bytes, Some(1_000));
+        assert_eq!(after.max_bytes, Some(1));
         // Failed lows evicted every trusted row, but the 1_250 high water remains.
         assert_eq!(after.recommended_bytes, 1_250);
         assert_eq!(after.confidence, "none");
@@ -445,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn all_known_peaks_and_fixed_floor_never_shrink() {
+    fn an_old_spike_protects_while_retained_and_then_fades() {
         let mut history = History::default();
         let failure_high = Sample {
             peak_bytes: Some(9_000),
@@ -466,17 +466,31 @@ mod tests {
         let fixed_dominant = history.recommend(Work::Test, 20_000);
         assert_eq!(fixed_dominant.recommended_bytes, 20_000);
 
-        for _ in 0..40 {
+        for _ in 0..31 {
             history.observe(Work::Test, trusted(100, 10));
         }
+        let retained = history.recommend(Work::Test, 1_000);
+        assert_eq!(retained.max_bytes, Some(9_000));
+        assert_eq!(retained.recommended_bytes, 9_900);
+
+        history.observe(Work::Test, trusted(100, 10));
         let evicted = history.recommend(Work::Test, 1_000);
         assert_eq!(evicted.samples, 32);
-        assert_eq!(evicted.trusted, 32);
-        assert_eq!(evicted.p90_bytes, Some(100));
-        assert_eq!(evicted.max_bytes, Some(9_000));
-        // High water from the evicted 9_000 failure is 9_900; trusted lows
-        // add only 125, so the conservative recommendation stays at 9_900.
-        assert_eq!(evicted.recommended_bytes, 9_900);
+        assert_eq!(evicted.max_bytes, Some(100));
+        // One sixteenth of the 9_775 gap towards the current 125.
+        assert_eq!(evicted.recommended_bytes, 9_289);
+
+        let mut previous = evicted.recommended_bytes;
+        for _ in 0..31 {
+            history.observe(Work::Test, trusted(100, 10));
+            let next = history.recommend(Work::Test, 1).recommended_bytes;
+            assert!(next < previous);
+            previous = next;
+        }
+        assert!(previous < 1_500, "{previous}");
+        // A new spike restores full protection at once.
+        history.observe(Work::Test, trusted(9_000, 10));
+        assert_eq!(history.recommend(Work::Test, 1).recommended_bytes, 9_900);
 
         let mut other = History::default();
         other.observe(Work::Test, trusted(500, 5));

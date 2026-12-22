@@ -144,7 +144,10 @@ fn shim_status(home: &Path, active: &Path) -> (&'static str, usize) {
         "absent"
     } else if n == shims::MANAGED.len() {
         "extended"
-    } else if n == shims::STANDARD.len() && shims::STANDARD.iter().all(|t| dir.join(t).is_file()) {
+    } else if [shims::STANDARD, shims::STANDARD_LINKS]
+        .iter()
+        .any(|links| n == links.len() && links.iter().all(|t| dir.join(t).is_file()))
+    {
         "standard"
     } else {
         "partial"
@@ -293,7 +296,13 @@ mod tests {
             ("standard", shims::STANDARD.len())
         );
 
-        link_tools(&shims_dir, &active, shims::POLYGLOT);
+        link_tools(&shims_dir, &active, &["npx"]);
+        assert_eq!(
+            shim_status(&home, &active),
+            ("standard", shims::STANDARD_LINKS.len())
+        );
+
+        link_tools(&shims_dir, &active, &["npm", "yarn", "bun", "go"]);
         // Standard plus every polyglot link is partial until node and rustc exist.
         assert_eq!(
             shim_status(&home, &active),
@@ -317,7 +326,8 @@ mod tests {
         symlink(&other, shims_dir.join("go")).expect("stale go link");
         assert_eq!(
             shim_status(&home, &active),
-            ("foreign_or_stale", shims::MANAGED.len() - 1)
+            // Tools listed after the stale link are not counted.
+            ("foreign_or_stale", shims::MANAGED.len() - 2)
         );
     }
 }

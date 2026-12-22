@@ -143,9 +143,10 @@ pub(super) fn record(c: &Connection, id: [u8; 32], work: Work, sample: Sample) -
     }
 
     let retained = rows(c, id, work)?;
-    if let Some(peak) = sample.peak_bytes.filter(|p| *p > 0) {
-        prof.max_peak = Some(prof.max_peak.map_or(peak, |known| known.max(peak)));
-    }
+    prof.max_peak = retained
+        .iter()
+        .filter_map(|s| s.peak_bytes.filter(|p| *p > 0))
+        .max();
     let mut trusted_peaks: Vec<u64> = retained
         .iter()
         .filter(|s| is_trusted(s))
@@ -159,7 +160,13 @@ pub(super) fn record(c: &Connection, id: [u8; 32], work: Work, sample: Sample) -
     } else {
         0
     };
-    let next_hw = prof.high_water.unwrap_or(0).max(max_floor).max(p90_floor);
+    let previous = prof.high_water.unwrap_or(0);
+    let evidence = max_floor.max(p90_floor);
+    let next_hw = if is_trusted(&sample) {
+        super::model::fade(previous, evidence)
+    } else {
+        previous.max(evidence)
+    };
     prof.high_water = (next_hw > 0).then_some(next_hw);
     prof.samples = retained.len();
 
@@ -233,7 +240,7 @@ mod tests {
             assert_eq!(prof.high_water, Some(1_500), "count={count}");
             assert_eq!(prof.max_peak, Some(1_000), "count={count}");
 
-            // Trusted light churn evicts the original heavy rows from the 32-row window.
+            // Light churn evicts the original heavy rows. Their mark then fades.
             for _ in 0..35 {
                 record(&c, id, work, trusted(100)).unwrap();
             }
@@ -242,8 +249,9 @@ mod tests {
             assert!(retained.iter().all(|s| s.peak_bytes == Some(100)));
             let prof = profile(&c, id, work).unwrap();
             assert_eq!(prof.samples, 32);
-            assert_eq!(prof.max_peak, Some(1_000), "count={count}");
-            assert_eq!(prof.high_water, Some(1_500), "count={count}");
+            assert_eq!(prof.max_peak, Some(100), "count={count}");
+            let mark = prof.high_water.unwrap();
+            assert!((1_000..1_500).contains(&mark), "count={count} mark={mark}");
         }
     }
 }

@@ -9,9 +9,17 @@ use crate::{
 pub(super) struct Turns {
     pub(super) arrived: BTreeMap<u64, u64>,
     recent: Vec<Option<String>>,
+    idle_since: Option<u64>,
 }
 
+/// Time an idle host waits for a memory-blocked job before smaller ones pass.
+/// It covers the next few samples after another job has just released memory.
+const IDLE_GRACE_MS: u64 = 3_000;
+
 impl Turns {
+    pub(super) fn idle(&mut self, now: u64, busy: bool) {
+        self.idle_since = (!busy).then(|| self.idle_since.unwrap_or(now));
+    }
     pub(super) fn served(&mut self, session: Option<String>) {
         self.recent.retain(|s| *s != session);
         self.recent.push(session);
@@ -36,6 +44,19 @@ impl Queue {
         self.now()
             .saturating_sub(self.turns.arrived.get(&ticket).copied().unwrap_or_default())
     }
+    /// An idle host cannot free memory for a request that does not fit, so
+    /// holding back the ones that do only wastes the machine. The blocked
+    /// request keeps its place and is tried first at every step. Setting
+    /// either backfill limit to zero keeps strict order.
+    pub(super) fn idle_pass(&self) -> bool {
+        self.config.adaptive
+            && self.config.max_bypasses > 0
+            && self.config.backfill_mib > 0
+            && self
+                .turns
+                .idle_since
+                .is_some_and(|since| self.now().saturating_sub(since) >= IDLE_GRACE_MS)
+    }
     /// Return the next safe turn and whether it crosses a memory blocker.
     /// All tickets share the same capacity snapshot. Recheck the selected
     /// request in full before offer and again before permission.
@@ -59,9 +80,16 @@ impl Queue {
         let mut indices = Vec::new();
         let mut blocked_at = None;
         let mut limit_hit = false;
+        let idle = self.idle_pass();
+        let mut skipped = false;
         for (i, j) in waiting {
+            // Rejected once it reaches the head. It must not hide later jobs.
             if j.bytes > capacity {
-                break;
+                continue;
+            }
+            if idle && j.bytes > decision.budget {
+                skipped = true;
+                continue;
             }
             let passes = self.overtakes.get(&j.ticket).copied().unwrap_or_default();
             if let Some(position) = blocked_at
@@ -71,7 +99,7 @@ impl Queue {
             }
             let fits = j.bytes <= decision.budget;
             let safe = fits && (blocked_at.is_none() || j.bytes <= self.config.backfill_mib << 20);
-            indices.push((i, blocked_at.is_some()));
+            indices.push((i, skipped || blocked_at.is_some()));
             if !fits {
                 blocked_at.get_or_insert(queue.len());
             }

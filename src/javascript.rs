@@ -261,7 +261,37 @@ const SCRIPT_RULES: &[ScriptRule] = &[
 const LONG_RUNNING_VARIANTS: &[&str] = &["watch", "dev", "serve", "start", "preview"];
 
 /// Local binaries a package manager runs when named without `exec`.
-const BARE_BINARIES: &[&str] = &["tsc", "vite", "vitest"];
+const BARE_BINARIES: &[&str] = &["tsc", "vite", "vitest", "eslint"];
+
+/// Commands that fetch or find a package binary and run it.
+const PACKAGE_RUNNERS: &[&str] = &["npx", "pnpx", "bunx"];
+
+const ESLINT_VALUE_OPTIONS: &[&str] = &[
+    "-c",
+    "--config",
+    "--env",
+    "--ext",
+    "--global",
+    "--parser",
+    "--parser-options",
+    "--resolve-plugins-relative-to",
+    "--plugin",
+    "--rule",
+    "--rulesdir",
+    "--fix-type",
+    "--ignore-path",
+    "--ignore-pattern",
+    "--max-warnings",
+    "-o",
+    "--output-file",
+    "-f",
+    "--format",
+    "--cache-file",
+    "--cache-location",
+    "--cache-strategy",
+    "--flag",
+    "--concurrency",
+];
 
 /// A subcommand of a package manager that is heavy work by itself.
 struct Builtin {
@@ -296,7 +326,7 @@ const MANAGERS: &[Manager] = &[
         value_options: PNPM_VALUE_OPTIONS,
         scopes: &[],
         run: &["run", "run-script"],
-        exec: &["exec"],
+        exec: &["exec", "dlx"],
         builtins: &[],
         bare: true,
         runtime: false,
@@ -334,7 +364,7 @@ const MANAGERS: &[Manager] = &[
         value_options: YARN_VALUE_OPTIONS,
         scopes: &["workspace"],
         run: &["run"],
-        exec: &["exec"],
+        exec: &["exec", "dlx"],
         builtins: &[],
         bare: true,
         runtime: false,
@@ -364,12 +394,40 @@ const MANAGERS: &[Manager] = &[
     },
 ];
 
-pub(crate) fn classify(tool: &str, args: &[OsString]) -> Option<Profile> {
-    classify_at(tool, args, 0)
+/// `once` tells whether Vitest without an explicit mode runs once and exits,
+/// which it does when its standard input is not a terminal.
+pub(crate) fn classify(tool: &str, args: &[OsString], once: bool) -> Option<Profile> {
+    resolve_at(tool, args, At { depth: 0, once }).map(|resolved| resolved.profile)
 }
 
-pub(crate) fn pnpm_script(args: &[OsString]) -> Option<&'static str> {
-    resolve_at("pnpm", args, 0).and_then(|resolved| resolved.script)
+/// Family label of the work a package manager or runner starts.
+pub(crate) fn script_label(tool: &str, args: &[OsString]) -> Option<&'static str> {
+    resolve_at(
+        tool,
+        args,
+        At {
+            depth: 0,
+            once: true,
+        },
+    )
+    .and_then(|resolved| resolved.script)
+}
+
+/// Bounded position in nested wrappers.
+#[derive(Clone, Copy)]
+struct At {
+    depth: u8,
+    /// Whether Vitest without an explicit mode runs once.
+    once: bool,
+}
+
+impl At {
+    fn deeper(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            ..self
+        }
+    }
 }
 
 /// Profile of a package script run by any script runner, or `None` when the
@@ -393,24 +451,25 @@ impl Resolved {
     }
 }
 
-fn classify_at(tool: &str, args: &[OsString], depth: u8) -> Option<Profile> {
-    resolve_at(tool, args, depth).map(|resolved| resolved.profile)
-}
-
-fn resolve_at(tool: &str, args: &[OsString], depth: u8) -> Option<Resolved> {
-    if depth >= MAX_DEPTH {
+fn resolve_at(tool: &str, args: &[OsString], at: At) -> Option<Resolved> {
+    if at.depth >= MAX_DEPTH {
         return None;
     }
     let name = Path::new(tool).file_name()?.to_str()?;
     match name {
         "tsc" => classify_tsc(args).map(Resolved::plain),
         "vite" => classify_vite(args).map(Resolved::plain),
-        "vitest" => classify_vitest(args).map(Resolved::plain),
-        "node" => classify_node(args).map(Resolved::plain),
+        "vitest" => classify_vitest(args, at.once).map(Resolved::plain),
+        "eslint" => lints_a_project(args).then_some(Resolved {
+            profile: Profile::Build,
+            script: Some("lint"),
+        }),
+        "node" => classify_node(args, at.once).map(Resolved::plain),
+        _ if PACKAGE_RUNNERS.contains(&name) => manager_exec(args, at),
         _ => MANAGERS
             .iter()
             .find(|manager| manager.name == name)
-            .and_then(|manager| resolve_manager(manager, args, depth)),
+            .and_then(|manager| resolve_manager(manager, args, at)),
     }
 }
 
@@ -459,7 +518,48 @@ fn classify_vite(args: &[OsString]) -> Option<Profile> {
     None
 }
 
-fn classify_vitest(args: &[OsString]) -> Option<Profile> {
+/// Whether ESLint is asked for a whole project instead of named files, which
+/// editors and hooks lint one at a time.
+fn lints_a_project(args: &[OsString]) -> bool {
+    let mut index = 0;
+    let mut operands = 0usize;
+    let mut broad = false;
+    let mut only_operands = false;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
+        if !only_operands {
+            if arg_is(arg, "--") {
+                only_operands = true;
+                continue;
+            }
+            if is_informational_flag(arg)
+                || ["--init", "--env-info", "--print-config", "--stdin"]
+                    .iter()
+                    .any(|flag| long_flag(arg, flag))
+            {
+                return false;
+            }
+            match value_option_step(args, index - 1, ESLINT_VALUE_OPTIONS, false) {
+                Err(()) => return false,
+                Ok(Some(step)) => {
+                    index += step - 1;
+                    continue;
+                }
+                Ok(None) => {}
+            }
+            if arg_starts_with(arg, "-") {
+                continue;
+            }
+        }
+        operands += 1;
+        broad |= arg_bytes(arg).contains(&b'*') || Path::new(arg).extension().is_none();
+    }
+    operands == 0 || broad
+}
+
+/// `once` states that a call without an explicit mode runs once.
+fn classify_vitest(args: &[OsString], once: bool) -> Option<Profile> {
     if has_forbidden_before_separator(args) {
         return None;
     }
@@ -475,6 +575,9 @@ fn classify_vitest(args: &[OsString]) -> Option<Profile> {
             run_flag = true;
             index += 1;
             continue;
+        }
+        if long_flag(arg, "--ui") || long_flag(arg, "--standalone") {
+            return None;
         }
         match value_option_step(args, index, VITEST_VALUE_OPTIONS, true) {
             Err(()) => return None,
@@ -501,7 +604,7 @@ fn classify_vitest(args: &[OsString]) -> Option<Profile> {
             return None;
         }
     }
-    run_flag.then_some(Profile::Vitest)
+    (run_flag || once).then_some(Profile::Vitest)
 }
 
 fn is_vitest_other_command(arg: &OsString) -> bool {
@@ -510,7 +613,7 @@ fn is_vitest_other_command(arg: &OsString) -> bool {
         .any(|command| arg_is(arg, command))
 }
 
-fn resolve_manager(manager: &Manager, args: &[OsString], depth: u8) -> Option<Resolved> {
+fn resolve_manager(manager: &Manager, args: &[OsString], at: At) -> Option<Resolved> {
     for arg in args {
         if is_informational_flag(arg) || long_flag(arg, "--watch") {
             return None;
@@ -547,14 +650,14 @@ fn resolve_manager(manager: &Manager, args: &[OsString], depth: u8) -> Option<Re
             });
         }
         if manager.run.iter().any(|command| arg_is(arg, command)) {
-            let at = run_script_index(manager, args, index + 1)?;
-            if let Some(resolved) = script_rule(args[at].as_os_str()) {
-                return tail_ok(&args[at + 1..], manager.short_watch).then_some(resolved);
+            let script = run_script_index(manager, args, index + 1)?;
+            if let Some(resolved) = script_rule(args[script].as_os_str()) {
+                return tail_ok(&args[script + 1..], manager.short_watch).then_some(resolved);
             }
-            return runtime_entry(manager, &args[at..]);
+            return runtime_entry(manager, &args[script..], at.once);
         }
         if manager.exec.iter().any(|command| arg_is(arg, command)) {
-            return manager_exec(rest, depth);
+            return manager_exec(rest, at);
         }
         if !manager.bare {
             return None;
@@ -563,16 +666,16 @@ fn resolve_manager(manager: &Manager, args: &[OsString], depth: u8) -> Option<Re
             return tail_ok(rest, manager.short_watch).then_some(resolved);
         }
         if BARE_BINARIES.iter().any(|binary| arg_is(arg, binary)) {
-            return resolve_at(arg.to_str()?, rest, depth + 1);
+            return resolve_at(arg.to_str()?, rest, at.deeper());
         }
-        return runtime_entry(manager, &args[index..]);
+        return runtime_entry(manager, &args[index..], at.once);
     }
     None
 }
 
-fn runtime_entry(manager: &Manager, args: &[OsString]) -> Option<Resolved> {
+fn runtime_entry(manager: &Manager, args: &[OsString], once: bool) -> Option<Resolved> {
     if manager.runtime {
-        classify_node(args).map(Resolved::plain)
+        classify_node(args, once).map(Resolved::plain)
     } else {
         None
     }
@@ -628,7 +731,7 @@ fn run_script_index(manager: &Manager, args: &[OsString], start: usize) -> Optio
     None
 }
 
-fn manager_exec(args: &[OsString], depth: u8) -> Option<Resolved> {
+fn manager_exec(args: &[OsString], at: At) -> Option<Resolved> {
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -654,10 +757,12 @@ fn manager_exec(args: &[OsString], depth: u8) -> Option<Resolved> {
         break;
     }
     let tool = args.get(index)?.to_str()?;
-    resolve_at(tool, &args[index + 1..], depth + 1)
+    // Runners accept a version, as in `npx vitest@3 run`.
+    let tool = tool.split_once('@').map_or(tool, |(name, _)| name);
+    resolve_at(tool, &args[index + 1..], at.deeper())
 }
 
-fn classify_node(args: &[OsString]) -> Option<Profile> {
+fn classify_node(args: &[OsString], once: bool) -> Option<Profile> {
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -697,7 +802,7 @@ fn classify_node(args: &[OsString]) -> Option<Profile> {
     match node_entry(entry)? {
         NodeEntry::Tsc => classify_tsc(rest),
         NodeEntry::Vite => classify_vite(rest),
-        NodeEntry::Vitest => classify_vitest(rest),
+        NodeEntry::Vitest => classify_vitest(rest, once),
         NodeEntry::Build => script_tail_ok(rest).then_some(Profile::Build),
         NodeEntry::Typecheck => script_tail_ok(rest).then_some(Profile::Tsc),
     }
@@ -895,7 +1000,7 @@ mod tests {
     }
 
     fn check(tool: &str, items: &[&str]) -> Option<Profile> {
-        classify(tool, &args(items))
+        classify(tool, &args(items), false)
     }
 
     #[test]
@@ -1084,7 +1189,7 @@ mod tests {
             &["exec", "unknown"],
             &["exec", "vitest", "-w"],
             &["exec", "tsc", "-w"],
-            &["exec", "eslint", "."],
+            &["exec", "prettier", "."],
             &["--watch", "build"],
             &["build", "--watch"],
             &["run", "build", "--watch"],
@@ -1113,7 +1218,7 @@ mod tests {
 
     #[test]
     fn exposes_classified_pnpm_lint_and_test_scripts_without_false_positives() {
-        let script = |items: &[&str]| pnpm_script(&args(items));
+        let script = |items: &[&str]| script_label("pnpm", &args(items));
         for (items, expected) in [
             (&["lint"][..], Some("lint")),
             (&["run", "lint"], Some("lint")),
@@ -1135,7 +1240,7 @@ mod tests {
             (&["test:e2e:ci", "--run"], Some("test")),
             (&["exec", "--", "pnpm", "run", "test"], Some("test")),
         ] {
-            assert_eq!(script(items), expected, "pnpm_script {items:?}");
+            assert_eq!(script(items), expected, "script_label {items:?}");
         }
 
         for items in [
@@ -1182,11 +1287,11 @@ mod tests {
             &["exec", "tsc", "-b"],
             &["exec", "vite", "build"],
             &["exec", "vitest", "--run"],
-            &["exec", "eslint", "lint"],
+            &["exec", "prettier", "lint"],
             &["exec", "pnpm", "lint", "--watch"],
             &["exec", "pnpm", "test", "--help"],
         ] {
-            assert_eq!(script(items), None, "pnpm_script {items:?}");
+            assert_eq!(script(items), None, "script_label {items:?}");
         }
     }
 
@@ -1213,7 +1318,7 @@ mod tests {
             next.extend(argv);
             argv = next;
         }
-        assert_eq!(classify("pnpm", &argv), None);
+        assert_eq!(classify("pnpm", &argv, false), None);
     }
 
     #[test]
@@ -1378,7 +1483,7 @@ mod tests {
 
     #[test]
     fn unknown_tools_and_tool_paths_are_handled_by_basename() {
-        assert_eq!(check("npx", &["tsc", "-b"]), None);
+        assert_eq!(check("npx", &["tsc", "-b"]), Some(Profile::Tsc));
         assert_eq!(check("deno", &["task", "build"]), None);
         assert_eq!(check("", &[]), None);
         assert_eq!(
@@ -1498,7 +1603,7 @@ mod tests {
             &["test", "--", "--watch"],
             &["exec", "-c", "tsc -b"],
             &["exec", "--call", "tsc -b"],
-            &["exec", "eslint", "."],
+            &["exec", "prettier", "."],
             &["exec"],
             &["--prefix"],
         ] {
@@ -1568,7 +1673,7 @@ mod tests {
             &["test", "--watch"],
             &["run", "build", "-w"],
             &["--version"],
-            &["x", "eslint", "."],
+            &["x", "prettier", "."],
             &["scripts/deploy.js"],
             &["scripts/build.js", "--watch"],
         ] {
@@ -1583,18 +1688,98 @@ mod tests {
     #[test]
     fn preserves_raw_argument_bytes_without_lossy_conversion() {
         let invalid_entry = OsString::from_vec(b"scripts/build.js\xff".to_vec());
-        assert_eq!(classify("node", &[invalid_entry]), None);
+        assert_eq!(classify("node", &[invalid_entry], false), None);
 
         let invalid_tool = OsString::from_vec(vec![0xff]);
         let argv = vec![OsString::from("exec"), invalid_tool];
-        assert_eq!(classify("pnpm", &argv), None);
+        assert_eq!(classify("pnpm", &argv, false), None);
 
         let dir = OsString::from_vec(vec![b'p', 0xff]);
         let argv = vec![OsString::from("--dir"), dir, OsString::from("build")];
-        assert_eq!(classify("pnpm", &argv), Some(Profile::Build));
+        assert_eq!(classify("pnpm", &argv, false), Some(Profile::Build));
 
         let project = OsString::from_vec(b"tsconfig.\xff".to_vec());
         let argv = vec![OsString::from("-b"), project];
-        assert_eq!(classify("tsc", &argv), Some(Profile::Tsc));
+        assert_eq!(classify("tsc", &argv, false), Some(Profile::Tsc));
+    }
+
+    #[test]
+    fn classifies_package_runners_and_their_labels() {
+        for items in [
+            &["tsc", "--noEmit"][..],
+            &["--yes", "-p", "typescript", "tsc", "-b"],
+            &["typescript/bin/tsc"],
+            &["tsc@5.9.2", "--noEmit"],
+        ] {
+            assert_eq!(check("npx", items), Some(Profile::Tsc), "{items:?}");
+        }
+        assert_eq!(check("bunx", &["vitest", "run"]), Some(Profile::Vitest));
+        assert_eq!(
+            check("pnpm", &["dlx", "vite", "build"]),
+            Some(Profile::Vite)
+        );
+        for items in [
+            &["prettier", "--check", "."][..],
+            &["@scope/tool"],
+            &["tsc", "--version"],
+            &["vite"],
+            &["-c", "tsc"],
+            &[],
+        ] {
+            assert_eq!(check("npx", items), None, "{items:?}");
+        }
+        for tool in ["pnpm", "npm", "yarn", "bun"] {
+            assert_eq!(
+                script_label(tool, &args(&["run", "lint"])),
+                Some("lint"),
+                "{tool}"
+            );
+        }
+        assert_eq!(script_label("npx", &args(&["eslint", "."])), Some("lint"));
+        assert_eq!(script_label("npm", &args(&["run", "build"])), None);
+    }
+
+    #[test]
+    fn vitest_without_a_mode_counts_only_when_it_cannot_watch() {
+        for (tool, items) in [
+            ("vitest", &[][..]),
+            ("vitest", &["src/unit.test.ts"]),
+            ("npx", &["vitest"]),
+            ("pnpm", &["vitest", "--project", "web"]),
+            ("node", &["node_modules/vitest/vitest.mjs"]),
+        ] {
+            let items = args(items);
+            assert_eq!(classify(tool, &items, true), Some(Profile::Vitest));
+            assert_eq!(classify(tool, &items, false), None);
+        }
+        for items in [&["--watch"][..], &["watch"], &["--ui"], &["list"]] {
+            assert_eq!(classify("vitest", &args(items), true), None, "{items:?}");
+        }
+    }
+
+    #[test]
+    fn eslint_counts_for_projects_and_not_for_named_files() {
+        for items in [
+            &[][..],
+            &["."],
+            &["src", "--max-warnings", "0"],
+            &["--ext", ".ts", "packages/web"],
+            &["src/**/*.ts"],
+        ] {
+            assert_eq!(check("eslint", items), Some(Profile::Build), "{items:?}");
+        }
+        for items in [
+            &["src/one.ts", "src/two.ts"][..],
+            &["--fix", "one.ts"],
+            &["--version"],
+            &["--print-config", "one.ts"],
+            &["--stdin"],
+        ] {
+            assert_eq!(check("eslint", items), None, "{items:?}");
+        }
+        assert_eq!(
+            check("pnpm", &["exec", "eslint", "."]),
+            Some(Profile::Build)
+        );
     }
 }

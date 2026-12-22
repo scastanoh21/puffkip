@@ -13,6 +13,7 @@ pub mod daemon;
 pub mod dashboard;
 pub mod database;
 pub mod distribution;
+mod docker_vm;
 mod duplicates;
 mod guard;
 pub mod herdr;
@@ -22,6 +23,7 @@ pub mod integrations;
 pub mod ipc;
 mod javascript;
 mod latest;
+mod launchers;
 pub mod learning;
 pub mod legacy;
 mod mascot;
@@ -60,6 +62,7 @@ pub mod views;
 
 pub mod performance;
 mod timeline;
+pub mod trend;
 mod utility;
 pub use timeline::show as show_timeline;
 
