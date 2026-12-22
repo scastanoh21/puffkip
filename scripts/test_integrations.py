@@ -1,4 +1,5 @@
 """Local-only R11 migration and reversible R12 acceptance with synthetic homes."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ def check(home):
 
     def cli(*args, ok=True):
         p = subprocess.run([BIN, *args], env=env, cwd=home, capture_output=True,
-                           timeout=12, text=True, stdin=subprocess.DEVNULL)
+                           timeout=25, text=True, stdin=subprocess.DEVNULL)
         assert (p.returncode == 0) == ok, (args, p.stdout, p.stderr)
         return p.stdout if ok else p.stderr
 
@@ -127,6 +128,246 @@ def check(home):
     assert not state.exists()
 
 
+def has_hook_command(value, needle):
+    return any(
+        isinstance(hook, dict) and needle in str(hook.get("command", ""))
+        and "puffkip" in str(hook.get("command", ""))
+        for hook in value.get("hooks", [])
+    )
+
+
+def hooks(home):
+    home.mkdir(mode=0o700)
+    active = home / "active profile"
+    env = dict(HOME=str(home), CODEX_HOME=str(active), PATH="/usr/bin:/bin")
+
+    def cli(*args, ok=True):
+        p = subprocess.run([BIN, *args], env=env, cwd=home, capture_output=True,
+                           timeout=25, text=True, stdin=subprocess.DEVNULL)
+        assert (p.returncode == 0) == ok, (args, p.stdout, p.stderr)
+        return p.stdout if ok else p.stderr
+
+    def write_bytes(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_bytes(data)
+
+    def line(output, name):
+        return next(l for l in output.splitlines() if l.startswith(name + " ·"))
+
+    def hook_items(path):
+        return json.loads(path.read_text())["hooks"]["PreToolUse"]
+
+    state = home / ".puffkip/integrations.json"
+    skill = home / ".agents/skills/puffkip/SKILL.md"
+    claude_settings = home / ".claude/settings.json"
+    claude_json = home / ".claude.json"
+    codex_hooks = home / ".codex/hooks.json"
+    active_hooks = active / "hooks.json"
+    plugin = home / ".config/opencode/plugins/puffkip.js"
+    link = home / ".claude/skills/puffkip"
+    foreign = b'{"matcher":"Edit","hooks":[{"type":"command","command":"foreign tool"}]}'
+    raw = (b'{\r\n\t"theme": "dark",\r\n\t"hooks": {\r\n\t\t"PreToolUse": [\r\n'
+           b'\t\t\t' + foreign + b'\r\n\t\t]\r\n\t}\r\n}\r\n')
+    write_bytes(claude_settings, raw)
+
+    listing = cli("integrations", "list")
+    for name in ("claude", "codex", "opencode"):
+        assert "· hook off" in line(listing, name), line(listing, name)
+    doctor = cli("doctor")
+    for name in ("claude", "codex", "opencode"):
+        assert "· hook off" in line(doctor, name), line(doctor, name)
+
+    # Preview changes nothing and never asks for a host.
+    preview = cli("integrations", "enable", "claude", "--hooks")
+    assert "Preview only" in preview and "Enable claude.hook" in preview
+    assert claude_settings.read_bytes() == raw
+    assert not state.exists() and not skill.exists() and not link.is_symlink()
+
+    # Enable and disable one client, preserving foreign hooks and exact bytes.
+    result = cli("integrations", "enable", "claude", "--hooks", "--yes")
+    assert "Enable claude.hook" in result
+    enabled = claude_settings.read_bytes()
+    assert foreign in enabled
+    items = hook_items(claude_settings)
+    assert json.loads(foreign) == items[0]
+    assert has_hook_command(items[-1], " hook claude")
+    assert skill.is_file() and link.is_symlink()
+    assert "· hook managed" in line(cli("integrations", "list"), "claude")
+    assert "· hook managed" in line(cli("doctor"), "claude")
+    cli("integrations", "disable", "claude", "--hooks", "--yes")
+    assert claude_settings.read_bytes() == raw
+    assert not skill.exists() and not link.is_symlink() and not state.exists()
+
+    # all --hooks covers only detected clients among the supported three.
+    del env["CODEX_HOME"]
+    cli("integrations", "enable", "all", "--hooks", "--yes")
+    manifest = json.loads(state.read_text())["entries"]
+    assert set(manifest) == {"claude.hook", "claude.link", "shared.skill"}
+    assert claude_settings.read_bytes() != raw
+    assert not codex_hooks.exists() and not active_hooks.exists() and not plugin.exists()
+    cli("integrations", "disable", "all", "--hooks", "--yes")
+    assert claude_settings.read_bytes() == raw and not state.exists()
+    env["CODEX_HOME"] = str(active)
+
+    # Created files are removed and Codex approval is noted in preview and result.
+    preview = cli("integrations", "enable", "codex", "--hooks")
+    assert "Enable codex.hook" in preview
+    assert "Codex asks for approval of new hooks: open Codex and run /hooks" in preview
+    assert not codex_hooks.exists() and not active_hooks.exists()
+    result = cli("integrations", "enable", "codex", "--hooks", "--yes")
+    assert "Codex asks for approval of new hooks: open Codex and run /hooks" in result
+    assert codex_hooks.is_file() and active_hooks.is_file()
+    assert has_hook_command(hook_items(codex_hooks)[-1], " hook codex")
+    assert has_hook_command(hook_items(active_hooks)[-1], " hook codex")
+
+    # CODEX_HOME active and inactive profiles.
+    del env["CODEX_HOME"]
+    inactive_listing = cli("integrations", "list")
+    assert "inactive codex-active" in inactive_listing
+    active_bytes = active_hooks.read_bytes()
+    cli("doctor", "--fix", "--yes")
+    assert active_hooks.read_bytes() == active_bytes
+    cli("integrations", "disable", "all", "--hooks", "--yes")
+    assert not codex_hooks.exists() and active_hooks.exists()
+    assert "codex-active.hook" in state.read_text()
+    env["CODEX_HOME"] = str(active)
+    cli("integrations", "disable", "codex", "--hooks", "--yes")
+    assert not active_hooks.exists() and not state.exists()
+
+    # Opencode plugin file is created, reported, and removed.
+    cli("integrations", "enable", "opencode", "--hooks", "--yes")
+    assert plugin.is_file() and plugin.read_bytes()
+    assert "· hook managed" in line(cli("integrations", "list"), "opencode")
+    assert skill.is_file()
+    cli("integrations", "disable", "opencode", "--hooks", "--yes")
+    assert not plugin.exists() and not skill.exists() and not state.exists()
+
+    # Unrecorded differing plugin files and unsupported clients are refused.
+    write_bytes(plugin, b"// user plugin\n")
+    cli("integrations", "enable", "opencode", "--hooks", "--yes", ok=False)
+    assert plugin.read_bytes() == b"// user plugin\n"
+    plugin.unlink()
+    for name in ("pi", "agy"):
+        error = cli("integrations", "enable", name, "--hooks", "--yes", ok=False)
+        assert "hooks are not available for" in error and name in error and "yet" in error
+    conflict = cli("integrations", "enable", "claude", "--hooks", "--instructions", "--yes", ok=False)
+    assert "instructions" in conflict
+
+    # Edited elements are reported and preserved.
+    cli("integrations", "enable", "claude", "--hooks", "--yes")
+    enabled = claude_settings.read_bytes()
+    data = json.loads(enabled)
+    ours = next(i for i in data["hooks"]["PreToolUse"] if has_hook_command(i, " hook claude"))
+    ours["hooks"][0]["timeout"] = 99
+    edited = json.dumps(data).encode()
+    write_bytes(claude_settings, edited)
+    assert "· hook edited" in line(cli("integrations", "list"), "claude")
+    error = cli("integrations", "disable", "claude", "--hooks", "--yes", ok=False)
+    assert "edited" in error and claude_settings.read_bytes() == edited
+    assert cli("doctor", "--fix", "--yes", ok=False) and claude_settings.read_bytes() == edited
+    write_bytes(claude_settings, enabled)
+    cli("integrations", "disable", "claude", "--hooks", "--yes")
+    assert claude_settings.read_bytes() == raw and not state.exists()
+
+    # Missing entries are reported.
+    cli("integrations", "enable", "claude", "--hooks", "--yes")
+    enabled = claude_settings.read_bytes()
+    claude_settings.unlink()
+    assert "· hook missing" in line(cli("integrations", "list"), "claude")
+    write_bytes(claude_settings, enabled)
+    cli("integrations", "disable", "claude", "--hooks", "--yes")
+
+    # Stale executable paths are repaired by doctor --fix for hooks and plugins.
+    cli("integrations", "enable", "claude", "--hooks", "--yes")
+    data = json.loads(claude_settings.read_text())
+    ours = next(i for i in data["hooks"]["PreToolUse"] if has_hook_command(i, " hook claude"))
+    ours["hooks"][0]["command"] = '"/old/place/puffkip" hook claude 2>/dev/null || true'
+    write_bytes(claude_settings, json.dumps(data).encode())
+    digest = hashlib.sha256(
+        json.dumps(ours, separators=(",", ":"), sort_keys=True).encode()
+    ).hexdigest()
+    manifest = json.loads(state.read_text())
+    manifest["entries"]["claude.hook"]["hash"] = digest
+    write_bytes(state, json.dumps(manifest, indent=2).encode())
+    assert "· hook stale" in line(cli("integrations", "list"), "claude")
+    assert "· hook stale" in line(cli("doctor"), "claude")
+    cli("doctor", "--fix", "--yes")
+    repaired = hook_items(claude_settings)[-1]
+    assert "hook claude" in repaired["hooks"][0]["command"]
+    assert "old/place" not in repaired["hooks"][0]["command"]
+    assert "· hook managed" in line(cli("integrations", "list"), "claude")
+    cli("integrations", "disable", "claude", "--hooks", "--yes")
+    assert claude_settings.read_bytes() == raw
+
+    cli("integrations", "enable", "opencode", "--hooks", "--yes")
+    stale_plugin = b"// stale plugin\n"
+    write_bytes(plugin, stale_plugin)
+    manifest = json.loads(state.read_text())
+    manifest["entries"]["opencode.hook"]["hash"] = hashlib.sha256(stale_plugin).hexdigest()
+    write_bytes(state, json.dumps(manifest, indent=2).encode())
+    assert "· hook stale" in line(cli("integrations", "list"), "opencode")
+    cli("doctor", "--fix", "--yes")
+    assert plugin.read_bytes() != stale_plugin
+    assert "· hook managed" in line(cli("integrations", "list"), "opencode")
+    cli("integrations", "disable", "opencode", "--hooks", "--yes")
+    assert not plugin.exists()
+
+    # Skill retention across MCP and hook combinations.
+    cli("integrations", "enable", "claude", "--host", HOST, "--yes")
+    assert skill.is_file() and link.is_symlink()
+    assert claude_settings.read_bytes() == raw
+    cli("integrations", "disable", "claude", "--yes")
+    assert not skill.exists() and not link.is_symlink()
+
+    cli("integrations", "enable", "claude", "--host", HOST, "--yes")
+    cli("integrations", "enable", "claude", "--hooks", "--yes")
+    cli("integrations", "disable", "claude", "--yes")
+    assert skill.is_file() and link.is_symlink()
+    assert has_hook_command(hook_items(claude_settings)[-1], " hook claude")
+    cli("integrations", "disable", "claude", "--hooks", "--yes")
+    assert not skill.exists() and not link.is_symlink()
+
+    cli("integrations", "enable", "claude", "--host", HOST, "--yes")
+    cli("integrations", "enable", "claude", "--hooks", "--yes")
+    cli("integrations", "disable", "claude", "--hooks", "--yes")
+    assert skill.is_file() and link.is_symlink()
+    assert claude_settings.read_bytes() == raw
+    cli("integrations", "disable", "claude", "--yes")
+    assert not skill.exists() and not link.is_symlink()
+
+    # disable all without --hooks keeps hooks installed, and vice versa.
+    cli("integrations", "enable", "claude", "--host", HOST, "--yes")
+    cli("integrations", "enable", "claude", "--hooks", "--yes")
+    cli("integrations", "disable", "all", "--yes")
+    assert skill.is_file() and link.is_symlink()
+    assert has_hook_command(hook_items(claude_settings)[-1], " hook claude")
+    cli("integrations", "disable", "all", "--hooks", "--yes")
+    assert claude_settings.read_bytes() == raw
+    assert not skill.exists() and not link.is_symlink() and not state.exists()
+
+    # all --hooks across every detected hook-capable client.
+    (home / ".pi/agent").mkdir(parents=True, exist_ok=True, mode=0o700)
+    cli("integrations", "enable", "all", "--hooks", "--yes")
+    manifest = json.loads(state.read_text())["entries"]
+    for key in ("claude.hook", "codex.hook", "codex-active.hook", "opencode.hook"):
+        assert key in manifest
+    assert codex_hooks.is_file() and active_hooks.is_file() and plugin.is_file()
+    cli("integrations", "disable", "all", "--hooks", "--yes")
+    assert claude_settings.read_bytes() == raw
+    assert not codex_hooks.exists() and not active_hooks.exists() and not plugin.exists()
+    assert not skill.exists() and not link.is_symlink() and not state.exists()
+
+    # --auto never installs hooks.
+    (home / ".codex").mkdir(exist_ok=True, mode=0o700)
+    (home / ".config/opencode").mkdir(parents=True, exist_ok=True, mode=0o700)
+    auto = cli("init", "--auto", "--host", HOST, "--dry-run")
+    assert "Enable claude.hook" not in auto and "Enable codex.hook" not in auto
+    assert "Enable opencode.hook" not in auto
+    assert claude_settings.read_bytes() == raw and not state.exists()
+
+
 with tempfile.TemporaryDirectory() as h:
     check(Path(h))
-print("R11 adoption, profile isolation, optional guidance, repairs and rollback passed")
+with tempfile.TemporaryDirectory() as h:
+    hooks(Path(h))
+print("R11 adoption, profile isolation, optional guidance, repairs, hooks and rollback passed")
