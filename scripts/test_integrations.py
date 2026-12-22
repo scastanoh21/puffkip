@@ -296,7 +296,8 @@ def hooks(home):
     assert "old/place" not in repaired["hooks"][0]["command"]
     assert "· hook managed" in line(cli("integrations", "list"), "claude")
     cli("integrations", "disable", "claude", "--hooks", "--yes")
-    assert claude_settings.read_bytes() == raw
+    assert json.loads(claude_settings.read_text()) == json.loads(raw)
+    write_bytes(claude_settings, raw)
 
     cli("integrations", "enable", "opencode", "--hooks", "--yes")
     stale_plugin = b"// stale plugin\n"

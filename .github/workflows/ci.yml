@@ -35,45 +35,49 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           cargo build --locked --bin puffkip
-          python3 scripts/test_detached.py target/debug/puffkip
-          python3 -B scripts/test_terminal.py target/debug/puffkip
-          python3 scripts/test_policy.py
-          python3 scripts/test_database.py
-          python3 scripts/test_dashboard.py
-          python3 scripts/test_settings.py
-          python3 scripts/test_origin.py
-          python3 -B scripts/test_groups.py
-          python3 -B scripts/test_duplicates.py target/debug/puffkip
-          python3 -B scripts/test_fairness.py target/debug/puffkip
-          python3 -B scripts/test_vitals.py target/debug/puffkip
-          python3 -B scripts/test_job_labels.py target/debug/puffkip
-          python3 -B scripts/test_performance.py target/debug/puffkip
-          python3 scripts/test_integrations.py
-          python3 -B scripts/test_hooks.py target/debug/puffkip
-          python3 scripts/test_setup.py
-          python3 scripts/test_updates.py
-          python3 -B scripts/test_coverage.py target/debug/puffkip
+          failed="$RUNNER_TEMP/failed-checks"
+          : > "$failed"
+          check() { "$@" || { echo "::error::failed: $*"; echo "$*" >> "$failed"; }; }
+          check python3 scripts/test_detached.py target/debug/puffkip
+          check python3 -B scripts/test_terminal.py target/debug/puffkip
+          check python3 scripts/test_policy.py
+          check python3 scripts/test_database.py
+          check python3 scripts/test_dashboard.py
+          check python3 scripts/test_settings.py
+          check python3 scripts/test_origin.py
+          check python3 -B scripts/test_groups.py
+          check python3 -B scripts/test_duplicates.py target/debug/puffkip
+          check python3 -B scripts/test_fairness.py target/debug/puffkip
+          check python3 -B scripts/test_vitals.py target/debug/puffkip
+          check python3 -B scripts/test_job_labels.py target/debug/puffkip
+          check python3 -B scripts/test_performance.py target/debug/puffkip
+          check python3 scripts/test_integrations.py
+          check python3 -B scripts/test_hooks.py target/debug/puffkip
+          check python3 scripts/test_setup.py
+          check python3 scripts/test_updates.py
+          check python3 -B scripts/test_coverage.py target/debug/puffkip
           if [ "$RUNNER_OS" = macOS ]; then
             cc scripts/agent_fixture.c -o "$RUNNER_TEMP/agent-fixture"
           fi
-          python3 -B scripts/test_live_labels.py target/debug/puffkip "$RUNNER_TEMP/agent-fixture"
-          python3 -B scripts/test_agents.py target/debug/puffkip
-          python3 -B scripts/test_admission.py target/debug/puffkip
-          python3 -B scripts/test_tabs.py target/debug/puffkip
-          python3 -B scripts/test_peak.py target/debug/puffkip
-          python3 scripts/test_shims.py
+          check python3 -B scripts/test_live_labels.py target/debug/puffkip "$RUNNER_TEMP/agent-fixture"
+          check python3 -B scripts/test_agents.py target/debug/puffkip
+          check python3 -B scripts/test_admission.py target/debug/puffkip
+          check python3 -B scripts/test_tabs.py target/debug/puffkip
+          check python3 -B scripts/test_peak.py target/debug/puffkip
+          check python3 scripts/test_shims.py
           python3 scripts/package.py
           for mask in 0002 0077; do
             (
               umask "$mask"
-              python3 -B scripts/test_io.py target/release/puffkip
-              python3 -B scripts/test_formula.py
-              python3 -B scripts/test_onboard.py target/release/puffkip
-              python3 -B scripts/test_rollback_policy.py target/release/puffkip
+              check python3 -B scripts/test_io.py target/release/puffkip
+              check python3 -B scripts/test_formula.py
+              check python3 -B scripts/test_onboard.py target/release/puffkip
+              check python3 -B scripts/test_rollback_policy.py target/release/puffkip
             )
           done
-          python3 scripts/test_install.py
-          python3 scripts/test_release.py
-          python3 scripts/test_maintenance.py
+          check python3 scripts/test_install.py
+          check python3 scripts/test_release.py
+          check python3 scripts/test_maintenance.py
           cd target/dist
           shasum -a 256 -c *.sha256
+          test ! -s "$failed" || { cat "$failed"; exit 1; }
