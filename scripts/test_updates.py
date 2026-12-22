@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 from package import ROOT, pack
 
 BINARY = ROOT / "target/debug/puffkip"
-CURRENT = "0.22.0"
+CURRENT = "0.23.0"
 NEWER = CURRENT.rsplit(".", 1)[0] + ".1"
 API = "https://api.github.com/repos/scastanoh21/puffkip/releases/latest"
 DOWNLOAD = "https://github.com/scastanoh21/puffkip/releases/download"
