@@ -42,6 +42,7 @@ function query(invocation) {
         ["hook", "opencode"],
         {
           encoding: "utf8",
+          cwd: typeof invocation.cwd === "string" ? invocation.cwd : undefined,
           env: invocation.env,
           shell: false,
           timeout: HOOK_TIMEOUT_MS,

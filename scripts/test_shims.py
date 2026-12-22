@@ -491,7 +491,7 @@ def test_agent_fallback_and_small_vitest(home):
     assert snapshot(home) == before, "failed agent fallback created scheduler state"
 
     state_dir = home / ".puffkip"
-    state_dir.mkdir(mode=0o700)
+    state_dir.mkdir(mode=0o700, exist_ok=True)
     (state_dir / "socket").write_text("not a socket")
     before_small = snapshot(home)
     small_args = ["run", "a.test.ts", "two words.spec.tsx"]

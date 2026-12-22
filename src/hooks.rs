@@ -299,16 +299,19 @@ pub(crate) fn decide(
     let prefix = format!("{} run --agent -- ", quote_prefix_path(&context.executable));
     let mut decisions = Vec::with_capacity(sites.len());
     let mut queued = Vec::new();
+    // Sites that own a slot while they run.
+    let mut holders: Vec<usize> = Vec::new();
     for (index, site) in sites.iter().enumerate() {
         let display = display_site(site);
-        let ancestor = (0..index).any(|earlier| {
-            is_puffkip[earlier]
-                && sites[earlier].at < site.at
-                && !top_level_separator_between(command, sites[earlier].at, site.at)
-        });
-        let (decision, reason) = site_decision(command, resolved[index], ancestor, context);
+        let linked = holders
+            .iter()
+            .any(|&earlier| runs_together(command, earlier, site.at));
+        let (decision, reason) = site_decision(command, resolved[index], linked, context);
         if decision == Decision::Queue {
             queued.push(site.at);
+        }
+        if decision == Decision::Queue || is_puffkip[index] {
+            holders.push(site.at);
         }
         decisions.push(SiteDecision {
             at: site.at,
@@ -352,7 +355,7 @@ pub(crate) fn decide(
 fn site_decision(
     command: &str,
     inner: Option<&[Word]>,
-    ancestor: bool,
+    linked: bool,
     context: &Context,
 ) -> (Decision, &'static str) {
     let Some(inner) = inner else {
@@ -364,7 +367,7 @@ fn site_decision(
     let Some(tool) = program_name(command_word) else {
         return (Decision::Skip, "not a recognized build");
     };
-    if tool == "puffkip" || ancestor {
+    if tool == "puffkip" {
         return (Decision::Skip, "already queued");
     }
     let args: Vec<OsString> = inner[1..]
@@ -379,6 +382,9 @@ fn site_decision(
     }
     if !resolvable(command, command_word, context) {
         return (Decision::Skip, "not found on PATH");
+    }
+    if linked {
+        return (Decision::Skip, "piped with a queued build");
     }
     (Decision::Queue, "queue")
 }
@@ -478,53 +484,59 @@ fn double_quote_for_sh(text: &str) -> String {
     quoted
 }
 
-/// Whether a top-level command separator occurs between two byte offsets.
-fn top_level_separator_between(command: &str, start: usize, end: usize) -> bool {
+/// Whether two sites feed each other through a pipe or process substitution.
+///
+/// Such commands run at the same time and block on each other's data. If each
+/// waited for its own slot, the one holding the slot could never finish. A
+/// command substitution is different: the shell completes it first.
+fn runs_together(command: &str, start: usize, end: usize) -> bool {
     let Some(slice) = command.as_bytes().get(start..end) else {
-        return true;
+        return false;
     };
     let mut index = 0;
     let mut quote = 0u8;
-    let mut depth = 0usize;
+    // One entry per open parenthesis: true for `<(` and `>(`.
+    let mut open: Vec<bool> = Vec::new();
+    let mut piped = false;
     while index < slice.len() {
         let byte = slice[index];
-        if quote == b'\'' {
-            if byte == b'\'' {
-                quote = 0;
-            }
-            index += 1;
-            continue;
-        }
-        if quote == b'"' {
-            if byte == b'\\' {
-                index += 2;
-                continue;
-            }
-            if byte == b'"' {
+        let next = slice.get(index + 1).copied();
+        let previous = index.checked_sub(1).map(|at| slice[at]);
+        if quote != 0 {
+            if byte == b'\\' && quote == b'"' {
+                index += 1;
+            } else if byte == quote {
                 quote = 0;
             }
             index += 1;
             continue;
         }
         match byte {
-            b'\\' => {
-                index += 2;
-                continue;
-            }
+            b'\\' => index += 1,
             b'\'' | b'"' => quote = byte,
-            b'$' if slice.get(index + 1) == Some(&b'(') => {
-                depth += 1;
-                index += 2;
-                continue;
+            b'$' | b'<' | b'>' if next == Some(b'(') => {
+                open.push(byte != b'$');
+                index += 1;
             }
-            b'(' if depth > 0 => depth += 1,
-            b')' if depth > 0 => depth -= 1,
-            b';' | b'\n' | b'&' | b'|' if depth == 0 => return true,
+            b'(' if !open.is_empty() => open.push(false),
+            b')' => {
+                open.pop();
+            }
+            _ if !open.is_empty() => {}
+            // `2>&1`, `&>file` and `>|file` are redirections.
+            b'&' if matches!(previous, Some(b'<' | b'>')) || next == Some(b'>') => {}
+            b'|' if previous == Some(b'>') => {}
+            b'|' if next == Some(b'&') => {
+                piped = true;
+                index += 1;
+            }
+            b'|' if next != Some(b'|') => piped = true,
+            b';' | b'\n' | b'&' | b'|' => return false,
             _ => {}
         }
         index += 1;
     }
-    false
+    piped || open.contains(&true)
 }
 
 /// The text of the managed OpenCode plugin for this executable.
@@ -665,26 +677,52 @@ mod tests {
     }
 
     #[test]
-    fn skips_sites_inside_a_puffkip_command_substitution() {
-        let command = "puffkip run -- echo $(/opt/tools/cargo build)";
-        let inner = command.find("/opt/tools/cargo").expect("inner");
-        let sites = vec![
-            site(
-                0,
-                vec![
-                    literal("puffkip"),
-                    literal("run"),
-                    literal("--"),
-                    literal("echo"),
-                    raw("$(/opt/tools/cargo build)"),
-                ],
+    fn builds_that_feed_each_other_share_one_reservation() {
+        let (cargo, pnpm) = ("/opt/tools/cargo build", "/opt/tools/pnpm test");
+        let run = "/opt/bin/puffkip run --agent -- ";
+        // Joined by a pipe or process substitution: only the first one waits.
+        for (command, expected) in [
+            (
+                format!("{cargo} 2>&1 | {pnpm}"),
+                format!("{run}{cargo} 2>&1 | {pnpm}"),
             ),
-            site(inner, literal_words(&["/opt/tools/cargo", "build"])),
-        ];
-        let analysis = decide(command, &context("/opt/bin/puffkip"), scan_with(sites));
+            (
+                format!("{cargo} |& tee 'a;b' | {pnpm}"),
+                format!("{run}{cargo} |& tee 'a;b' | {pnpm}"),
+            ),
+            (
+                format!("{pnpm} <({cargo})"),
+                format!("{run}{pnpm} <({cargo})"),
+            ),
+            // The shell finishes a command substitution before the outer build.
+            (
+                format!("{pnpm} \"$({cargo})\""),
+                format!("{run}{pnpm} \"$({run}{cargo})\""),
+            ),
+            (
+                format!("puffkip run -- echo $({cargo})"),
+                format!("puffkip run -- echo $({run}{cargo})"),
+            ),
+            // Separate commands each take their turn.
+            (
+                format!("{cargo} | tail -5; {pnpm}"),
+                format!("{run}{cargo} | tail -5; {run}{pnpm}"),
+            ),
+            (
+                format!("{cargo} || {pnpm}"),
+                format!("{run}{cargo} || {run}{pnpm}"),
+            ),
+        ] {
+            let analysis = decide(&command, &context("/opt/bin/puffkip"), crate::shell::sites);
+            assert_eq!(analysis.command, Some(expected), "{command}");
+        }
+        let piped = format!("puffkip run -- {cargo} | {pnpm}");
+        let analysis = decide(&piped, &context("/opt/bin/puffkip"), crate::shell::sites);
         assert_eq!(analysis.command, None);
-        assert_eq!(analysis.sites[1].decision, Decision::Skip);
-        assert_eq!(analysis.sites[1].reason, "already queued");
+        assert_eq!(
+            analysis.sites.last().unwrap().reason,
+            "piped with a queued build"
+        );
     }
 
     #[test]

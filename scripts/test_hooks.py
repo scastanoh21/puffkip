@@ -13,7 +13,8 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BINARY = ROOT / "target/debug/puffkip"
-MAX_TIME = 1.0
+# The OpenCode plugin gives up after three seconds.
+MAX_TIME = 3.0
 
 
 def clean_env(home, path_dirs, **extra):
@@ -217,7 +218,8 @@ def test_scanner_cases(home, env, prefix):
         output = cli(["--json", "hook", "explain", command], home, env)
         data = json.loads(output)
         assert data["input"] == command, (command, data)
-        assert data["output"] == expected, (command, data)
+        # An unchanged command has no output.
+        assert data["output"] == (None if expected == command else expected), (command, data)
 
     missing = clean_env(home, [home / "empty-bin"])
     (home / "empty-bin").mkdir(exist_ok=True)
@@ -291,7 +293,7 @@ def test_protocol_rewrites(home, env, prefix):
         assert_empty(hook(agent, json.dumps(event), home, off), (agent, "disabled"))
 
 
-def test_opencode_plugin(home, env, prefix, scanner_ready):
+def test_opencode_plugin(home, env, prefix):
     node = shutil.which("node")
     if node is None:
         return
@@ -347,10 +349,7 @@ else assert.equal(invocation.command, "pnpm test");
         assert result.returncode == 0, (mode, exe, result.stdout, result.stderr)
 
     expected = f"{prefix} run --agent -- pnpm test"
-    if scanner_ready:
-        run_plugin(str(BINARY), "rewrite", expected)
-    else:
-        run_plugin(str(BINARY), "unchanged")
+    run_plugin(str(BINARY), "rewrite", expected)
     run_plugin(str(home / "missing" / "puffkip"), "unchanged")
 
 
@@ -370,16 +369,10 @@ def main():
 
         test_protocol_edges(home, env)
 
-        explain_text = cli(["hook", "explain", "pnpm test"], home, env)
-        scanner_ready = "not implemented" not in explain_text
-        if not scanner_ready:
-            data = json.loads(cli(["--json", "hook", "explain", "pnpm test"], home, env))
-            assert data["output"] is None and "not implemented" in data["reason"]
-        else:
-            prefix = str(BINARY)
-            test_scanner_cases(home, env, prefix)
-            test_protocol_rewrites(home, env, prefix)
-        test_opencode_plugin(home, env, str(BINARY), scanner_ready)
+        prefix = str(BINARY)
+        test_scanner_cases(home, env, prefix)
+        test_protocol_rewrites(home, env, prefix)
+        test_opencode_plugin(home, env, prefix)
 
     print("hook tests passed")
 

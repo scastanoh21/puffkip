@@ -77,11 +77,14 @@ puffkip integrations disable all --hooks --yes
 The hook leaves a command unchanged when:
 
 * It finds no recognized heavy build, or the command is already wrapped in `puffkip`.
+* A build reads from or writes to another queued build through a pipe or process substitution. Both must run at the same time, so only the first one takes a reservation.
 * The command is a small test run: one Vitest invocation over one or two named test files, without coverage, watch, workspace, filters or similar options. Shims and `run --agent` also launch these directly.
 * It does not understand the shell syntax, such as unsupported constructs, unbalanced quoting, a NUL byte or a command over 256 KiB. The scanner was checked against an independent shell parser on 5,811 real commands with no wrong insertion point.
 * The command is a shell script file such as `./build.sh` or `bash build.sh`, or another form it does not classify. The hook does not read script or package files.
 * A bare tool name is not found on PATH, unless the command contains a path or a `PATH=` assignment.
 * `PUFFKIP_HOOK=off` is set in the hook's environment.
+
+A shell function or alias named like a build tool is not used once the hook rewrites that call: Puffkip starts the program found on `PATH`. Set `PUFFKIP_HOOK=off` if you depend on such a function.
 
 Permission rules in the client see the rewritten command. A rule written for the original command, such as `Bash(pnpm test:*)`, may prompt again because the line now starts with the Puffkip executable. Add a rule for the rewritten form if you need prompt-free runs. The hook never approves or denies a command itself. Codex receives `permissionDecision: "allow"` only because Codex 0.179 ignores a rewritten command without it; Codex still runs its own approval checks on the new command. On OpenCode, a managed plugin at `~/.config/opencode/plugins/puffkip.js` uses the `create.before` shell hook and leaves the command alone on error or timeout. Codex, Claude Code and OpenCode are supported. Pi, Oh My Pi (`omp`) and Antigravity (`agy`) have no hook yet.
 
