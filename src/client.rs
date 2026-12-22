@@ -763,6 +763,13 @@ fn bind_child(
     Ok(())
 }
 
+/// What became of a granted run.
+enum Permitted {
+    Ended(i32),
+    /// A sandbox hides the child, so it was never started. The slot is free.
+    Confined(io::Error),
+}
+
 fn run_permitted<E>(
     connection: &mut Connection,
     id: &str,
@@ -771,7 +778,7 @@ fn run_permitted<E>(
     argv: &[OsString],
     mode: Launch,
     env: &E,
-) -> io::Result<i32>
+) -> io::Result<Permitted>
 where
     E: ExecutionEnvironment + ?Sized,
 {
@@ -803,6 +810,9 @@ where
         Err(error) => {
             drop(gated);
             finish_job(connection, id, ticket, SPAWN_FAILURE_CODE)?;
+            if mode.agent && error.kind() == io::ErrorKind::PermissionDenied {
+                return Ok(Permitted::Confined(error));
+            }
             return Err(error);
         }
     };
@@ -827,7 +837,7 @@ where
         drop(gated);
         if mode.agent && connection_lost(&error) {
             let _ = writeln!(io::stderr(), "{}", scheduler_gone_notice(ticket));
-            return Ok(EX_TEMPFAIL);
+            return Ok(Permitted::Ended(EX_TEMPFAIL));
         }
         return Err(error);
     }
@@ -866,7 +876,7 @@ where
             io::stderr(),
             "puffkip: MainExit unconfirmed for ticket #{ticket}, child exited {code}"
         );
-        return Ok(code);
+        return Ok(Permitted::Ended(code));
     }
     // A group member can be exiting while the platform enumerates it.
     // Retry only the read, after MainExit. Keep the reservation until a
@@ -879,7 +889,7 @@ where
             io::stderr(),
             "puffkip: could not verify that ticket #{ticket} released its processes ({error}), child exited {code}"
         );
-        Ok(code)
+        Ok(Permitted::Ended(code))
     };
     loop {
         let group_alive = match env.group_alive(&identity) {
@@ -913,7 +923,7 @@ where
             "puffkip: Finish unconfirmed for ticket #{ticket}, child exited {code}"
         );
     }
-    Ok(code)
+    Ok(Permitted::Ended(code))
 }
 
 fn bypass(error: &io::Error, scoped: bool, agent: bool, policy: Option<&str>) -> bool {
@@ -1222,7 +1232,18 @@ where
         ));
     }
 
-    run_permitted(&mut connection, id, ticket, bytes, argv, mode, env)
+    match run_permitted(&mut connection, id, ticket, bytes, argv, mode, env)? {
+        Permitted::Ended(code) => Ok(code),
+        Permitted::Confined(error) if daemon_down.as_deref() == Some("fail") => Err(error),
+        Permitted::Confined(error) => {
+            let _ = writeln!(
+                io::stderr(),
+                "puffkip: this sandbox hides the command from Puffkip ({}), running without the queue",
+                short_reason(&error)
+            );
+            launch(argv)
+        }
+    }
 }
 
 fn launch_command(argv: &[OsString]) -> io::Result<i32> {
@@ -3742,6 +3763,46 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(launches, 0);
         server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn agent_run_starts_directly_when_a_sandbox_hides_the_child() {
+        for policy in [None, Some("fail")] {
+            let env = MockEnvironment::new();
+            env.state.borrow_mut().daemon_down = policy.map(str::to_owned);
+            env.state.borrow_mut().inspect_result =
+                MockInspect::Error(io::ErrorKind::PermissionDenied);
+            let id = "agent-confined";
+            let (_dir, path, listener) = test_listener();
+            let server = thread::spawn(move || {
+                let mut stream = synthetic_stream(&listener);
+                grant_permit(&mut stream, id, MIB, 7);
+                expect_finish_ok(&mut stream, id, 7, SPAWN_FAILURE_CODE);
+            });
+            let mut launches = 0usize;
+            let result = execute_with(
+                agent_run_command(id, true, vec![OsString::from("cargo")]),
+                false,
+                &env,
+                |_| {
+                    launches += 1;
+                    Ok(23)
+                },
+                || Ok(path.clone()),
+            );
+            if policy.is_none() {
+                assert_eq!(result.expect("direct run"), 23);
+                assert_eq!(launches, 1);
+            } else {
+                assert_eq!(
+                    result.expect_err("fail policy").kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert_eq!(launches, 0);
+            }
+            assert_eq!(env.state.borrow().start_calls, 0);
+            server.join().expect("synthetic server");
+        }
     }
 
     #[test]

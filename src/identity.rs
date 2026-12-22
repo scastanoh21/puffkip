@@ -25,6 +25,12 @@ pub struct Identity {
     pub parent: u32,
 }
 
+/// Boot value used when a macOS sandbox hides the boot session.
+///
+/// It is equal only to itself, so one confined process can follow its own
+/// children. It never proves anything about identities recorded elsewhere.
+const HIDDEN_BOOT: &str = "macos-hidden";
+
 /// Maximum number of parent links followed while verifying membership.
 const MAX_ANCESTRY_DEPTH: usize = 64;
 
@@ -289,9 +295,13 @@ fn group_alive_with<P: Probe>(probe: &P, leader: &Identity) -> io::Result<bool> 
     if current_boot != leader.boot {
         // Old macOS snapshots used a wall clock timestamp. A change of
         // representation alone cannot prove that the process group is gone.
-        if leader.boot.starts_with("macos:") {
+        // The same holds when either side could not see the boot session.
+        if leader.boot.starts_with("macos:")
+            || leader.boot == HIDDEN_BOOT
+            || current_boot == HIDDEN_BOOT
+        {
             if probe.inspect(leader.pid)?.is_some() || !probe.pids(leader.group)?.is_empty() {
-                return Err(uncertainty("legacy macOS process group may still exist"));
+                return Err(uncertainty("macOS process group may still exist"));
             }
             return Ok(false);
         }
@@ -664,7 +674,12 @@ mod macos {
             )
         };
         if result != 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::EPERM) {
+                Ok(HIDDEN_BOOT.to_owned())
+            } else {
+                Err(error)
+            };
         }
         macos_boot_identity(
             value
@@ -995,6 +1010,22 @@ mod tests {
         assert!(!group_alive_with(&probe, &leader).unwrap());
         probe.insert(identity(101, 1_010, 100, 1));
         assert!(group_alive_with(&probe, &leader).is_err());
+    }
+
+    #[test]
+    fn hidden_boot_follows_own_children_but_proves_no_reboot() {
+        let mut own = identity(100, 1_000, 100, 1);
+        own.boot = HIDDEN_BOOT.into();
+        let mut confined = FixtureProbe::new(HIDDEN_BOOT);
+        assert!(!group_alive_with(&confined, &own).unwrap());
+        confined.insert(own.clone());
+        assert!(group_alive_with(&confined, &own).unwrap());
+
+        let recorded = identity(100, 1_000, 100, 1);
+        assert!(group_alive_with(&confined, &recorded).is_err());
+        let mut open = FixtureProbe::new(BOOT);
+        open.insert(recorded);
+        assert!(group_alive_with(&open, &own).is_err());
     }
 
     #[test]

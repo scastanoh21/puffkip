@@ -53,6 +53,7 @@ jobs:
           check python3 -B scripts/test_performance.py target/debug/puffkip
           check python3 scripts/test_integrations.py
           check python3 -B scripts/test_hooks.py target/debug/puffkip
+          check python3 -B scripts/test_sandbox.py target/debug/puffkip
           check python3 scripts/test_setup.py
           check python3 scripts/test_updates.py
           check python3 -B scripts/test_coverage.py target/debug/puffkip
