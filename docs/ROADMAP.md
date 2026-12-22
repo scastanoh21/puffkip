@@ -698,3 +698,27 @@ tracking for 13 checks each. Local macOS pressure delayed the additional
 cases. They passed when native admission reopened without policy changes. The new live-label
 fixture uses an unprivileged sleeper on macOS and Python on Linux to avoid
 platform environment redaction and executable-name restrictions.
+
+## R58–R61 verification · 2026-12-21
+
+Candidate 9671574 passed formatting, strict Clippy and the workspace tests on
+Apple Silicon.
+[CI on macOS and Ubuntu](https://github.com/scastanoh21/puffkip/actions/runs/50974522423)
+ran the same checks and the isolated acceptance scripts, including the new
+pseudo-terminal test for Ctrl-Z, Ctrl-C, pipelines and SIGTERM.
+[Candidate archives](https://github.com/scastanoh21/puffkip/actions/runs/50974522890)
+passed checksum checks. The packaged binary passed the terminal test on
+Apple Silicon and Linux amd64. On Linux it also ran a command from a
+Bubblewrap sandbox with its own PID namespace, which 0.21.0 rejects.
+
+An earlier candidate with the same storage format opened copies of two real
+databases, ran a job, returned to 0.21.0 and came forward again. Both copies
+passed the integrity check. The live daemons were not changed.
+
+An independent read-only review of the core found no path that replays a
+command or releases a live reservation. Six of its eight findings were fixed.
+Two limits remain on macOS. A Docker reservation is not refreshed while it
+waits, and it assumes that the engine's own machine is recognized.
+
+The effect on waits is not measured yet. Read it with
+`puffkip trend --by policy` once 0.22.0 runs on each host.
