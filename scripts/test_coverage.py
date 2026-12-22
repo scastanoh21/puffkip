@@ -122,7 +122,7 @@ def assert_enabled_shims(managed, binary, expected):
 
 
 def assert_enabled_standard_shims(managed, binary):
-    assert_enabled_shims(managed, binary, STANDARD)
+    assert_enabled_shims(managed, binary, [*STANDARD, "npx"])
 
 
 def parse_fake_codex(
@@ -614,7 +614,7 @@ def test_extended_profile_check(binary):
         assert_no_daemon_state(home)
         print(
             "extended profile default arrays stay at seven standard tools and "
-            "--tools reports all thirteen managed shims OK"
+            "--tools reports every managed shims OK"
         )
 
 

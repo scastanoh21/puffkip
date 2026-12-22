@@ -102,7 +102,7 @@ printf '{"address":"%s","state":"live","parent":"tcf"}\\n' "$3"
         def preview(**e):
             return ask("origin",**e)["origin"]
         saved = ask("origin",str(ticket))["origin"]
-        assert saved == preview(**extra)
+        assert saved == preview(**extra), (saved, preview(**extra))
         assert saved["launcher"]["value"]=="Herdr Core"
         assert saved["parent"]["value"] and saved["worktree"]["value"]
         moved = preview(**(extra|dict(HC_TERMINAL_ID="t121")))

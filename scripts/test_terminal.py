@@ -21,6 +21,9 @@ class Shell:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(cwd)
+            # A background caller leaves these ignored, and exec keeps that.
+            for number in (signal.SIGINT, signal.SIGQUIT):
+                signal.signal(number, signal.SIG_DFL)
             os.execve("/bin/bash", ["bash", "--noprofile", "--norc", "-i"], env)
         self.text = ""
         self.expect(PROMPT)

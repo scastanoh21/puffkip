@@ -260,7 +260,7 @@ def test_profiles_and_shell(home):
     )
     assert_profile(shims, STANDARD_LINKS)
     assert resolved_after_rc(home, env, "cargo", cwd=project) == shims / "cargo"
-    for tool in ("node", "rustc", *POLYGLOT):
+    for tool in set(MANAGED) - set(STANDARD_LINKS):
         assert resolved_after_rc(home, env, tool, cwd=project) == mise / tool
     paths = path_after_rc(home, env, cwd=project)
     assert paths.count(str(shims)) == 1, paths

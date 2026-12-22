@@ -454,7 +454,7 @@ fn findings(p: &Period) -> Vec<String> {
     let span_days = ((p.to - p.from) as f64 / DAY_MS as f64).max(1.0);
     if p.idle_memory_ms as f64 / span_days > 1_800_000.0 {
         list.push(format!(
-            "{}: the host was idle for {:.1} h while jobs waited for memory. Check what else uses memory, or raise --backfill-mib.",
+            "{}: the host was idle for {:.1} h while jobs waited for memory. Check what else uses memory and which jobs reserve far above their peak.",
             p.label,
             hours(p.idle_memory_ms)
         ));
