@@ -142,6 +142,7 @@ pub fn decide_with_ceiling(input: Input<'_>, ancestor_limit_bytes: Option<u64>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::Reservation;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
