@@ -52,6 +52,7 @@ const FAMILIES: [(&str, &[&str]); 5] = [
             "onboard",
             "init",
             "integrations",
+            "hook",
             "shims",
             "agent",
             "agents",
@@ -177,6 +178,9 @@ enum Action {
     /// Inspect or manage local client connections and optional guidance.
     #[command(subcommand)]
     Integrations(integrations::Command),
+    /// Queue recognized builds from an agent's shell tool, or explain a command.
+    #[command(subcommand)]
+    Hook(puffkip::hooks::Command),
     /// Detect agent coverage and preview launcher setup or repair.
     #[command(subcommand)]
     Agents(puffkip::agents::Command),
@@ -369,6 +373,7 @@ fn run() -> io::Result<i32> {
             setup::execute(options, cli.json)
         }
         Action::Init(options) => integrations::wizard(options, cli.json),
+        Action::Hook(cmd) => puffkip::hooks::execute(cmd, cli.json),
         Action::Integrations(cmd) => integrations::execute(cmd, cli.json),
         Action::Shims(cmd) => integrations::shim_command(cmd, cli.json),
         Action::Client(ClientCommand::Doctor { fix: true, yes, .. }) => {

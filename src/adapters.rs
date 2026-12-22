@@ -130,6 +130,7 @@ pub fn execute(tool: &str, args: Vec<OsString>) -> io::Result<i32> {
                 mode: None,
                 mib: session_mib(std::env::var_os("PUFFKIP_ADAPTER_MIB"))?,
                 scope: false,
+                agent: false,
                 argv,
             },
             false,
@@ -279,6 +280,17 @@ pub(crate) fn profile(tool: &str, args: &[OsString]) -> Option<Profile> {
 pub(crate) fn profile_here(tool: &str, args: &[OsString]) -> Option<Profile> {
     use std::io::IsTerminal;
     classify(tool, args, !io::stdin().is_terminal())
+}
+
+/// Classify a command an agent is about to run without a terminal.
+pub(crate) fn profile_once(tool: &str, args: &[OsString]) -> Option<Profile> {
+    classify(tool, args, true)
+}
+
+/// A Vitest call limited to one or two named test files. It is cheaper to run
+/// than to queue, so shims, hooks and `run --agent` launch it directly.
+pub(crate) fn small(_tool: &str, _args: &[OsString]) -> bool {
+    false
 }
 
 fn classify(tool: &str, args: &[OsString], once: bool) -> Option<Profile> {

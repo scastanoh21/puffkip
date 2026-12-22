@@ -60,6 +60,9 @@ pub enum ClientCommand {
         /// Opt in to verified Linux systemd user scope limits; fail closed if unavailable.
         #[arg(long)]
         scope: bool,
+        /// Run directly, with a notice, when the local scheduler cannot be reached.
+        #[arg(long, conflicts_with = "scope")]
+        agent: bool,
         /// Command and arguments, supplied after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<OsString>,
@@ -174,6 +177,7 @@ where
             id,
             mib,
             scope,
+            agent: _,
             argv,
         } => {
             if argv.is_empty() {
@@ -1848,6 +1852,7 @@ mod tests {
                 id: None,
                 mib: None,
                 scope: false,
+                agent: false,
                 argv: argv.clone(),
             },
             false,
@@ -1869,6 +1874,7 @@ mod tests {
                 id: Some("ignored-for-bypass".to_owned()),
                 mib: Some(0),
                 scope: false,
+                agent: false,
                 argv: vec![OsString::from("cargo"), OsString::from("build")],
             },
             false,
@@ -1893,6 +1899,7 @@ mod tests {
                 id: Some("bad id".to_owned()),
                 mib: None,
                 scope: false,
+                agent: false,
                 argv: vec![OsString::from("synthetic-tool")],
             },
             false,
@@ -1914,6 +1921,7 @@ mod tests {
                 id: None,
                 mib: None,
                 scope: true,
+                agent: false,
                 argv: vec![OsString::from("synthetic-tool")],
             },
             false,
@@ -1937,6 +1945,7 @@ mod tests {
                 id: Some("job-1".to_owned()),
                 mib: Some(1),
                 scope: false,
+                agent: false,
                 argv: vec![OsString::from("cargo"), OsString::from("build")],
             },
             false,
@@ -2036,6 +2045,7 @@ mod tests {
                 id,
                 mib,
                 scope,
+                agent: false,
                 argv,
             } => {
                 assert!(id.is_none());
@@ -2054,6 +2064,7 @@ mod tests {
                 id,
                 mib,
                 scope,
+                agent: false,
                 argv,
             } => {
                 assert_eq!(id.as_deref(), Some("build_1"));
