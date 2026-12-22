@@ -568,19 +568,19 @@ impl PressureTracker {
         }
 
         // A retained level is old news once the kernel reports another one. A
-        // new alert counts unless it is known to be only a warning.
+        // new alert counts unless it is known to be only a warning. macOS may
+        // never deliver an alert to this process, so a level that is still
+        // unknown says nothing: the sampled kernel level is the evidence.
         let critical = sysctl_level == Some(LEVEL_CRITICAL)
             || (fresh_alert
                 && notification.is_some_and(|snapshot| snapshot.level != LEVEL_WARNING));
-        let unknown_alert = notification
-            .is_some_and(|snapshot| !matches!(snapshot.level, LEVEL_NORMAL..=LEVEL_CRITICAL));
         let heavy_swap = swap_bytes_per_sec.is_some_and(|rate| rate >= SWAP_CLOSE_BYTES_PER_SEC);
         let quiet = !skip_thresholds
             && !stale_gap
             && swap_bytes_per_sec.is_some_and(|rate| rate < SWAP_RECOVER_BYTES_PER_SEC);
         // Kernel warnings come and go for hours on a busy Mac. Severity has
         // its own calm window, so a warning cannot keep an old burst alive.
-        if critical || unknown_alert || pressure_unavailable || heavy_swap {
+        if critical || pressure_unavailable || heavy_swap {
             self.severe = true;
             self.severe_calm_since_ms = None;
         } else if quiet {
@@ -2606,14 +2606,14 @@ mod tests {
         );
         assert!(critical.closed && !critical.mild);
 
-        // Unknown, missing and unavailable evidence is never mild.
+        // A new alert of unknown level and missing evidence are never mild.
         let mut unknown_notification = PressureTracker::default();
         observe(&mut unknown_notification, 0, 0, normal, Some(LEVEL_WARNING));
         let unknown = observe(
             &mut unknown_notification,
             500,
             0,
-            notification(LEVEL_UNKNOWN, 0),
+            notification(LEVEL_UNKNOWN, 1),
             Some(LEVEL_WARNING),
         );
         assert!(unknown.closed && !unknown.mild);
@@ -2678,6 +2678,18 @@ mod tests {
             Some(LEVEL_WARNING),
         );
         assert!(calm_warning.closed && !calm_warning.mild);
+    }
+
+    #[test]
+    fn lasting_warning_is_mild_when_no_alert_was_ever_delivered() {
+        let silent = notification(LEVEL_UNKNOWN, 0);
+        let mut tracker = PressureTracker::default();
+        observe(&mut tracker, 0, 0, silent, Some(LEVEL_NORMAL));
+        observe(&mut tracker, 1_000, 0, silent, Some(LEVEL_NORMAL));
+        let warning = observe(&mut tracker, 2_000, 0, silent, Some(LEVEL_WARNING));
+        assert!(warning.closed && warning.mild);
+        let critical = observe(&mut tracker, 3_000, 0, silent, Some(LEVEL_CRITICAL));
+        assert!(critical.closed && !critical.mild);
     }
 
     #[test]
