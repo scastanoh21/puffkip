@@ -6,6 +6,7 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  # Later steps still run after a failure, so one run shows every problem.
   verify:
     strategy:
       fail-fast: false
@@ -23,12 +24,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: python3 -B scripts/third_party.py --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --no-fail-fast
       - name: Exercise usage tracking under process churn
+        if: ${{ !cancelled() }}
         run: cargo test --locked --test usage_churn
       - name: Exercise bounded CLI queue with synthetic readings
+        if: ${{ !cancelled() }}
         run: cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture
       - name: Build and verify native archive without publishing
+        if: ${{ !cancelled() }}
         run: |
           cargo build --locked --bin puffkip
           python3 scripts/test_detached.py target/debug/puffkip

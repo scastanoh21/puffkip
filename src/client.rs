@@ -3696,6 +3696,7 @@ mod tests {
         assert_eq!(code, 5);
         assert_eq!(launches, 1);
 
+        let env = MockEnvironment::new();
         let mut launches = 0usize;
         let error = execute_with(
             agent_run_command("plain-no-bypass", false, argv.clone()),

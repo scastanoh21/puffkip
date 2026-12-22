@@ -2222,17 +2222,16 @@ env = { KEEP = "yes" }
         }
 
         // Foreign hooks survive a middle removal byte for byte.
+        let after = json!({"matcher": "Read", "hooks": [{"type": "command", "command": "after"}]});
         let middle = format!(
             "{{\n\t\"hooks\": {{\n\t\t\"PreToolUse\": [\n\t\t\t{},\n\t\t\t{},\n\t\t\t{}\n\t\t]\n\t}}\n}}\n",
-            foreign,
-            ours,
-            json!({"matcher": "Read", "hooks": [{"type": "command", "command": "after"}]})
+            foreign, ours, after
         );
         let removed =
             array_remove("json", &middle, "hooks.PreToolUse", &is_our_hook, false).unwrap();
         assert!(!removed.contains("hook claude"));
-        assert!(removed.contains("\t\t\t{\"matcher\":\"Edit\",\"hooks\":[{\"type\":\"command\",\"command\":\"other\"}]},\n"));
-        assert!(removed.contains("\t\t\t{\"matcher\":\"Read\",\"hooks\":[{\"type\":\"command\",\"command\":\"after\"}]}\n"));
+        assert!(removed.contains(&format!("\t\t\t{foreign},\n")));
+        assert!(removed.contains(&format!("\t\t\t{after}\n")));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&removed).unwrap()["hooks"]["PreToolUse"]
                 .as_array()
@@ -2283,7 +2282,7 @@ env = { KEEP = "yes" }
         );
         assert_eq!(
             array_remove("json", &nested, "hooks.PreToolUse", &is_our_hook, false).unwrap(),
-            "{\"hooks\":{\"PreToolUse\":[]}}"
+            "{\"hooks\": {\"PreToolUse\":[]}}"
         );
 
         let pretty = "{\n\t\"theme\": \"dark\"\n}\n";
