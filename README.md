@@ -23,7 +23,7 @@ Several coding agents on one laptop or server will happily start three type-chec
 
 ## Quickstart
 
-Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.21.0. Check the installed version before using features described here.
+Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.22.0. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -108,6 +108,8 @@ guide](docs/INTEGRATIONS.md) for Orca and Herdr.
 * cancellation reasons, the final blocker per ticket and `blocker_ms`, the time accumulated per blocker from each ticket's retained blocker history.
 * `utility` groups jobs started in the window by observed agent and short project code. It includes cumulative wait, pressure waits, sampled RSS peaks, reservation error and incidents.
 * `external` counts retained external episodes separately. An unavailable ledger is distinct from a measured zero.
+
+`puffkip trend` follows the same figures by day, or by daemon version and policy with `--by policy`, so everyday use shows whether a change helped. See [trend](docs/OPERATIONS.md#trend).
 
 `puffkip timeline 42` shows one ticket's timing and blocker changes. Local jobs with a positive process-tree RSS sample also report a peak and reservation ratio, including commands outside the learning profiles. A missing sample stays unknown. Short spikes can fall between scans. Unclassified commands never train a build profile. Tickets from before the upgrade that introduced timelines have no timing data.
 

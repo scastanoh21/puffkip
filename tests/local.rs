@@ -358,6 +358,7 @@ printf '<%s>' "$@"
                 .env("HOME", root)
                 .env("PUFFKIP_HOME", root)
                 .env("MISE_FIXTURE", "active")
+                .env("DOCKER_HOST", "tcp://127.0.0.1:1")
                 .output()
                 .unwrap();
             (result, now.elapsed())
@@ -427,7 +428,7 @@ export PUFFKIP_ADAPTER_MIB=0
 if pnpm build; then exit 96; fi
 tsc --watch
 vite dev
-vitest
+vitest --watch
 pnpm exec tsc -b --watch
 node server.js
 docker compose up -d
@@ -1205,6 +1206,8 @@ fn explicit_compose_run_skips_shim_and_books_one_external_job() {
             .env("HOME", home)
             .env("PUFFKIP_HOME", home)
             .env("PATH", std::env::join_paths([&shim, &bin]).unwrap())
+            // An engine that cannot be measured keeps the fixed reservation.
+            .env("DOCKER_HOST", "tcp://127.0.0.1:1")
             .args(argv)
             .output()
             .unwrap();

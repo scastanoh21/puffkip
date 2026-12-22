@@ -11,6 +11,20 @@
 | R52 | [0.19.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.19.0) | Sampled peak RSS for unclassified work and post-exit checks |
 | R53–R56 | [0.20.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.20.0) | Agent launchers, external incidents, learning and session visibility |
 | R57 | [0.21.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.21.0) | Live queue and execution times |
+| R58–R61 | 0.22.0, unreleased | Reliability, idle-host scheduling, wider coverage and continuous measurement |
+
+## R58–R61 · Reliability and continuous measurement
+
+| Round | Operator question | Outcome | Metric it should move |
+| --- | --- | --- | --- |
+| R58 | Why did a command disappear, or the service stop? | Client disconnects never stop the daemon. Late answers requeue. Ctrl-Z, Ctrl-C and SIGTERM act on the whole run. Sandboxes with a PID namespace and new Terminal tabs can submit | `LOST` tickets, weekly `Uncertain` events |
+| R59 | Why is the host idle with jobs waiting? | After three idle seconds any fitting job may pass one blocked by memory. High-water marks fade. Docker on macOS reserves what its virtual machine can still grow | `IDLE`, p95 wait, `reserved / actual_peak` ratio |
+| R60 | Why did this build bypass the queue? | `npx` shim, project binaries, wrapped commands and more tool forms. Doctor names covered agents whose builds escaped | External builds, per-tool coverage % |
+| R61 | Did the last change help? | `puffkip trend` by day, or by daemon version and policy | All of the above |
+
+Left out on purpose: splitting `dashboard.rs`, which changes nothing for operators, crediting resident memory on macOS, and a separate Docker limit. Resident credit and the Docker limit need evidence from `trend` first.
+
+The coordinator implemented these rounds directly, without workers.
 
 ## R57 · Live job clocks
 
@@ -20,7 +34,7 @@ The overview and Jobs list show running time since start or waiting time since s
 
 ## Outcome metrics
 
-Rounds are judged by what operators observe on a real host over a week, not by features shipped. Read these five numbers on each execution host before and after a round. A round that moves none of them needs a stated reason.
+Rounds are judged by what operators observe on real hosts, not by features shipped. Normal use supplies the data and no measuring period holds back the next round. `puffkip trend --by policy` compares each version and policy with the previous ones. Read these five numbers on each execution host before and after a round. A round that moves none of them needs a stated reason.
 
 | Outcome | Target direction | Where to read it today |
 | --- | --- | --- |

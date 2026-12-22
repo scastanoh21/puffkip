@@ -1659,15 +1659,16 @@ mod tests {
         );
 
         let detailed_text = render_report(&report, false, true);
+        let n = shims::MANAGED.len();
         assert!(detailed_text.contains("Inherited coverage: 0/7"));
         assert!(detailed_text.contains("Effective coverage: 7/7"));
         assert!(detailed_text.contains(&format!(
-            "Real tools: 13/13 ({})",
+            "Real tools: {n}/{n} ({})",
             shims::MANAGED.join(", ")
         )));
-        assert!(detailed_text.contains(
-            "Installed tool coverage: inherited 0/13 (missing), effective 13/13 (covered)"
-        ));
+        assert!(detailed_text.contains(&format!(
+            "Installed tool coverage: inherited 0/{n} (missing), effective {n}/{n} (covered)"
+        )));
 
         // Even when every extended shim wins on inherited PATH, the legacy
         // arrays and default counts stay limited to the seven standard tools.
@@ -1685,7 +1686,10 @@ mod tests {
         .expect("managed-first extended check");
         assert_eq!(report.inherited, shims::STANDARD.to_vec());
         assert_eq!(report.effective, shims::STANDARD.to_vec());
-        assert_eq!(report.measured(false), (13, 13));
+        assert_eq!(
+            report.measured(false),
+            (shims::MANAGED.len(), shims::MANAGED.len())
+        );
         let text = render_report(&report, false, true);
         assert_eq!(text.lines().next().expect("agent line"), "Agent: omp");
         assert!(text.contains(&format!(

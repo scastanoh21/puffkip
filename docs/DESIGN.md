@@ -24,7 +24,7 @@ Client retains cwd, environment, streams and exact argv. Serialize reservations 
 
 Linux can attach a gated runner to a systemd user scope with MemoryHigh, MemoryMax and MemorySwapMax when available. Check actual controller support. Distinguish OOM by evidence, not exit code alone. macOS needs a process group and descendant reconciliation. Expose uncertainty, retain ambiguous reservations and support explicit audited recovery.
 
-Treat Docker BuildKit as external even if a local docker CLI runs within a scope. Reserve the entire outer operation. Do not assume the builder stopped after a client disconnect. A separate bounded builder is optional. Do not mutate existing Docker state. Distinguish persistent service usage from temporary compilation.
+Treat Docker BuildKit as external even if a local docker CLI runs within a scope. Reserve the entire outer operation. Do not assume the builder stopped after a client disconnect. On macOS the engine runs in a virtual machine that keeps its memory. Reserve only what it can still grow. A separate bounded builder is optional. Do not mutate existing Docker state. Distinguish persistent service usage from temporary compilation.
 
 ## Integrations
 

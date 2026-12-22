@@ -262,9 +262,9 @@ mod tests {
         let latest = value["latest"].as_array().unwrap();
         assert_eq!(latest.len(), 8);
         assert_eq!(latest[0]["agent"], "unknown");
-        assert_eq!(latest[0]["rss_bytes"], 520);
+        assert_eq!(latest[0]["rss_bytes"], MAX_ROWS + 8);
         assert_eq!(latest[1]["agent"], "claude");
-        assert_eq!(latest[7]["rss_bytes"], 513);
+        assert_eq!(latest[7]["rss_bytes"], MAX_ROWS + 1);
         assert!(latest[0].get("pid").is_none());
         assert!(!value["recommendations"].as_array().unwrap().is_empty());
     }

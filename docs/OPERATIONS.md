@@ -41,7 +41,7 @@ python3 -B scripts/formula.py "$ARCHIVE" "$OUTPUT_DIR/puffkip.rb"
 
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.21.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.22.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -346,6 +346,8 @@ Never resubmit work under a fresh ID to bypass a queue or an uncertain reservati
 
 ## Upgrade and rollback
 
+**Before returning to a version earlier than 0.22**, remove the `npx` shim, which older binaries do not recognize: `rm ~/.local/share/puffkip/shims/npx`. The other links keep working.
+
 **Before returning to a version earlier than 0.11**, inspect `puffkip policy show`. Older daemons reject a saved `fairness` field. The 0.11 rollback command checks the saved policy even with the daemon stopped and refuses to switch links or stop a managed service when this field is present. If you choose to remove session rotation, run `puffkip policy set --no-fair --yes`, verify the remaining settings and retry `puffkip rollback`. This preserves concurrency, CPU and backfill settings. Keep the same runtime directory throughout. Installing an older archive directly bypasses the newer CLI's guard.
 
 ### Moving from 0.5.0
@@ -444,7 +446,7 @@ Lowering the limit holds new grants until active reservations drop below the new
 
 * Adaptive mode has 2–8 slots. A missing CPU reading blocks admission. The first valid reading below the high watermark can admit work. At 85% busy the gate closes. After closure it needs three seconds of readings at or below 65%. Missing readings and gaps over 1.5 seconds interrupt recovery. Thresholds are whole percentages with low strictly below high. Memory and swap protections apply independently.
 * Each active job reserves its remaining growth. Only recent Linux private dirty memory from an identified local tree can offset that job's reservation, capped by its RSS and request. Shared pages give no credit. macOS, constrained ancestor budgets, external builds, unknown counters and stale measurements retain the full request. The RSS display is observational and can include shared pages.
-* If only memory blocks the oldest job, the daemon considers the next eight queued requests in order. A fitting request up to 256 MiB may pass. Each skipped job can be passed at most twice, even if a different job later becomes the head. Set either backfill limit to zero to disable memory backfill. Keep session rotation off for strict FIFO among eligible requests. The permitted ranges are 0–1024 MiB and 0–8 passes. A protected job still needs enough free memory to run.
+* If only memory blocks the oldest job, the daemon considers the next eight queued requests in order. A fitting request up to 256 MiB may pass. Each skipped job can be passed at most twice, even if a different job later becomes the head. Once nothing has run for three seconds, any waiting job that fits may start, regardless of size and passes, because an idle host cannot free memory for the blocked one. That job is still tried first at every step. Set either backfill limit to zero to disable both rules. Keep session rotation off for strict FIFO among eligible requests. The permitted ranges are 0–4096 MiB and 0–8 passes. A protected job still needs enough free memory to run.
 * `plan` previews a new tail request. `why ID` evaluates an existing ticket. JSON evidence includes capacity, credit, CPU closure, unresolved work and passes. The dashboard shows blockers in the selected job details. Older clients see the existing pressure and capacity reasons. Profile calibration remains advisory. Drain, stale measurements, memory pressure and uncertain jobs block new grants in both modes.
 
 ## Playwright and a detached Vite build
@@ -489,7 +491,7 @@ A foreground trial can use `puffkip daemon --serial --fair` in a fresh isolated 
 
 * Each eligible session contributes its oldest ticket. Missing, conflicting and legacy session evidence share one FIFO lane. The daemon prefers a session absent from the last 160 distinct sessions served, then the least recently served, breaking ties by ticket. The only session key is the private enqueue digest. Attribution is a scheduling hint. A caller can declare a new session, but cannot override the safety checks or pass bounds.
 * Every grant counts once against each earlier eligible waiter it passes. Cancelled tickets and cooldown holds are ineligible. Passing stops at **2 passes** or **30 seconds** by default, whichever comes first. The ranges are 0–8 and 1–600 seconds. Zero passes disables all overtaking, including backfill. A protected ticket can still wait behind older work. When first eligible in line, it gets the next safe opportunity. No elapsed time guarantees a start.
-* A memory blocker can be crossed only under the adaptive backfill size, scan and pass limits as well. Serial rotation only reorders work that fits. Drain, pressure, CPU, freshness, uncertain ownership, cooldown, slot and memory rules remain in force. The order is fixed at offer time and safety is checked again on confirmation.
+* A memory blocker can be crossed only under the adaptive backfill size, scan and pass limits as well, except on a host idle for three seconds. Serial rotation only reorders work that fits. Drain, pressure, CPU, freshness, uncertain ownership, cooldown, slot and memory rules remain in force. The order is fixed at offer time and safety is checked again on confirmation.
 * For example, with A1 running, then A2, B1, C1 and A3 queued in that order, two passes allow B1 and C1 to start before A2. A3 cannot pass A2. If A2 has aged before the first slot opens, A2 keeps its place.
 * In `why`, inspect `result.Job.decision.evidence.fairness` for `passes`, `max_passes`, `wait_ms`, `aging_ms`, `protected` and the selected ticket if one can run. Check the decision reasons for remaining blockers. The dashboard shows passes and age in the selected job details. A `plan` request has no queued session and previews a tail request.
 * Live policy changes keep queue ages, passes and recent turns. Cancelling a waiter never clears another waiter's passes. A restart reloads the saved policy. Stream-bound pending requests become cancelled and unresolved grants remain fenced. The daemon discards the old turn order and monotonic timers, never recreates those requests and never retries a command.
@@ -566,6 +568,32 @@ R42 adds fields that keep the report honest. Existing fields are unchanged.
 Blocker time uses at most the 16 retained transitions per ticket, so a ticket
 that changed blocker more often undercounts its earliest spans.
 
+### Trend
+
+Normal use is the measurement. `puffkip trend` summarizes the last 14 local
+days, or up to 90 with `--days`. `puffkip trend --by policy` has one row per
+daemon version and policy, so a change can be judged with the work that
+followed it. The daemon records a mark when it starts with a different
+version or policy and when settings change. Work before the first mark
+appears as `before records`.
+
+| Column | Meaning |
+| --- | --- |
+| `JOBS`, `LOST` | Tickets queued in the period, and those that never started |
+| `RUN`, `WAIT` | Added run and wait time |
+| `P50`, `P95` | Wait percentiles over all tickets, including the lost ones |
+| `2+` | Time with two or more jobs at once |
+| `IDLE` | Time with jobs waiting and none running. JSON adds the part behind memory |
+| `R/P` | Median reservation over measured peak |
+| `EXT` | Observed builds outside the queue |
+
+Findings follow the table when the latest period with 20 jobs or more shows a
+long idle wait for memory, many outside builds, frequent under-reservation,
+large over-reservation or many lost tickets. Each one names the next command
+to run. The mix of work differs between periods, so compare more than one
+figure. JSON adds under-reservations and uncertain tickets. The report is
+limited by job retention and contains no ticket, path or project.
+
 ## Sizing and usage after R38
 
 Reduce mode no longer oscillates. With fewer than three trusted local samples
@@ -573,7 +601,9 @@ it keeps the hardware-based initial reservation and host-level peaks. From a
 clean streak of five to ten runs it glides in one direction from that start
 to the evidence target, the largest of 1.5 × p90, 1.25 × the highest retained
 peak, the persistent high-water mark and the class floor, rounded up to
-256 MiB. A fast or partially sampled success neither advances nor breaks the
+256 MiB. Since 0.22.0 the high-water mark comes down by a sixteenth of its
+distance to the current evidence with each trusted run, once the old peak has
+left the retained rows. Failed or partial runs never lower it. A fast or partially sampled success neither advances nor breaks the
 streak. A real failure returns the reservation to at least the fixed size.
 See [project reductions](CALIBRATION.md#project-reductions).
 

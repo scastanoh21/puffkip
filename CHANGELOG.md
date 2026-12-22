@@ -4,6 +4,44 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
+## 0.22.0 · Unreleased
+
+### Reliability (R58)
+
+* A client that leaves while the daemon accepts it no longer stops the macOS service. Only storage errors do.
+* On macOS a new Terminal tab can submit while another job runs. Its root-owned `login` ancestor no longer makes the ancestry unknown.
+* A client that answers an offer late, for example after swapping, returns to its place in the queue. Before, the ticket was cancelled and the command never ran. A failed recheck also requeues.
+* Commands inside a sandbox with its own PID namespace, such as Codex on Linux, can use the queue. The daemon maps their PIDs through `/proc` and accepts only children of the authenticated wrapper.
+* Ctrl-Z suspends the whole run and `fg` resumes it. A pager later in a pipeline keeps the terminal. A signal sent after the main process ended reaches the helpers it left behind, and a second one ends the wrapper.
+* `puffkip run` replaces itself with commands that need no reservation, so signals and exit codes reach them directly.
+* A permission error while checking leftovers no longer hides the exit code of a finished build.
+* An empty SQLite `-shm` file no longer prevents startup.
+
+### Scheduling (R59)
+
+* After three seconds idle, the host runs queued jobs that fit behind one blocked by memory, whatever their size or passes. The blocked job is still tried first at every step. Setting either backfill limit to zero keeps strict order.
+* Learned high-water marks come down. Each trusted run closes a sixteenth of the gap to current evidence once the old peak has left the retained rows. Failed runs never lower them.
+* The second slot stays open while the smallest waiting job fits, instead of closing for an unrelated large one.
+* A request that can never fit no longer hides the jobs behind it.
+* On macOS a Docker build reserves what its virtual machine can still grow plus 512 MiB, up to the previous 6144 MiB. A remote or stopped engine reserves 512 MiB.
+
+### Coverage and diagnosis (R60)
+
+* The standard profile adds an `npx` shim. Run `puffkip shims enable standard --yes` once to link it.
+* `tsc`, `vite` and `vitest` shims find the project's own copy in `node_modules/.bin` when none is on PATH.
+* `npx`, `bunx`, `pnpm dlx` and ESLint over a project are recognized. So are commands behind `env`, `timeout`, `nice`, `nohup`, `mise exec --` and `corepack`. Bare `vitest` counts when its input is not a terminal, where it runs once.
+* Lint and test scripts through npm, yarn and bun learn in their own history, as pnpm already did.
+* `why`, `wait` and `cancel` accept a ticket number.
+* `doctor` reports `coverage_gap=covered_agent` when an agent started covered but its build bypassed the shims, usually because a command put an nvm version first in PATH.
+* The macOS process scan reports `complete`. Processes of other users made it always `partial`.
+
+### Continuous measurement (R61)
+
+* `puffkip trend` compares jobs, waits, idle time, reservations and external builds by day. `--by policy` compares daemon versions and policies, whose changes the daemon now records. The latest period with enough jobs also gets findings.
+* External build history keeps 4096 rows instead of 512.
+
+### Project
+
 * License Puffkip under Apache-2.0 and ship third-party notices in release archives.
 
 ## 0.21.0 · 2026-12-21

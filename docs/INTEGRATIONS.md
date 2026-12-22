@@ -42,7 +42,7 @@ puffkip shims enable extended --yes
 puffkip shims disable --yes
 ```
 
-Standard covers pnpm, cargo, tsc, vite, vitest, docker and docker-compose. Extended adds node and rustc, plus optional links for npm, yarn, bun and go. Those four are never required for launcher validation. Omit `--shell` to leave startup files unchanged. Set `--shell bash` or `--shell zsh` for a managed PATH block. Open a new shell after changes. In CI and SSH sessions use `shims exec` on the execution host after enabling a profile. It prepends `~/.local/share/puffkip/shims` for that command. PATH order after the shims selects the real tool, including mise. Absolute tool paths and clients that reset PATH can bypass shims. Use explicit `puffkip run` where needed. Nested commands still require the daemon's identity checks.
+Standard covers pnpm, cargo, tsc, vite, vitest, docker, docker-compose and npx. Extended adds node, rustc, npm, yarn, bun and go. The npx, npm, yarn, bun and go links are never required for launcher validation. When PATH has no real `tsc`, `vite` or `vitest`, those shims use the nearest `node_modules/.bin` inside the current Git repository. Omit `--shell` to leave startup files unchanged. Set `--shell bash` or `--shell zsh` for a managed PATH block. Open a new shell after changes. In CI and SSH sessions use `shims exec` on the execution host after enabling a profile. It prepends `~/.local/share/puffkip/shims` for that command. PATH order after the shims selects the real tool, including mise. Absolute tool paths and clients that reset PATH can bypass shims. Use explicit `puffkip run` where needed. Nested commands still require the daemon's identity checks.
 
 ## Antigravity CLI
 
@@ -147,16 +147,16 @@ Classification uses argv and known path suffixes. It never evaluates scripts or 
 
 | Command family | Examples admitted | Profile | Examples left alone |
 | --- | --- | --- | --- |
-| TypeScript | `tsc`, `tsc -b`, `pnpm exec tsc -b`, `pnpm typecheck`, `pnpm run typecheck` | tsc | `tsc --showConfig`, `tsc -w` |
-| Lint and test scripts | `pnpm lint`, `pnpm run lint`, `pnpm test`, `pnpm run test` | lint and test use separate learning histories | explicit watch flags, help and dry runs |
+| TypeScript | `tsc`, `tsc -b`, `npx tsc`, `pnpm exec tsc -b`, `pnpm typecheck`, `pnpm run typecheck` | tsc | `tsc --showConfig`, `tsc -w` |
+| Lint and test scripts | `pnpm exec eslint .`, `pnpm lint`, `pnpm run lint`, `pnpm test`, `pnpm run test` | lint and test use separate learning histories | ESLint on named files, explicit watch flags, help and dry runs |
 | Build scripts | `pnpm build`, `pnpm -w run build`, `pnpm --filter app build`, `node scripts/build.mjs` | build | `pnpm install`, `pnpm dev`, `node server.js` |
 | Vite | `vite build`, `pnpm exec vite build` | vite | dev, preview, build --watch |
-| Vitest | `vitest run`, `vitest --run` | vitest | bare vitest, watch, list |
+| Vitest | `vitest run`, `vitest --run`, bare `vitest` without a terminal | vitest | bare `vitest` on a terminal, watch, list |
 | Docker | `docker --context local compose -f compose.yml build`, `docker compose --profile web up -d --build`, `docker-compose build` | docker | up without build, watch, config, dry runs |
 
 Node accepts runtime options before known entries such as `node_modules/typescript/bin/tsc`, `typescript/lib/tsc.js`, `vite/bin/vite.js build`, `vitest/vitest.mjs run` and matching .bin paths. Named scripts/build entries accept js, mjs or cjs. Named scripts/typecheck entries also accept ts, mts or cts. Unknown entry points require explicit sizing. A script called build can still start a server internally. Review the project before opting in.
 
-Local profiles reserve 5120 MiB and Docker reserves 6144 MiB by default. Labeled local observations are segregated by profile and mode. A launcher peak can underestimate a tree. Docker uses fixed external reservations even for Compose. Attached `up --build` retains its grant through CLI exit. Detached services continue consuming host capacity after release. Builders outside the process group cannot be constrained by the CLI scope. A nested local job must fit its verified parent. Nested external builds are refused.
+Local profiles reserve 5120 MiB and Docker reserves 6144 MiB by default. On macOS the engine runs in a virtual machine, so the client asks a local engine for its memory limit and reserves what that machine can still grow plus 512 MiB, never above 6144 MiB. A remote or stopped engine reserves 512 MiB, and one that does not answer keeps the default. Labeled local observations are segregated by profile and mode. A launcher peak can underestimate a tree. Docker uses fixed external reservations even for Compose. Attached `up --build` retains its grant through CLI exit. Detached services continue consuming host capacity after release. Builders outside the process group cannot be constrained by the CLI scope. A nested local job must fit its verified parent. Nested external builds are refused.
 
 `export PUFFKIP_ADAPTER_MIB=512` changes the size for all heavy adapter calls in that test shell and its inheriting children. Use a known safe size and unset it afterwards. Explicit `plan` and `run` take `--mib` independently. Bash 3.2 requires the [private-file example](OPERATIONS.md#cli-examples). Confirm installation with `declare -F pnpm` before relying on it.
 
@@ -320,6 +320,10 @@ same reason under each package manager.
 | Cargo | Built-in short aliases such as `b`, `c`, `t` and `r`, and `cargo nextest run`, `list` and `archive`, with global options before the subcommand | `nextest --help`, `--version`, `show-config`, `self update` |
 | Go | Compiling subcommands | Everything that does not compile |
 | Docker | `docker build`, `docker buildx build` and `bake`, and Compose builds | up without build, watch, config, dry runs |
+
+Classification looks through `env`, `timeout`, `nice`, `ionice`, `nohup`,
+`time`, `caffeinate`, `mise exec --` and `corepack` in an explicit
+`puffkip run`. The command itself runs unchanged.
 
 Aliases defined in a project or user Cargo configuration are not expanded.
 A script named `build` that only prints is still scheduled, and a heavy
