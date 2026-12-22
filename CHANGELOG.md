@@ -12,7 +12,7 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 * On macOS a new Terminal tab can submit while another job runs. Its root-owned `login` ancestor no longer makes the ancestry unknown.
 * A client that answers an offer late, for example after swapping, returns to its place in the queue. Before, the ticket was cancelled and the command never ran. A failed recheck also requeues.
 * Commands inside a sandbox with its own PID namespace, such as Codex on Linux, can use the queue. The daemon maps their PIDs through `/proc` and accepts only children of the authenticated wrapper.
-* Ctrl-Z suspends the whole run and `fg` resumes it. A pager later in a pipeline keeps the terminal. A signal sent after the main process ended reaches the helpers it left behind, and a second one ends the wrapper.
+* Ctrl-Z suspends the whole run, also in a pipeline, and `fg` resumes it. A pager later in a pipeline keeps the terminal. A signal sent after the main process ended reaches the helpers it left behind, and a second one ends the wrapper. Signals ignored by the caller, as with `nohup`, stay ignored.
 * `puffkip run` replaces itself with commands that need no reservation, so signals and exit codes reach them directly.
 * A permission error while checking leftovers no longer hides the exit code of a finished build.
 * An empty SQLite `-shm` file no longer prevents startup.
@@ -20,14 +20,14 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 ### Scheduling (R59)
 
 * After three seconds idle, the host runs queued jobs that fit behind one blocked by memory, whatever their size or passes. The blocked job is still tried first at every step. Setting either backfill limit to zero keeps strict order.
-* Learned high-water marks come down. Each trusted run closes a sixteenth of the gap to current evidence once the old peak has left the retained rows. Failed runs never lower them.
+* Learned high-water marks come down. Each trusted run closes a sixteenth of the gap to current evidence once the old peak has left the retained rows. Failed runs never lower them, and light runs in other projects never hide a peak a project still retains.
 * The second slot stays open while the smallest waiting job fits, instead of closing for an unrelated large one.
 * A request that can never fit no longer hides the jobs behind it.
-* On macOS a Docker build reserves what its virtual machine can still grow plus 512 MiB, up to the previous 6144 MiB. A remote or stopped engine reserves 512 MiB.
+* On macOS a Docker build reserves what its virtual machine can still grow plus 512 MiB, up to the previous 6144 MiB. A remote or stopped engine reserves 512 MiB. The size is read at submission.
 
 ### Coverage and diagnosis (R60)
 
-* The standard profile adds an `npx` shim. Run `puffkip shims enable standard --yes` once to link it.
+* The standard profile adds an `npx` shim. Run `puffkip shims enable standard --yes` once to link it. `puffkip rollback` to an older version asks you to remove that link first, because older binaries would break `npx`.
 * `tsc`, `vite` and `vitest` shims find the project's own copy in `node_modules/.bin` when none is on PATH.
 * `npx`, `bunx`, `pnpm dlx` and ESLint over a project are recognized. So are commands behind `env`, `timeout`, `nice`, `nohup`, `mise exec --` and `corepack`. Bare `vitest` counts when its input is not a terminal, where it runs once.
 * Lint and test scripts through npm, yarn and bun learn in their own history, as pnpm already did.

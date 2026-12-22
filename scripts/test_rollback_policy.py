@@ -10,7 +10,7 @@ from test_origin import CLI, OLD, daemon
 
 
 def test(home):
-    env = dict(PATH="/usr/bin:/bin", HOME=str(home), PUFFKIP_NO_PROCESS_SCAN="1")
+    env = dict(PATH="/usr/bin:/bin", SHELL="/bin/bash", HOME=str(home), PUFFKIP_NO_PROCESS_SCAN="1")
     entry = home / ".local/bin/puffkip"
     root = home / ".local/opt/puffkip"
     # The installer owns every component, including intermediate parents.
@@ -38,6 +38,12 @@ def test(home):
     expected = json.loads(before[2])
     del expected["fairness"]
     assert json.loads(policy.read_bytes()) == expected
+    cli("shims", "enable", "standard", "--shell", "bash", "--yes")
+    npx = home / ".local/share/puffkip/shims/npx"
+    result = sp.run([entry, "rollback"], env=env, cwd=home, capture_output=True, timeout=30)
+    assert result.returncode and b"npx" in result.stderr, result
+    assert (entry.readlink(), previous.readlink()) == before[:2] and npx.is_symlink()
+    npx.unlink()
     cli("rollback")
     assert (entry.readlink(), previous.readlink()) == (before[1], before[0])
     if CLI != OLD:

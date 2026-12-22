@@ -57,7 +57,7 @@ struct Queue {
     finishing: BTreeMap<usize, (Instant, Request)>,
 }
 
-fn respond(socket: &mut UnixStream, host: &str, result: Reply) -> bool {
+fn respond(socket: &mut impl std::io::Write, host: &str, result: Reply) -> bool {
     ipc::send(
         socket,
         &Response {
@@ -255,7 +255,11 @@ impl Queue {
                 {
                     Reply::Error("invalid reservation".into())
                 } else if let Some(i) = jobs.iter().position(|j| j.id == id) {
-                    if self.state.requested(&jobs[i])? != bytes {
+                    // The size of a Docker machine changes between retries.
+                    let measured = hint.is_some_and(|h| {
+                        h.work == crate::learning::Work::Docker && !h.explicit
+                    });
+                    if !measured && self.state.requested(&jobs[i])? != bytes {
                         Reply::Error("request conflict".into())
                     } else {
                         self.view(i)
@@ -711,7 +715,7 @@ impl Queue {
                             },
                         );
                         self.state.save()?;
-                        respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
+                        respond(&mut &*socket, &self.state.host, Reply::Ok);
                         continue;
                     }
                 }
@@ -740,7 +744,7 @@ impl Queue {
                         self.observations.insert(i, *sample);
                     }
                     self.state.save()?;
-                    respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
+                    respond(&mut &*socket, &self.state.host, Reply::Ok);
                     continue;
                 }
                 if let Some(Request::Finish { id, ticket, code }) = finish
@@ -771,7 +775,7 @@ impl Queue {
                         flush_peak(&mut self.state, &mut self.usage, ticket, None);
                         self.state.transition(i, Phase::Uncertain)?;
                         respond(
-                            &mut socket.try_clone()?,
+                            &mut &*socket,
                             &self.state.host,
                             Reply::Error(
                                 "process group still alive or unverified, reservation retained"
@@ -829,7 +833,7 @@ impl Queue {
                         captured_peak.or(observed_peak),
                     );
                     self.state.transition(i, phase)?;
-                    respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
+                    respond(&mut &*socket, &self.state.host, Reply::Ok);
                 } else if !self.state.launches.contains_key(&job.ticket) {
                     self.state.cancel(i, "never_started")?;
                 } else {

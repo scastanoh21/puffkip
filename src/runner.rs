@@ -18,8 +18,16 @@ use std::thread;
 const GATE_MARKER: &str = "__gate";
 const GATE_READY: u8 = b'R';
 const GATE_RELEASE: u8 = b'1';
-const FORWARDED_SIGNALS: [libc::c_int; 4] =
-    [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+/// SIGTSTP arrives when a pipeline or a resumed job keeps the terminal in our
+/// own group. The build stops first and then [`Foreground::child_stopped`]
+/// stops us.
+const FORWARDED_SIGNALS: [libc::c_int; 5] = [
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGQUIT,
+    libc::SIGTSTP,
+];
 
 /// A prepared child blocked in its own process group until [`Gated::start`].
 pub struct Gated {
@@ -557,6 +565,13 @@ impl SignalForward {
                 SIGNALS_INSTALLED.store(false, Ordering::Release);
                 return Err(error);
             }
+            if old.sa_sigaction == libc::SIG_IGN {
+                // `nohup` and background jobs of scripts ignore some signals.
+                // The build inherited that choice, so we keep it too.
+                // SAFETY: restores the action read just above.
+                unsafe { libc::sigaction(signal, &old, std::ptr::null_mut()) };
+                continue;
+            }
             old_actions.push((signal, old));
         }
         Ok(Self { old_actions })
@@ -598,15 +613,23 @@ fn deliver_forwarded(signal: libc::c_int) {
     if !target.main_exited {
         return;
     }
-    // The build finished but a helper it left behind keeps the group alive.
-    // Ask that group once. A repeated request, or nothing left to ask, ends
-    // the wrapper. The daemon then releases the reservation only after it
-    // verifies that the group is gone.
-    if !target.group_signalled && matches!(identity::group_alive(&target.leader), Ok(true)) {
+    if signal == libc::SIGTSTP {
+        // SAFETY: stops only this process, as the default action would.
+        unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
+        return;
+    }
+    // The build finished but a helper it left behind may keep the group alive.
+    // Ask that group once. With no group left we are about to return the exit
+    // code, so the first request changes nothing. A repeated one ends the
+    // wrapper. The daemon then releases the reservation only after it verifies
+    // that the group is gone.
+    if !target.group_signalled {
         target.group_signalled = true;
-        // SAFETY: the group still holds members started after our own leader,
-        // so its id cannot have been reused.
-        unsafe { libc::kill(-pgid, signal) };
+        if matches!(identity::group_alive(&target.leader), Ok(true)) {
+            // SAFETY: the group still holds members started after our own
+            // leader, so its id cannot have been reused.
+            unsafe { libc::kill(-pgid, signal) };
+        }
         return;
     }
     // SAFETY: restores the default action and signals only this process.
@@ -709,7 +732,10 @@ impl Foreground {
         self.restore();
         let suspended = suspend_own_group();
         if suspended || signal == libc::SIGTSTP {
-            *self = Self::take(child, own);
+            // A pager later in the pipeline keeps the terminal it was using.
+            if signal != libc::SIGTSTP || !shares_pipeline(own) {
+                *self = Self::take(child, own);
+            }
             resume();
         }
     }
@@ -754,6 +780,16 @@ fn suspend_own_group() -> bool {
         if libc::sigaction(libc::SIGCONT, &action, &mut previous) != 0 {
             return false;
         }
+    }
+    // Our own handler would forward the stop to the build again.
+    let mut stop: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the current action, then replaces a handler with the
+    // default and signals only our own group.
+    unsafe {
+        libc::sigaction(libc::SIGTSTP, std::ptr::null(), &mut stop);
+        if stop.sa_sigaction != libc::SIG_IGN {
+            libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+        }
         libc::kill(0, libc::SIGTSTP);
     }
     // The stop freezes this loop. An orphaned group ignores it and times out.
@@ -765,8 +801,11 @@ fn suspend_own_group() -> bool {
         }
         thread::sleep(std::time::Duration::from_millis(10));
     }
-    // SAFETY: restores the action saved above.
-    unsafe { libc::sigaction(libc::SIGCONT, &previous, std::ptr::null_mut()) };
+    // SAFETY: restores both actions saved above.
+    unsafe {
+        libc::sigaction(libc::SIGTSTP, &stop, std::ptr::null_mut());
+        libc::sigaction(libc::SIGCONT, &previous, std::ptr::null_mut());
+    }
     resumed
 }
 

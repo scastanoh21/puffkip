@@ -104,6 +104,24 @@ with tempfile.TemporaryDirectory(prefix="pkterm-", dir="/tmp") as tmp:
         shell.expect(PROMPT)
         print("Pipelines keep the terminal with its reader", flush=True)
 
+        # Ctrl-Z also stops a build whose output feeds a pipeline.
+        shell.send("$R sh -c 'echo $$ > piped; echo g''o; sleep 2; echo do''ne' | cat\n")
+        shell.expect(r"\bgo\b")
+        shell.send("\x1a")
+        shell.expect(r"(?i)stopped")
+        shell.expect(PROMPT)
+        build = (home / "piped").read_text().strip()
+        for _ in range(40):
+            state = sp.run(["ps", "-o", "stat=", "-p", build], **opts, capture_output=True).stdout
+            if state.startswith("T"):
+                break
+            time.sleep(.05)
+        assert state.startswith("T"), state
+        shell.send("fg\n")
+        shell.expect(r"\bdone\b")
+        shell.expect(PROMPT)
+        print("Ctrl-Z stops a piped build", flush=True)
+
         # One SIGTERM ends a run whose main process already finished.
         run = sp.Popen([binary, "run", "--id", "leftover", "--mib", "50", "--", "/bin/sh", "-c",
                         "sleep 60 & echo $! > helper"], **opts, start_new_session=True)

@@ -257,7 +257,13 @@ impl Book {
         }
         let report = self.data.history.recommend(work, bytes);
         if report.eligible || self.data.qualified.contains(&work) {
-            bytes.max(report.recommended_bytes)
+            // Light runs elsewhere lower the shared mark. They must not hide a
+            // peak that this project still retains.
+            let own = project
+                .zip(self.db.as_ref())
+                .and_then(|(id, c)| local::profile(c, id, work).ok()?.max_peak)
+                .map_or(0, model::with_max_margin);
+            bytes.max(report.recommended_bytes).max(own)
         } else {
             bytes
         }
@@ -571,6 +577,21 @@ mod project_tests {
         assert_eq!(b.bytes(BASE, Some(hint(2))), BASE);
     }
 
+    #[test]
+    fn light_runs_elsewhere_do_not_hide_a_project_peak() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(crate::store::State::open(dir.path()).unwrap());
+        let mut book = Book::open(dir.path()).unwrap();
+        book.data.mode = Setting::Apply;
+        for _ in 0..5 {
+            observe(&mut book, 1, 7000, true);
+        }
+        for _ in 0..80 {
+            observe(&mut book, 2, 300, true);
+        }
+        assert_eq!(book.bytes(BASE, Some(hint(1))), 7700 << 20);
+        assert!(book.bytes(BASE, Some(hint(2))) < 6000 << 20);
+    }
     #[test]
     fn only_reduce_uses_clean_project_history_and_fences_old_rows() {
         let dir = tempfile::tempdir().unwrap();

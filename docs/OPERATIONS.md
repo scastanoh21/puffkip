@@ -346,7 +346,7 @@ Never resubmit work under a fresh ID to bypass a queue or an uncertain reservati
 
 ## Upgrade and rollback
 
-**Before returning to a version earlier than 0.22**, remove the `npx` shim, which older binaries do not recognize: `rm ~/.local/share/puffkip/shims/npx`. The other links keep working.
+**Before returning to a version earlier than 0.22**, remove the `npx` shim, which older binaries do not recognize: `rm ~/.local/share/puffkip/shims/npx`. `puffkip rollback` refuses until it is gone. The other links keep working.
 
 **Before returning to a version earlier than 0.11**, inspect `puffkip policy show`. Older daemons reject a saved `fairness` field. The 0.11 rollback command checks the saved policy even with the daemon stopped and refuses to switch links or stop a managed service when this field is present. If you choose to remove session rotation, run `puffkip policy set --no-fair --yes`, verify the remaining settings and retry `puffkip rollback`. This preserves concurrency, CPU and backfill settings. Keep the same runtime directory throughout. Installing an older archive directly bypasses the newer CLI's guard.
 

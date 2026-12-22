@@ -17,7 +17,7 @@ use std::{
 };
 
 const SKILL: &str = include_str!("../skills/puffkip/SKILL.md");
-const DIR: &str = ".local/share/puffkip/shims";
+pub(crate) const DIR: &str = ".local/share/puffkip/shims";
 const STATE: &str = ".puffkip/integrations.json";
 const INSTRUCTION: &str = "<!-- puffkip instructions begin -->\nUse the puffkip skill for authorized heavy builds on this host. Check the local queue first. Do not retry an uncertain job or wrap an entire shell.\n<!-- puffkip instructions end -->\n";
 const OLD_PATH_BLOCK: &str = r#"# puffkip shims begin

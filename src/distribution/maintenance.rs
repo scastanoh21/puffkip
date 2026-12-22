@@ -234,7 +234,8 @@ fn recover(
 
 // Older daemons deserialize policy.json with deny_unknown_fields.
 // Inspect the saved policy even if a live override currently masks it.
-fn compatible_policy(next: &Path) -> io::Result<()> {
+// They also answer as Puffkip, not npx, through a link they do not know.
+fn compatible(install: &Install, next: &Path) -> io::Result<()> {
     let version = next
         .file_name()
         .and_then(|n| n.to_str())
@@ -242,6 +243,16 @@ fn compatible_policy(next: &Path) -> io::Result<()> {
         .and_then(|n| n.split_once('-'))
         .map(|(v, _)| v)
         .ok_or_else(|| invalid("invalid release target"))?;
+    // The entry is always HOME/.local/bin/puffkip.
+    if let Some(home) = install.link.ancestors().nth(3)
+        && crate::latest::compare(version, "0.22.0")?.is_lt()
+        && fs::read_link(home.join(crate::integrations::DIR).join("npx"))
+            .is_ok_and(|target| target == install.link)
+    {
+        return Err(invalid(
+            "Rollback blocked. Versions before 0.22 do not know the npx shim and would break npx. Run rm ~/.local/share/puffkip/shims/npx and retry rollback.",
+        ));
+    }
     if !crate::latest::compare(version, "0.11.0")?.is_lt() {
         return Ok(());
     }
@@ -287,7 +298,7 @@ pub(super) fn replace(
         ));
     }
     install.verify(next)?;
-    compatible_policy(next)?;
+    compatible(install, next)?;
     let Some(mut original) = snapshot()? else {
         if service::managed_pid()?.is_some() {
             return Err(invalid(
@@ -295,7 +306,7 @@ pub(super) fn replace(
             ));
         }
         let _lock = stopped()?;
-        compatible_policy(next)?;
+        compatible(install, next)?;
         install.activate(next)?;
         return Ok(true);
     };
@@ -323,7 +334,7 @@ pub(super) fn replace(
         .map_err(|_| invalid("another admission change is active"))?;
     original.managed(&old)?;
     // The admission lock excludes live policy edits during this handoff.
-    compatible_policy(next)?;
+    compatible(install, next)?;
     original.set(true, false)?;
     let operation = (|| {
         let drained = online()?;

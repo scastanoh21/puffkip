@@ -82,8 +82,10 @@ fn growth(limit: u64, resident: u64, fixed: u64) -> u64 {
         .min(fixed)
 }
 
-/// Memory already held by the engine's machine. With several machines on the
-/// host the smallest one is used, which can only reserve too much.
+/// Memory already held by the engine's machine. With several recognized
+/// machines the smallest one is used, which can only reserve too much. The
+/// reading is taken at submission. A machine that gives memory back while its
+/// build waits can later grow past the reservation.
 #[cfg(target_os = "macos")]
 fn machine_bytes() -> u64 {
     crate::observation::macos::smallest_virtual_machine().unwrap_or(0)

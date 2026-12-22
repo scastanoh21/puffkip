@@ -32,7 +32,7 @@ const HEADER_LEN: usize = 4 + 1 + 4;
 /// Fails with `io::ErrorKind::InvalidInput` before touching the stream if the
 /// encoded JSON payload would exceed [`MAX_FRAME_BYTES`]. Transport failures are
 /// returned as their underlying `io::Error`.
-pub fn send<T: serde::Serialize>(stream: &mut UnixStream, value: &T) -> io::Result<()> {
+pub fn send<T: serde::Serialize>(stream: &mut impl Write, value: &T) -> io::Result<()> {
     let frame = encode(value)?;
     stream.write_all(&frame)?;
     stream.flush()

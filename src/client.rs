@@ -811,6 +811,15 @@ where
     // Retry only the read, after MainExit. Keep the reservation until a
     // fresh probe confirms the group is gone or hand off to reconciliation.
     let mut retries = 3;
+    // The build already has a result. Leave the reservation to the daemon,
+    // which releases it after its own verified check.
+    let unverified = |error: &io::Error| {
+        let _ = writeln!(
+            io::stderr(),
+            "puffkip: could not verify that ticket #{ticket} released its processes ({error}), child exited {code}"
+        );
+        Ok(code)
+    };
     loop {
         let group_alive = match env.group_alive(&identity) {
             Err(e) if retries > 0 && e.kind() == io::ErrorKind::PermissionDenied => {
@@ -819,22 +828,14 @@ where
                 continue;
             }
             Ok(alive) => alive,
-            // The build already has a result. Leave the reservation to the
-            // daemon, which releases it after its own verified check.
-            Err(error) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "puffkip: could not verify that ticket #{ticket} released its processes ({error}), child exited {code}"
-                );
-                return Ok(code);
-            }
+            Err(error) => return unverified(&error),
         };
         if !group_alive {
             let populated = match &scope {
                 Some(scope) => match scope.populated() {
                     Ok(populated) => Some(populated),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(error),
+                    Err(error) => return unverified(&error),
                 },
                 None => None,
             };
@@ -2933,7 +2934,7 @@ mod tests {
             state.populated_results =
                 VecDeque::from([Err::<bool, io::ErrorKind>(io::ErrorKind::PermissionDenied)]);
         }
-        let error = run_job(
+        let code = run_job(
             &path,
             id,
             bytes,
@@ -2942,8 +2943,8 @@ mod tests {
             &env,
             |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
         )
-        .expect_err("scope populated error");
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        .expect("the command's own exit code survives a scope probe failure");
+        assert_eq!(code, 0);
         let state = env.state.borrow();
         assert_eq!(state.populated_checks, 1);
         assert_eq!(state.group_checks, 1);

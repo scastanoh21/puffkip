@@ -69,7 +69,7 @@ fn with_p90_margin(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(4))
 }
 
-fn with_max_margin(bytes: u64) -> u64 {
+pub(super) fn with_max_margin(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(10))
 }
 
