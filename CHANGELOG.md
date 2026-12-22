@@ -4,7 +4,7 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
-## 0.22.0 · Unreleased
+## 0.22.0 · 2026-12-22
 
 ### Reliability (R58)
 

@@ -11,7 +11,7 @@
 | R52 | [0.19.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.19.0) | Sampled peak RSS for unclassified work and post-exit checks |
 | R53–R56 | [0.20.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.20.0) | Agent launchers, external incidents, learning and session visibility |
 | R57 | [0.21.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.21.0) | Live queue and execution times |
-| R58–R61 | 0.22.0, unreleased | Reliability, idle-host scheduling, wider coverage and continuous measurement |
+| R58–R61 | [0.22.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.22.0) | Reliability, idle-host scheduling, wider coverage and continuous measurement |
 
 ## R58–R61 · Reliability and continuous measurement
 
