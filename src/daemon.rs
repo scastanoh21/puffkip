@@ -275,16 +275,22 @@ impl Queue {
                 } else {
                     let raw = bytes;
                     let bytes = self.book.bytes(raw, hint);
-                    if let Some((parent,membership)) = jobs.iter()
-                        .filter(|job| matches!(job.phase, Phase::Running | Phase::Uncertain))
-                        .find_map(|parent| {
+                    if let Some((i,parent,membership)) = jobs.iter().enumerate()
+                        .filter(|(_, job)| matches!(job.phase, Phase::Running | Phase::Uncertain))
+                        .find_map(|(i, parent)| {
                             let launch = self.state.launches.get(&parent.ticket)?;
-                            nested_membership(launch,peer).map(|verified|(parent,verified))
+                            nested_membership(launch,peer).map(|verified|(i,parent,verified))
                         })
                     {
+                        // A size given by hand has to fit in the real reservation.
+                        let automatic = hint.is_some_and(|h| !h.explicit);
+                        let room = match self.hints.get(&i).filter(|_| automatic) {
+                            Some(&h) => parent.bytes.max(self.book.unlearned_bytes(self.state.requested(parent)?, h)),
+                            None => parent.bytes,
+                        };
                         if parent.phase != Phase::Running || matches!(membership, Nested::Unverified) {
                             Reply::Error("incompatible or unverifiable nested reservation".into())
-                        } else if bytes > parent.bytes {
+                        } else if bytes > room {
                             Reply::Error(format!("nested reservation needs {} MiB but parent ticket {} reserves {} MiB. Reserve enough for the entire tree on the outer run or build separately before starting it.", bytes.div_ceil(1 << 20), parent.ticket, parent.bytes.div_ceil(1 << 20)))
                         } else {
                             let parent=parent.clone();

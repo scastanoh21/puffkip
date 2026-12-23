@@ -305,6 +305,21 @@ impl Book {
             bytes
         }
     }
+    /// What a request would reserve before this project or its siblings had any
+    /// evidence. A learned reduction already covers the whole tree, so it must
+    /// not turn away nested work that fitted before.
+    pub fn unlearned_bytes(&self, bytes: u64, hint: Hint) -> u64 {
+        if self.data.mode != Setting::Reduce
+            || self.failed
+            || hint.explicit
+            || hint.unclassified
+            || hint.project.is_none()
+            || hint.work == Work::Docker
+        {
+            return self.bytes(bytes, Some(hint));
+        }
+        self.project_advice(hint.work, bytes, &[], 0, false).0.bytes
+    }
     pub fn diagnostics(&self) -> Vec<String> {
         use clap::ValueEnum;
         let mut lines = vec![format!(
@@ -751,6 +766,25 @@ mod project_tests {
         assert_eq!(b.bytes(77, Some(explicit)), 77);
         b.capacity(Some(18 << 30), 2 << 30, 1);
         assert!(b.bytes(BASE, Some(worktree(9, 9, Work::Vitest, true))) >= BASE);
+    }
+
+    #[test]
+    fn a_learned_reduction_keeps_the_room_nested_work_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = reduce_book(dir.path());
+        let outer = worktree(1, 200, Work::Build, false);
+        let before = b.bytes(BASE, Some(outer));
+        for _ in 0..10 {
+            run(&mut b, outer, 900, true, false);
+        }
+        assert!(b.bytes(BASE, Some(outer)) < before);
+        assert_eq!(b.unlearned_bytes(BASE, outer), before);
+        // An explicit size is the user's own limit.
+        let explicit = Hint {
+            explicit: true,
+            ..outer
+        };
+        assert_eq!(b.unlearned_bytes(77, explicit), 77);
     }
 
     #[test]

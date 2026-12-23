@@ -410,20 +410,16 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
 /// argument costs a discount, never memory.
 fn standard_command(argv: &[OsString], bounded: bool) -> Option<String> {
     const SCRIPTS: [&str; 6] = ["build", "check", "lint", "test", "type-check", "typecheck"];
-    const TOOLS: [&[&str]; 8] = [
-        &["cargo", "build"],
-        &["cargo", "check"],
-        &["cargo", "clippy"],
-        &["cargo", "test"],
+    // Cargo is left out: a warm target directory says nothing about a cold one.
+    const TOOLS: [&[&str]; 4] = [
         &["next", "build"],
         &["tsc"],
         &["vite", "build"],
         &["vitest", "run"],
     ];
-    const FLAGS: [&str; 14] = [
+    const FLAGS: [&str; 13] = [
         "--",
         "--if-present",
-        "--locked",
         "--no-color",
         "--noEmit",
         "--passWithNoTests",
@@ -497,8 +493,7 @@ const fn usual_command(work: crate::learning::Work) -> Option<&'static str> {
         Work::Build => Some("build"),
         Work::Vite => Some("vite build"),
         Work::Vitest => Some("vitest run"),
-        Work::Cargo | Work::CargoCold | Work::CargoIncremental => Some("cargo test"),
-        Work::Rustc | Work::Docker => None,
+        Work::Cargo | Work::CargoCold | Work::CargoIncremental | Work::Rustc | Work::Docker => None,
     }
 }
 
@@ -2541,8 +2536,6 @@ mod tests {
             ("../../node_modules/.bin/tsc --noEmit", "tsc"),
             ("pnpm exec vitest run --reporter=dot", "vitest run"),
             ("npx next build", "next build"),
-            ("cargo test --locked", "cargo test"),
-            ("cargo check", "cargo check"),
             (
                 "vitest run --maxWorkers=1 src/a.test.ts b.test.ts",
                 "bounded vitest",
@@ -2571,6 +2564,7 @@ mod tests {
             "vitest run --maxWorkers=1 ../b/a.test.ts",
             "vite build web",
             "tsc -b packages/ui/tsconfig.json",
+            "cargo test",
             "cargo test -p core",
             "cargo test --manifest-path=../b/Cargo.toml",
             // Part of the suite, or another size.
