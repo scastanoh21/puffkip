@@ -138,11 +138,15 @@ pub fn execute(mut command: ClientCommand, json: bool) -> io::Result<i32> {
     if let ClientCommand::Run { argv, .. } | ClientCommand::Plan { argv, .. } = &mut command {
         crate::shims::resolve_explicit(argv)?;
     }
-    if let ClientCommand::Learning(crate::learning::Command::Explain { project, .. }) = &mut command
+    if let ClientCommand::Learning(crate::learning::Command::Explain {
+        project, family, ..
+    }) = &mut command
     {
-        *project = std::env::current_dir()
-            .ok()
-            .and_then(|p| crate::dependencies::generation(&p, crate::database::key(&p).ok()?).ok());
+        let cwd = std::env::current_dir().ok();
+        *project = cwd
+            .as_deref()
+            .and_then(|p| crate::dependencies::generation(p, crate::database::key(p).ok()?).ok());
+        *family = cwd.as_deref().and_then(family_key);
     }
     let mode = match &command {
         ClientCommand::Run { mode, .. } | ClientCommand::Plan { mode, .. } => *mode,
@@ -365,6 +369,8 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
             root: None,
             explicit: true,
             unclassified: true,
+            family: None,
+            bounded: false,
             work: crate::learning::Work::Build,
         });
     };
@@ -375,11 +381,20 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
     );
     let mut hint = crate::learning::Hint::classify(profile, mode, script, explicit);
     hint.root = project;
-    hint.project = project.and_then(|stable| {
-        let path = std::env::current_dir().ok()?;
-        crate::dependencies::generation(&path, stable).ok()
-    });
-    Some(hint)
+    let cwd = std::env::current_dir().ok();
+    let generation = project
+        .zip(cwd.as_deref())
+        .and_then(|(stable, path)| crate::dependencies::generation(path, stable).ok());
+    let tool = Path::new(inner.first()?).file_name()?.to_str()?;
+    Some(hint.keyed(
+        generation,
+        cwd.as_deref().and_then(family_key),
+        crate::javascript::bounded(tool, &inner[1..]),
+    ))
+}
+
+fn family_key(path: &Path) -> Option<[u8; 32]> {
+    crate::dependencies::family(path, &crate::database::salt().ok()?)
 }
 
 fn command_profile(argv: &[OsString]) -> Option<Profile> {

@@ -51,6 +51,13 @@ pub struct Hint {
     pub root: Option<[u8; 32]>,
     #[serde(default)]
     pub unclassified: bool,
+    /// Evidence shared by every worktree of one repository package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<[u8; 32]>,
+    /// Vitest limited to named files and one worker. Its keys are separate, so
+    /// light runs never size a whole suite.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bounded: bool,
 }
 impl Hint {
     pub fn classify(
@@ -78,8 +85,30 @@ impl Hint {
             project: None,
             root: None,
             unclassified: false,
+            family: None,
+            bounded: false,
         }
     }
+    /// Attach the evidence keys. Bounded Vitest gets its own series.
+    pub(crate) fn keyed(
+        mut self,
+        project: Option<[u8; 32]>,
+        family: Option<[u8; 32]>,
+        bounded: bool,
+    ) -> Self {
+        self.bounded = bounded && self.work == Work::Vitest;
+        let key = |id| if self.bounded { bounded_key(id) } else { id };
+        self.project = project.map(key);
+        self.family = family.map(key);
+        self
+    }
+}
+fn bounded_key(id: [u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"puffkip.bounded.v1\0");
+    hasher.update(id);
+    hasher.finalize().into()
 }
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +130,9 @@ pub enum Command {
         #[arg(skip)]
         #[serde(default)]
         project: Option<[u8; 32]>,
+        #[arg(skip)]
+        #[serde(default)]
+        family: Option<[u8; 32]>,
     },
     Show {
         profile: Work,
@@ -157,7 +189,7 @@ impl Book {
     fn save(
         &mut self,
         candidate: Data,
-        measurement: Option<([u8; 32], Work, Sample)>,
+        measurement: Option<(&[[u8; 32]], Work, Sample)>,
         clear: bool,
     ) -> io::Result<()> {
         let tx = self
@@ -170,8 +202,10 @@ impl Book {
         if clear {
             local::clear(&tx)?;
         }
-        if let Some((id, work, sample)) = measurement {
-            local::record(&tx, id, work, sample)?;
+        if let Some((ids, work, sample)) = measurement {
+            for id in ids {
+                local::record(&tx, *id, work, sample)?;
+            }
         }
         tx.commit().map_err(crate::database::err)?;
         self.data = candidate;
@@ -204,26 +238,28 @@ impl Book {
         work: Work,
         fixed: u64,
         rows: &[Sample],
-        profile: local::ProjectProfile,
+        project_high_water: u64,
+        bounded: bool,
     ) -> (reduction::Advice, u64) {
-        let initial = self.capacity.map_or(fixed, |(total, margin, slots)| {
+        let mut initial = self.capacity.map_or(fixed, |(total, margin, slots)| {
             hardware::initial(work, fixed, total, margin, slots)
         });
-        let project_high_water = profile.high_water.unwrap_or(0).max(
-            profile
-                .max_peak
-                .map(reduction::with_quarter_margin)
-                .unwrap_or(0),
-        );
+        // Host history mixes whole suites with bounded runs.
+        let (mut host, mut host_high_water) =
+            (self.data.history.rows(work), self.host_high_water(work));
+        if bounded {
+            initial = hardware::bounded_initial(initial, fixed);
+            (host, host_high_water) = (&[], 0);
+        }
         let advice = reduction::evaluate_with(
             rows,
-            self.data.history.rows(work),
+            host,
             reduction::Context {
                 work,
                 fixed,
                 initial,
                 project_high_water,
-                host_high_water: self.host_high_water(work),
+                host_high_water,
             },
         );
         (advice, initial)
@@ -235,6 +271,8 @@ impl Book {
             explicit: false,
             project,
             unclassified: false,
+            family,
+            bounded,
             ..
         }) = hint
         else {
@@ -247,9 +285,12 @@ impl Book {
             && let Some(id) = project
             && let Some(c) = &self.db
         {
-            return local::rows(c, id, work)
-                .and_then(|rows| Ok((rows, local::profile(c, id, work)?)))
-                .map(|(rows, profile)| self.project_advice(work, bytes, &rows, profile).0.bytes)
+            return local::evidence(c, id, family, work)
+                .map(|e| {
+                    self.project_advice(work, bytes, &e.rows, e.high_water, bounded)
+                        .0
+                        .bytes
+                })
                 .unwrap_or(bytes);
         }
         if !matches!(self.data.mode, Setting::Apply | Setting::Reduce) {
@@ -294,7 +335,11 @@ impl Book {
     pub fn control(&mut self, cmd: Command) -> io::Result<Value> {
         use clap::ValueEnum;
         match cmd {
-            Command::Explain { profile, project } => {
+            Command::Explain {
+                profile,
+                project,
+                family,
+            } => {
                 let fixed = baseline(profile);
                 let hint = Hint {
                     work: profile,
@@ -302,15 +347,19 @@ impl Book {
                     project,
                     root: None,
                     unclassified: false,
+                    family,
+                    bounded: false,
                 };
-                let (rows, proj_profile) = match (project, self.db.as_ref()) {
-                    (Some(id), Some(c)) => (
-                        local::rows(c, id, profile)?,
-                        local::profile(c, id, profile)?,
-                    ),
-                    _ => (vec![], local::ProjectProfile::default()),
+                let local::Evidence {
+                    rows,
+                    high_water,
+                    shared,
+                } = match (project, self.db.as_ref()) {
+                    (Some(id), Some(c)) => local::evidence(c, id, family, profile)?,
+                    _ => Default::default(),
                 };
-                let (advice, initial) = self.project_advice(profile, fixed, &rows, proj_profile);
+                let (advice, initial) =
+                    self.project_advice(profile, fixed, &rows, high_water, false);
                 let bootstrapping = project.is_some()
                     && self.data.mode == Setting::Reduce
                     && !self.failed
@@ -332,7 +381,7 @@ impl Book {
                 };
                 let minimum_bytes = reduction::class_floor(profile).min(fixed);
                 return Ok(
-                    json!({"mode":self.data.mode,"profile":profile,"scope":if project.is_some(){"project"}else{"host"},"report":report,"rows":rows,
+                    json!({"mode":self.data.mode,"profile":profile,"scope":if shared{"repository"}else if project.is_some(){"project"}else{"host"},"report":report,"rows":rows,
                     "fixed_bytes":fixed,"automatic_bytes":self.bytes(fixed,Some(hint)),"reason":reason,
                     "hardware_bytes":initial,"bootstrap":bootstrapping,
                     "minimum_bytes":minimum_bytes,"minimum_streak":reduction::CONVERGED_STREAK,"step_percent":5,"step_samples":5,
@@ -344,7 +393,7 @@ impl Book {
                 let report = self.data.history.recommend(profile, fixed);
                 let empirical_bytes = report.p90_bytes.map(|n| n.saturating_add(n.div_ceil(4)));
                 return Ok(
-                    json!({"mode":self.data.mode,"profile":profile,"fixed_bytes":fixed,"empirical_bytes":empirical_bytes,"automatic_bytes":self.bytes(fixed,Some(Hint{work:profile,explicit:false,project:None,root:None,unclassified:false})),"qualified":self.data.qualified.contains(&profile),"report":report,"rows":self.data.history.rows(profile)}),
+                    json!({"mode":self.data.mode,"profile":profile,"fixed_bytes":fixed,"empirical_bytes":empirical_bytes,"automatic_bytes":self.bytes(fixed,Some(Hint{work:profile,explicit:false,project:None,root:None,unclassified:false,family:None,bounded:false})),"qualified":self.data.qualified.contains(&profile),"report":report,"rows":self.data.history.rows(profile)}),
                 );
             }
             Command::Status => (),
@@ -376,16 +425,13 @@ impl Book {
         }
         let mut data = self.data.clone();
         let work = capture.work;
-        let project = capture.project;
+        let keys: Vec<_> = capture.project.into_iter().chain(capture.family).collect();
         let sample = capture.finish(success);
         data.history.observe(work, sample);
         if data.history.recommend(work, baseline(work)).eligible {
             data.qualified.insert(work);
         }
-        if self
-            .save(data, project.map(|id| (id, work, sample)), false)
-            .is_err()
-        {
+        if self.save(data, Some((&keys, work, sample)), false).is_err() {
             self.failed = true;
         }
     }
@@ -399,6 +445,7 @@ fn baseline(work: Work) -> u64 {
 }
 pub(crate) struct Capture {
     pub project: Option<[u8; 32]>,
+    pub family: Option<[u8; 32]>,
     work: Work,
     start: Instant,
     last: Option<Instant>,
@@ -411,12 +458,17 @@ impl Capture {
         Self {
             work,
             project: None,
+            family: None,
             start: Instant::now(),
             last: None,
             peak: None,
             readings: 0,
             partial: false,
         }
+    }
+    /// The run was killed, so its peak may be cut short.
+    pub fn interrupt(&mut self) {
+        self.partial = true;
     }
     pub fn peak_bytes(&self) -> Option<u64> {
         self.peak
@@ -476,6 +528,8 @@ mod tests {
                 project: None,
                 root: None,
                 unclassified: false,
+                family: None,
+                bounded: false,
             })
         };
         for _ in 0..5 {
@@ -520,13 +574,22 @@ mod project_tests {
             explicit: false,
             root: None,
             unclassified: false,
+            family: None,
+            bounded: false,
             project: Some([project; 32]),
         }
     }
     fn observe(book: &mut Book, project: u8, mib: u64, ok: bool) {
+        run(book, hint(project), mib, ok, false);
+    }
+    fn crash(book: &mut Book, project: u8, mib: u64) {
+        run(book, hint(project), mib, false, true);
+    }
+    fn run(book: &mut Book, hint: Hint, mib: u64, ok: bool, killed: bool) {
         use std::time::Duration;
-        let mut c = Capture::new(Work::Typecheck);
-        c.project = hint(project).project;
+        let mut c = Capture::new(hint.work);
+        c.project = hint.project;
+        c.family = hint.family;
         c.start = Instant::now() - Duration::from_secs(2);
         for n in 1..=3 {
             c.observe(Some((
@@ -534,9 +597,111 @@ mod project_tests {
                 Some(mib << 20),
             )));
         }
+        if killed {
+            c.interrupt();
+        }
         book.record(c, ok);
         assert!(!book.failed);
     }
+    fn reduce_book(dir: &std::path::Path) -> Book {
+        drop(crate::store::State::open(dir).unwrap());
+        let mut b = Book::open(dir).unwrap();
+        b.capacity(Some(18 << 30), 2 << 30, 4);
+        b.control(Command::Set {
+            mode: Setting::Reduce,
+            yes: true,
+        })
+        .unwrap();
+        b
+    }
+    /// One worktree of the repository `family`.
+    fn worktree(project: u8, family: u8, work: Work, bounded: bool) -> Hint {
+        Hint {
+            work,
+            ..hint(project)
+        }
+        .keyed(Some([project; 32]), Some([family; 32]), bounded)
+    }
+
+    #[test]
+    fn a_new_worktree_starts_from_its_siblings_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = reduce_book(dir.path());
+        let tree = |n| worktree(n, 200, Work::Lint, false);
+        assert_eq!(b.bytes(BASE, Some(tree(1))), 4 << 30);
+        // Ten worktrees with one run each: none has evidence of its own.
+        for n in 1..=10 {
+            run(&mut b, tree(n), 900, true, false);
+        }
+        assert_eq!(b.bytes(BASE, Some(tree(99))), 1536 << 20);
+        // Its first runs do not send it back to the cold start.
+        for _ in 0..12 {
+            run(&mut b, tree(99), 900, true, false);
+            assert_eq!(b.bytes(BASE, Some(tree(99))), 1536 << 20);
+        }
+        // Another repository, another workload or no repository: no evidence.
+        let cold = [
+            worktree(99, 201, Work::Vitest, false),
+            worktree(98, 201, Work::Lint, false),
+            Hint {
+                family: None,
+                ..tree(97)
+            },
+        ];
+        for h in cold {
+            assert_eq!(b.bytes(BASE, Some(h)), 4 << 30);
+        }
+        // A heavy sibling protects the ones without evidence of their own.
+        run(&mut b, tree(3), 4000, true, false);
+        assert!(b.bytes(BASE, Some(tree(50))) >= 5000 << 20);
+        assert_eq!(b.bytes(BASE, Some(tree(99))), 1536 << 20);
+        drop(b);
+        let mut b = Book::open(dir.path()).unwrap();
+        b.capacity(Some(18 << 30), 2 << 30, 4);
+        assert!(b.bytes(BASE, Some(tree(50))) >= 5000 << 20);
+        let explained = b
+            .control(Command::Explain {
+                profile: Work::Lint,
+                project: tree(50).project,
+                family: tree(50).family,
+            })
+            .unwrap();
+        assert_eq!(explained["scope"], "repository");
+    }
+
+    #[test]
+    fn bounded_vitest_never_sizes_a_whole_suite() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = reduce_book(dir.path());
+        let small = worktree(1, 200, Work::Vitest, true);
+        let suite = worktree(1, 200, Work::Vitest, false);
+        assert_ne!(small.project, suite.project);
+        assert_ne!(small.family, suite.family);
+        assert!(!worktree(1, 200, Work::Lint, true).bounded);
+        assert_eq!(b.bytes(BASE, Some(small)), 2 << 30);
+        assert_eq!(b.bytes(BASE, Some(suite)), 4 << 30);
+        for _ in 0..10 {
+            run(&mut b, small, 900, true, false);
+        }
+        assert_eq!(b.bytes(BASE, Some(small)), 1536 << 20);
+        assert_eq!(b.bytes(BASE, Some(suite)), 4 << 30);
+        // Nor does a heavy suite inflate bounded runs.
+        run(&mut b, suite, 4500, true, false);
+        assert!(b.bytes(BASE, Some(suite)) > 4 << 30);
+        assert_eq!(b.bytes(BASE, Some(small)), 1536 << 20);
+        // An explicit size and a serial policy keep their rules.
+        let explicit = Hint {
+            explicit: true,
+            ..small
+        };
+        assert_eq!(b.bytes(77, Some(explicit)), 77);
+        b.capacity(Some(18 << 30), 2 << 30, 1);
+        assert_eq!(
+            b.bytes(BASE, Some(worktree(9, 9, Work::Vitest, true))),
+            BASE
+        );
+    }
+
     #[test]
     fn cold_start_requires_project_and_rebounds_on_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -570,7 +735,10 @@ mod project_tests {
         ] {
             assert_eq!(b.bytes(BASE, Some(h)), BASE);
         }
+        // A red run keeps the cold start. A killed one restores the baseline.
         observe(&mut b, 1, 1000, false);
+        assert_eq!(b.bytes(BASE, Some(hint(1))), 4 << 30);
+        crash(&mut b, 1, 1000);
         assert_eq!(b.bytes(BASE, Some(hint(1))), BASE);
         assert_eq!(b.bytes(BASE, Some(hint(2))), 4 << 30);
         b.capacity(None, 2 << 30, 4);
@@ -644,6 +812,8 @@ mod project_tests {
             77
         );
         observe(&mut b, 1, 128, false);
+        assert_eq!(b.bytes(BASE, Some(hint(1))), 1024 << 20);
+        crash(&mut b, 1, 128);
         assert_eq!(b.bytes(BASE, Some(hint(1))), BASE);
         observe(&mut b, 1, 6200, true);
         assert!(b.bytes(BASE, Some(hint(1))) >= 6200 << 20);
@@ -718,6 +888,8 @@ mod project_tests {
             explicit: false,
             root: None,
             unclassified: false,
+            family: None,
+            bounded: false,
             project: Some([project; 32]),
         };
 

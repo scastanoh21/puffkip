@@ -14,6 +14,15 @@
 | R58–R61 | [0.22.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.22.0) | Reliability, idle-host scheduling, wider coverage and continuous measurement |
 | R62–R65 | [0.23.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.0) | Agent hooks, work without the scheduler, mild macOS pressure |
 | R66 | [0.23.1](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.1) | Idle start, stable hook path and named Codex hook |
+| R68 | [0.23.2](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.2) | Repository-wide learning, bounded Vitest and neutral red runs |
+
+## R68 · Repository-wide learning
+
+| Round | Operator question | Outcome | Metric it should move |
+| --- | --- | --- | --- |
+| R68 | Why does a light test reserve 4 GiB in every new worktree? | Worktrees share measured runs per package, bounded Vitest is sized apart from whole suites and a red test no longer restores 5 GiB | `R/P` and `LOST` in `puffkip trend` |
+
+R67 is a separate, unreleased branch.
 
 ## R66 · Idle start
 

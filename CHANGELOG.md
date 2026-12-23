@@ -4,6 +4,12 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
+## 0.23.2 · 2026-12-23
+
+* With `learning set reduce`, worktrees of one repository share their measured runs, per package and workload. A new worktree or a dependency change starts from what its siblings measured instead of the cold start, until it has ten clean runs of its own. The peaks of both still protect it. `learning explain` shows `scope=repository` while shared runs are in use.
+* Vitest limited to named test files with `--maxWorkers=1` has its own series, separate from whole suites, and starts at 40% of the fixed estimate (2 GiB) instead of a slot's share. Before, it asked for 4 GiB on an 18 GiB Mac to use less than 1 GiB and could wait for hours. `puffkip plan -- COMMAND` shows the size.
+* A red test, or any failure measured from start to end, no longer returns the reservation to 5 GiB. It does not lower it either. Killed, out-of-memory and partially measured runs still restore the fixed size.
+
 ## 0.23.1 · 2026-12-23
 
 * A queue that has stood still for 30 seconds with calm memory starts its first job even when the full reservation does not fit. On macOS this applies to automatic sizes, never to an explicit `--mib`. On Linux the reservation may reach into the margin and a quarter of the margin stays free. Before, one job could wait more than an hour on an idle machine for the 5 GiB default. The decision shows `pressure_reason=idle_start`.

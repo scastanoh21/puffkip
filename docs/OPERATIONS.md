@@ -41,7 +41,7 @@ python3 -B scripts/formula.py "$ARCHIVE" "$OUTPUT_DIR/puffkip.rb"
 
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.23.1. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.23.2. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -628,14 +628,18 @@ limited by job retention and contains no ticket, path or project.
 ## Sizing and usage after R38
 
 Reduce mode no longer oscillates. With fewer than three trusted local samples
-it keeps the hardware-based initial reservation and host-level peaks. From a
+it keeps the hardware-based initial reservation and host-level peaks. Since
+0.23.2 it uses the runs of the other worktrees of the same repository package
+until its own series converges. From a
 clean streak of five to ten runs it glides in one direction from that start
 to the evidence target, the largest of 1.5 × p90, 1.25 × the highest retained
 peak, the persistent high-water mark and the class floor, rounded up to
 256 MiB. Since 0.22.0 the high-water mark comes down by a sixteenth of its
 distance to the current evidence with each trusted run, once the old peak has
-left the retained rows. Failed or partial runs never lower it. A fast or partially sampled success neither advances nor breaks the
-streak. A real failure returns the reservation to at least the fixed size.
+left the retained rows. Failed or partial runs never lower it. A failure
+measured from start to end, such as a red test, is neutral: it neither lowers
+the reservation nor returns it to the fixed size. A fast or partially sampled success neither advances nor breaks the
+streak. A killed or partially measured failure returns the reservation to at least the fixed size.
 See [project reductions](CALIBRATION.md#project-reductions).
 
 The usage tracker tolerates process churn. Short-lived children that appear

@@ -195,6 +195,8 @@ mod tests {
             explicit: false,
             project: None,
             root: None,
+            family: None,
+            bounded: false,
             unclassified: false,
         }
     }

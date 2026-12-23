@@ -2,13 +2,15 @@
 //!
 //! Covers cold start and early local evidence (`< 3` trailing trusted local
 //! samples). Fast or incomplete successful runs (`exit == 0`) are treated as
-//! insufficient samples (no-op) rather than rebounding to `fixed`, while
-//! genuine failures (`!success`) rebound immediately to at least `fixed`.
+//! insufficient samples (no-op) rather than rebounding to `fixed`, and so are
+//! fully measured failures. Other failures rebound to at least `fixed`.
 //! Persistent project and host high-water floors protect against spikes even
 //! after older rows roll out of the 32-sample window.
 
 use super::model::Sample;
-use super::reduction::{is_trusted, round_up_step, with_half_margin, with_quarter_margin};
+use super::reduction::{
+    is_rebound, is_trusted, round_up_step, with_half_margin, with_quarter_margin,
+};
 
 const HOST_FLOOR_TRUSTED: usize = 3;
 
@@ -23,7 +25,7 @@ pub(super) fn seed_with_high_water(
 ) -> (u64, &'static str) {
     let initial = initial.min(fixed);
     let trusted = local.iter().filter(|sample| is_trusted(sample)).count();
-    let has_failure = local.iter().any(|sample| !sample.success);
+    let has_failure = local.iter().any(is_rebound);
 
     let local_peak = max_peak(local);
     let local_floor = local_peak
@@ -178,10 +180,19 @@ mod tests {
             );
         }
 
-        // Genuine failure rebounds to fixed.
-        let failed = Sample {
+        // A fully measured failure, such as a red test, is a no-op as well.
+        let red = Sample {
             success: false,
             ..clean(100)
+        };
+        assert_eq!(
+            seed(&[clean(100), red], &[], 1_000, fixed),
+            (1_000, "hardware_initial")
+        );
+        // A failure cut short rebounds to fixed.
+        let failed = Sample {
+            complete: false,
+            ..red
         };
         assert_eq!(seed(&[failed], &[], 1_000, fixed), (fixed, "rebound"));
         assert_eq!(

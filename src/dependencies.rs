@@ -9,6 +9,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const DOMAIN: &[u8] = b"puffkip.dependencies.v1";
+const FAMILY_DOMAIN: &[u8] = b"puffkip.family.v1";
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const MAX_TOTAL: u64 = 12 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
@@ -44,6 +45,28 @@ pub(crate) fn generation(cwd: &Path, stable: [u8; 32]) -> io::Result<[u8; 32]> {
     }
     let digest: [u8; 32] = hasher.finalize().into();
     Ok(if found { digest } else { stable })
+}
+
+/// Identity shared by all worktrees of one repository, per package.
+///
+/// Manifest contents are left out on purpose: a new branch or a dependency
+/// bump keeps the evidence of its siblings until it has its own.
+pub(crate) fn family(cwd: &Path, salt: &[u8; 32]) -> Option<[u8; 32]> {
+    let canonical = fs::canonicalize(cwd).ok()?;
+    let repository = crate::origin_git::detect(&canonical, salt).project?;
+    let root = crate::project::project_root(&canonical);
+    let package = nearest_package(&canonical, &root).ok()?;
+    let relative = package
+        .as_deref()
+        .unwrap_or(&root)
+        .strip_prefix(&root)
+        .ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(FAMILY_DOMAIN);
+    hasher.update([0]);
+    field(&mut hasher, repository.as_bytes());
+    field(&mut hasher, relative.as_os_str().as_encoded_bytes());
+    Some(hasher.finalize().into())
 }
 
 fn nearest_package(start: &Path, root: &Path) -> io::Result<Option<PathBuf>> {
@@ -148,6 +171,43 @@ mod tests {
         write(&root.join("package.json"), b"{}\n");
         write(&root.join("Cargo.lock"), b"lock 1\n");
         assert_eq!(generation(&root, KEY).expect("restored"), first);
+    }
+
+    #[test]
+    fn family_is_shared_by_worktrees_and_separates_packages() {
+        let temp = tempdir().expect("tempdir");
+        let main = temp.path().join("main");
+        let linked = temp.path().join("linked");
+        write(&main.join(".git/HEAD"), b"ref: refs/heads/main\n");
+        write(
+            &main.join(".git/worktrees/linked/HEAD"),
+            b"ref: refs/heads/next\n",
+        );
+        write(&main.join(".git/worktrees/linked/commondir"), b"../..\n");
+        let gitdir = format!("gitdir: {}\n", main.join(".git/worktrees/linked").display());
+        write(&linked.join(".git"), gitdir.as_bytes());
+        for root in [&main, &linked] {
+            write(&root.join("package.json"), b"{}\n");
+            write(&root.join("packages/web/package.json"), b"{}\n");
+        }
+        let id = |path: &Path| family(path, &KEY);
+        let shared = id(&main).expect("family");
+        assert_eq!(id(&linked), Some(shared));
+        // A dependency change starts a new generation, not a new family.
+        write(&linked.join("package.json"), b"{\"x\":1}\n");
+        assert_eq!(id(&linked), Some(shared));
+        assert_ne!(
+            generation(&main, KEY).expect("main"),
+            generation(&linked, KEY).expect("linked")
+        );
+        let web = id(&main.join("packages/web")).expect("package");
+        assert_ne!(web, shared);
+        assert_eq!(id(&linked.join("packages/web")), Some(web));
+        assert_ne!(family(&main, &OTHER), Some(shared));
+        // Without a repository nothing is shared.
+        let plain = temp.path().join("plain");
+        write(&plain.join("package.json"), b"{}\n");
+        assert_eq!(id(&plain), None);
     }
 
     #[test]

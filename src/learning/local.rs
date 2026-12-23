@@ -1,5 +1,8 @@
 //! Small per-project series. Only digests and closed workload names reach SQL.
-use super::{Sample, Work, reduction::is_trusted};
+use super::{
+    Sample, Work,
+    reduction::{CONVERGED_STREAK, is_trusted, trailing_streak},
+};
 use crate::database::{err, hex};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -18,6 +21,13 @@ pub(super) struct ProjectProfile {
     pub max_peak: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_water: Option<u64>,
+}
+
+impl ProjectProfile {
+    fn floor(&self) -> u64 {
+        let retained = self.max_peak.map_or(0, with_quarter_margin);
+        self.high_water.unwrap_or(0).max(retained)
+    }
 }
 
 fn label(work: Work) -> io::Result<String> {
@@ -73,6 +83,46 @@ pub(super) fn profile(c: &Connection, id: [u8; 32], work: Work) -> io::Result<Pr
         Some(text) => Ok(serde_json::from_str(&text)?),
         None => Ok(ProjectProfile::default()),
     }
+}
+
+/// Rows that size one request, with the high-water floor that goes with them.
+#[derive(Default)]
+pub(super) struct Evidence {
+    pub rows: Vec<Sample>,
+    pub high_water: u64,
+    /// The rows come from every worktree of the repository.
+    pub shared: bool,
+}
+
+/// Evidence of this project, or of its repository until the project converges.
+///
+/// The longer clean streak wins, so a new worktree starts where its siblings
+/// are and never climbs back while it collects runs of its own. Both high-water
+/// floors apply while the shared rows are in use.
+pub(super) fn evidence(
+    c: &Connection,
+    id: [u8; 32],
+    family: Option<[u8; 32]>,
+    work: Work,
+) -> io::Result<Evidence> {
+    let own = rows(c, id, work)?;
+    let own_floor = profile(c, id, work)?.floor();
+    let streak = trailing_streak(&own);
+    if let Some(family) = family.filter(|_| streak < CONVERGED_STREAK) {
+        let shared = rows(c, family, work)?;
+        if trailing_streak(&shared) > streak {
+            return Ok(Evidence {
+                rows: shared,
+                high_water: own_floor.max(profile(c, family, work)?.floor()),
+                shared: true,
+            });
+        }
+    }
+    Ok(Evidence {
+        rows: own,
+        high_water: own_floor,
+        shared: false,
+    })
 }
 
 pub(super) fn record(c: &Connection, id: [u8; 32], work: Work, sample: Sample) -> io::Result<()> {

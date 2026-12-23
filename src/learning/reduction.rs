@@ -60,6 +60,31 @@ pub(super) fn is_trusted(sample: &Sample) -> bool {
         && matches!(sample.peak_bytes, Some(peak) if peak > 0)
 }
 
+/// Whether a run failed on its own terms, such as a red test, after a full
+/// measurement. It says nothing against the measured peak, so it neither
+/// extends nor breaks the streak. The daemon marks killed runs incomplete.
+pub(super) fn is_measured_failure(sample: &Sample) -> bool {
+    !sample.success
+        && is_trusted(&Sample {
+            success: true,
+            ..*sample
+        })
+}
+
+/// Whether a sample is evidence that the reservation may have been too small.
+pub(super) fn is_rebound(sample: &Sample) -> bool {
+    !sample.success && !is_measured_failure(sample)
+}
+
+/// Trailing trusted runs since the last rebound.
+pub(super) fn trailing_streak(rows: &[Sample]) -> usize {
+    rows.iter()
+        .rev()
+        .take_while(|sample| !is_rebound(sample))
+        .filter(|sample| is_trusted(sample))
+        .count()
+}
+
 /// Round a reservation target up to a clean 256 MiB boundary without exceeding
 /// `fixed` unless `bytes` already requires more than `fixed`.
 ///
@@ -103,8 +128,9 @@ pub(super) fn evaluate(rows: &[Sample], fixed: u64) -> Advice {
 ///   `< 1000 ms`, or partial sampling) are treated as insufficient samples:
 ///   they are a no-op for the clean streak rather than triggering a rebound.
 ///   Any observed peak still protects against spikes.
-/// * Genuine failures (`!success`) break the trailing streak and rebound to at
-///   least `fixed` (or higher if observed peaks / high-water require more).
+/// * Failures without a full measurement, including killed runs, break the
+///   trailing streak and rebound to at least `fixed` (or higher if observed
+///   peaks / high-water require more). Fully measured failures are neutral.
 /// * Once `streak >= 3`, local evidence supersedes host-wide peaks; from
 ///   `streak = 5..=10`, reservations glide monotonically from `initial` (or
 ///   `fixed` after a recent failure) to the evidence target
@@ -121,7 +147,7 @@ pub(super) fn evaluate_with(rows: &[Sample], host: &[Sample], ctx: Context) -> A
     let mut streak_peaks = Vec::new();
     let mut failed_at_tail = false;
     for sample in rows.iter().rev() {
-        if !sample.success {
+        if is_rebound(sample) {
             if streak == 0 {
                 failed_at_tail = true;
             }
@@ -136,7 +162,7 @@ pub(super) fn evaluate_with(rows: &[Sample], host: &[Sample], ctx: Context) -> A
     }
 
     let p90_bytes = nearest_rank(&mut streak_peaks, 90);
-    let has_failure = rows.iter().any(|sample| !sample.success);
+    let has_failure = rows.iter().any(is_rebound);
 
     // Cold-start / early-evidence phase (< 3 trusted local samples):
     // preserve hardware_initial and host-level peak/high-water protection.
@@ -465,13 +491,29 @@ mod tests {
         assert_eq!(spiked_advice.bytes, 5632 * MIB);
         assert_eq!(spiked_advice.reason, "recent_peak_floor");
 
-        // A genuine failure (exit != 0) resets streak and rebounds to fixed.
-        rows.push(Sample {
-            peak_bytes: Some(800 * MIB),
-            duration_ms: 1_500,
-            readings: 3,
-            complete: true,
+        // A fully measured failure, such as a red test, changes nothing.
+        let red = Sample {
             success: false,
+            ..trusted(800 * MIB)
+        };
+        rows.push(red);
+        let after_red = evaluate_with(&rows, &[], ctx);
+        assert_eq!(after_red.streak, 10);
+        assert_eq!(after_red.bytes, 1536 * MIB);
+        // Its peak still protects.
+        let mut heavy_red = rows.clone();
+        heavy_red.push(Sample {
+            peak_bytes: Some(4500 * MIB),
+            ..red
+        });
+        assert_eq!(evaluate_with(&heavy_red, &[], ctx).bytes, 5632 * MIB);
+        // Red runs alone never earn a reduction.
+        assert_eq!(evaluate_with(&vec![red; 20], &[], ctx).bytes, BASE);
+
+        // A failure without a full measurement resets the streak and rebounds.
+        rows.push(Sample {
+            complete: false,
+            ..red
         });
         let failed = evaluate_with(&rows, &[], ctx);
         assert_eq!(failed.streak, 0);

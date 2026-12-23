@@ -700,6 +700,7 @@ impl Queue {
                         {
                             let mut capture = crate::learning::Capture::new(h.work);
                             capture.project = h.project;
+                            capture.family = h.family;
                             self.measurements.insert(i, capture);
                         }
                         self.state.launches.insert(
@@ -819,14 +820,16 @@ impl Queue {
                             l.scoped && l.oom == Some(true),
                         );
                     }
-                    let captured_peak = self.measurements.remove(&i).and_then(|capture| {
+                    let captured_peak = self.measurements.remove(&i).and_then(|mut capture| {
                         let peak = capture.peak_bytes();
-                        let ok = code == 0
-                            && self
-                                .state
-                                .launches
-                                .get(&ticket)
-                                .is_some_and(|l| l.oom != Some(true));
+                        let launch = self.state.launches.get(&ticket);
+                        let oom = launch.is_some_and(|l| l.oom == Some(true));
+                        let ok = code == 0 && launch.is_some() && !oom;
+                        // Exit codes from 128 report a signal, such as an abort
+                        // or a kill for lack of memory.
+                        if oom || !(0..128).contains(&code) {
+                            capture.interrupt();
+                        }
                         self.book.record(capture, ok);
                         peak
                     });

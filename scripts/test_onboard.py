@@ -103,7 +103,7 @@ def test(home):
     assert not entry.exists() and db.read_bytes() == data
 
     # Simulate the owning package manager's install and link operations.
-    keg = prefix / "Cellar/puffkip/0.23.1"
+    keg = prefix / "Cellar/puffkip/0.23.2"
     (keg / "bin").mkdir(parents=True)
     (keg / "INSTALL_RECEIPT.json").write_text("{}")
     shutil.copy2(CLI, keg / "bin/puffkip")

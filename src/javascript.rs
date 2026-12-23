@@ -455,6 +455,45 @@ pub(crate) fn small(tool: &str, args: &[OsString]) -> bool {
     resolved.profile == Profile::Vitest && resolved.vitest_args.is_some_and(small_vitest_args)
 }
 
+/// Whether a command is a one-shot Vitest run of named test files in a single
+/// worker. The number of files does not matter: they run one after another.
+pub(crate) fn bounded(tool: &str, args: &[OsString]) -> bool {
+    if args.iter().any(small_forbidden) {
+        return false;
+    }
+    let at = At {
+        depth: 0,
+        once: true,
+    };
+    let Some(vitest) = resolve_at(tool, args, at).and_then(|found| {
+        (found.profile == Profile::Vitest)
+            .then_some(found.vitest_args)
+            .flatten()
+    }) else {
+        return false;
+    };
+    single_worker(vitest)
+        && named_test_files(vitest).is_some_and(|files| {
+            !files.is_empty() && files.iter().all(|arg| is_small_test_file(arg))
+        })
+}
+
+/// Every worker limit given is exactly one, and at least one is given.
+fn single_worker(args: &[OsString]) -> bool {
+    let mut limits = args.iter().enumerate().filter_map(|(index, arg)| {
+        let bytes = arg_bytes(arg);
+        if bytes == b"--maxWorkers" {
+            return Some(args.get(index + 1).is_some_and(|next| arg_is(next, "1")));
+        }
+        bytes
+            .strip_prefix(b"--maxWorkers=")
+            .map(|value| value == b"1")
+    });
+    limits
+        .next()
+        .is_some_and(|first| first && limits.all(|one| one))
+}
+
 fn small_forbidden(arg: &OsString) -> bool {
     let bytes = arg_bytes(arg);
     if bytes.starts_with(b"--coverage") && bytes != b"--coverage=false" {
@@ -484,6 +523,13 @@ fn small_forbidden(arg: &OsString) -> bool {
 }
 
 fn small_vitest_args(args: &[OsString]) -> bool {
+    named_test_files(args).is_some_and(|files| {
+        (1..=2).contains(&files.len()) && files.iter().all(|arg| is_small_test_file(arg))
+    })
+}
+
+/// Positional file filters of a Vitest call, or `None` when it is unclear.
+fn named_test_files(args: &[OsString]) -> Option<Vec<&OsString>> {
     let mut positionals: Vec<&OsString> = Vec::new();
     let mut index = 0;
     let mut operands_only = false;
@@ -500,10 +546,10 @@ fn small_vitest_args(args: &[OsString]) -> bool {
                 continue;
             }
             if arg_starts_with(arg, "--run") {
-                return false;
+                return None;
             }
             match value_option_step(args, index, VITEST_VALUE_OPTIONS, true) {
-                Err(()) => return false,
+                Err(()) => return None,
                 Ok(Some(step)) => {
                     index += step;
                     continue;
@@ -518,11 +564,13 @@ fn small_vitest_args(args: &[OsString]) -> bool {
         positionals.push(arg);
         index += 1;
     }
-    let files = match positionals.first() {
-        Some(first) if arg_is(first, "run") => &positionals[1..],
-        _ => &positionals[..],
-    };
-    (1..=2).contains(&files.len()) && files.iter().all(|arg| is_small_test_file(arg))
+    if positionals
+        .first()
+        .is_some_and(|first| arg_is(first, "run"))
+    {
+        positionals.remove(0);
+    }
+    Some(positionals)
 }
 
 fn is_small_test_file(arg: &OsString) -> bool {
@@ -1914,6 +1962,44 @@ mod tests {
             check("pnpm", &["exec", "eslint", "."]),
             Some(Profile::Build)
         );
+    }
+
+    #[test]
+    fn bounded_vitest_needs_named_files_and_one_worker() {
+        let is = |tool: &str, items: &[&str]| bounded(tool, &args(items));
+        let files = ["a.test.ts", "src/b.spec.tsx", "c.test.js"];
+        for prefix in [
+            &["run", "--maxWorkers=1"][..],
+            &["run", "--maxWorkers", "1"],
+            &["--run", "--maxWorkers=1", "--reporter", "dot"],
+        ] {
+            let call: Vec<_> = prefix.iter().chain(&files).copied().collect();
+            assert!(is("vitest", &call), "{call:?}");
+            let nested: Vec<_> = ["exec", "vitest"].iter().chain(&call).copied().collect();
+            assert!(is("pnpm", &nested), "{nested:?}");
+        }
+        for (tool, call) in [
+            ("vitest", &["run", "--maxWorkers=1"][..]),
+            ("vitest", &["run", "a.test.ts", "b.test.ts", "c.test.ts"]),
+            ("vitest", &["run", "--maxWorkers=2", "a.test.ts"]),
+            ("vitest", &["run", "--maxWorkers=100%", "a.test.ts"]),
+            (
+                "vitest",
+                &["run", "--maxWorkers=1", "--maxWorkers=4", "a.test.ts"],
+            ),
+            ("vitest", &["run", "--maxWorkers=1", "src"]),
+            ("vitest", &["run", "--maxWorkers=1", "a.test.ts", "src"]),
+            ("vitest", &["run", "--maxWorkers=1", "*.test.ts"]),
+            ("vitest", &["related", "--maxWorkers=1", "a.test.ts"]),
+            (
+                "vitest",
+                &["run", "--maxWorkers=1", "--coverage", "a.test.ts"],
+            ),
+            ("pnpm", &["test", "--maxWorkers=1", "a.test.ts"]),
+            ("tsc", &["--maxWorkers=1", "a.test.ts"]),
+        ] {
+            assert!(!is(tool, call), "{tool} {call:?}");
+        }
     }
 
     #[test]
