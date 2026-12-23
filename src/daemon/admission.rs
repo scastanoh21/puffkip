@@ -38,7 +38,7 @@ impl Queue {
             .iter()
             .find_map(|s| s.strip_prefix("cpu_bp=")?.parse().ok())
     }
-    fn idle(&self) -> bool {
+    pub(super) fn idle(&self) -> bool {
         self.unanswered.is_empty()
             && self.issued.is_empty()
             && self
@@ -154,6 +154,7 @@ impl Queue {
                 ticket,
                 requested: bytes,
                 allow_mild_pressure,
+                idle_start: self.idle_start(ticket, cfg!(target_os = "macos")),
             },
             self.reading.ancestor_limit_bytes(),
         );
@@ -195,6 +196,12 @@ impl Queue {
                     }
                 }
             }
+        }
+        if d.outcome == Outcome::Grant
+            && d.budget < bytes
+            && let Some(e) = &mut d.evidence
+        {
+            e.pressure = Some("idle_start".to_owned());
         }
         if mild_sample && let Some(e) = &mut d.evidence {
             let label = if d.outcome == Outcome::Grant {
@@ -663,6 +670,42 @@ mod tests {
         q.state.jobs[running].bytes = 6000 << 20;
         q.config.backfill_mib = 2560;
         assert_eq!(mib_of(&q, q.turn(fair).map(|t| t.0)), Some(1200));
+    }
+    #[test]
+    fn a_still_queue_starts_one_job_that_does_not_fit() {
+        use crate::{adaptive::Fairness, learning::Hint, policy::IdleStart};
+        let dir = tempfile::tempdir().unwrap();
+        // 7048 MiB are available, 5000 beyond the margin.
+        let mut q = idle_queue(dir.path(), &[5659, 6700]);
+        let (first, second) = (q.state.jobs[5].ticket, q.state.jobs[6].ticket);
+        let hint =
+            |explicit| Hint::classify(crate::calibration::Profile::Tsc, None, None, explicit);
+        q.hints.insert(5, hint(false));
+        q.hints.insert(6, hint(true));
+        // The queue stands still since second one. The job waits until 31.
+        q.start = Instant::now() - Duration::from_millis(29_000);
+        assert_eq!(q.idle_start(first, true), IdleStart::No);
+        assert_eq!(q.idle_start(first, false), IdleStart::No);
+        q.start = Instant::now() - Duration::from_millis(31_500);
+        q.reading.sample.as_mut().unwrap().measured_ms = 31_500;
+        assert_eq!(q.idle_start(first, true), IdleStart::Estimate);
+        assert_eq!(q.idle_start(second, true), IdleStart::No);
+        assert_eq!(q.idle_start(second, false), IdleStart::Margin);
+        assert_eq!(q.idle_start(u64::MAX, true), IdleStart::No);
+        for fairness in [None, Some(Fairness::default())] {
+            q.config.fairness = fairness;
+            assert_eq!(q.backfill(None), None);
+            assert_eq!(q.turn(Fairness::default()), None);
+            let granted = q.decision(5659 << 20, first);
+            assert_eq!(granted.outcome, Outcome::Grant, "{granted:?}");
+            let evidence = granted.evidence.unwrap();
+            assert_eq!(evidence.pressure.as_deref(), Some("idle_start"));
+            assert_eq!(q.decision(6700 << 20, second).outcome, Outcome::Wait);
+        }
+        // One job at a time: the next one waits for it.
+        q.state.transition(5, Phase::Running).unwrap();
+        assert_eq!(q.idle_start(second, false), IdleStart::No);
+        assert_eq!(q.decision(6700 << 20, second).outcome, Outcome::Wait);
     }
     fn mild_sample(at_ms: u64) -> policy::Sample {
         policy::Sample {

@@ -16,7 +16,14 @@ pub(super) struct Turns {
 /// It covers the next few samples after another job has just released memory.
 const IDLE_GRACE_MS: u64 = 3_000;
 
+/// Time the queue must stand still before one job may start without its full
+/// reservation. Pressure reopens only after thirty calm seconds of its own.
+const IDLE_START_MS: u64 = 30_000;
+
 impl Turns {
+    fn idle_ms(&self, now: u64) -> Option<u64> {
+        self.idle_since.map(|since| now.saturating_sub(since))
+    }
     pub(super) fn idle(&mut self, now: u64, busy: bool) {
         self.idle_since = (!busy).then(|| self.idle_since.unwrap_or(now));
     }
@@ -54,8 +61,32 @@ impl Queue {
             && self.config.backfill_mib > 0
             && self
                 .turns
-                .idle_since
-                .is_some_and(|since| self.now().saturating_sub(since) >= IDLE_GRACE_MS)
+                .idle_ms(self.now())
+                .is_some_and(|ms| ms >= IDLE_GRACE_MS)
+    }
+    /// What this ticket may overlook on a queue that has stood still. macOS
+    /// compresses and swaps before a job fails, so an automatic estimate may
+    /// not keep the machine empty. A size the caller chose is respected there.
+    /// Elsewhere any request may only reach into the margin.
+    pub(super) fn idle_start(&self, ticket: u64, macos: bool) -> policy::IdleStart {
+        use policy::IdleStart;
+        let ready = self.idle()
+            && self
+                .turns
+                .idle_ms(self.now())
+                .is_some_and(|ms| ms >= IDLE_START_MS);
+        let Some(index) = self.state.jobs.iter().position(|j| j.ticket == ticket) else {
+            return IdleStart::No;
+        };
+        if !ready {
+            IdleStart::No
+        } else if !macos {
+            IdleStart::Margin
+        } else if self.hints.get(&index).is_some_and(|h| !h.explicit) {
+            IdleStart::Estimate
+        } else {
+            IdleStart::No
+        }
     }
     /// Return the next safe turn and whether it crosses a memory blocker.
     /// All tickets share the same capacity snapshot. Recheck the selected

@@ -37,6 +37,21 @@ pub struct Input<'a> {
     pub requested: u64,
     /// The daemon allows one idle grant to ignore mild closed pressure.
     pub allow_mild_pressure: bool,
+    /// What the daemon lets a long idle host overlook for one request.
+    pub idle_start: IdleStart,
+}
+
+/// Memory shortfall one request may overlook once the queue has stood still
+/// with calm memory. Nothing else can free memory for it by then, so waiting
+/// longer only leaves the machine empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdleStart {
+    #[default]
+    No,
+    /// Reach into the margin, keeping a quarter of it free.
+    Margin,
+    /// Ignore the size, because it is only an automatic estimate.
+    Estimate,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

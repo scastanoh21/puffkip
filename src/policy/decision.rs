@@ -1,6 +1,6 @@
 //! Pure admission decision. No clocks, files, or platform calls are used here.
 
-use super::{Decision, Input, Outcome, Reason, Sample};
+use super::{Decision, IdleStart, Input, Outcome, Reason, Sample};
 
 /// Evaluate one host-local admission request.
 ///
@@ -57,6 +57,7 @@ pub fn decide_with_ceiling(input: Input<'_>, ancestor_limit_bytes: Option<u64>) 
 
     let mut budget = 0u64;
     let mut impossible = false;
+    let mut idle_start = false;
     let mild_grant = input.allow_mild_pressure
         && input.active.is_empty()
         && fresh_sample.is_some_and(|sample| sample.pressure_closed && sample.pressure_mild);
@@ -69,6 +70,15 @@ pub fn decide_with_ceiling(input: Input<'_>, ancestor_limit_bytes: Option<u64>) 
         budget = capacity
             .saturating_sub(input.margin)
             .saturating_sub(pending_growth);
+
+        idle_start = input.active.is_empty()
+            && input.ticket == input.head_ticket
+            && !sample.pressure_closed
+            && match input.idle_start {
+                IdleStart::No => false,
+                IdleStart::Margin => input.requested.saturating_add(input.margin / 4) <= capacity,
+                IdleStart::Estimate => true,
+            };
 
         let ceiling = match ancestor_limit_bytes {
             Some(limit) => sample.total.min(limit),
@@ -92,7 +102,7 @@ pub fn decide_with_ceiling(input: Input<'_>, ancestor_limit_bytes: Option<u64>) 
         reasons.push(Reason::AtCapacity);
     }
 
-    if fresh_sample.is_some() && budget < input.requested {
+    if fresh_sample.is_some() && budget < input.requested && !idle_start {
         reasons.push(Reason::InsufficientMemory);
     }
 
@@ -147,6 +157,73 @@ mod tests {
     const GIB: u64 = 1024 * 1024 * 1024;
 
     #[test]
+    fn idle_start_overlooks_only_a_memory_shortfall() {
+        let input = Input {
+            now_ms: 1000,
+            max_age_ms: 1500,
+            sample: Some(Sample {
+                measured_ms: 1000,
+                total: 16 * GIB,
+                available: 5 * GIB,
+                ancestor_free: None,
+                pressure_closed: false,
+                pressure_mild: false,
+            }),
+            margin: 2 * GIB,
+            active: &[],
+            max_active: 2,
+            head_ticket: 1,
+            ticket: 1,
+            requested: 4 * GIB,
+            allow_mild_pressure: false,
+            idle_start: IdleStart::Margin,
+        };
+        assert_eq!(decide(input).outcome, Outcome::Grant);
+        // A quarter of the margin stays free.
+        let large = Input {
+            requested: 4 * GIB + GIB / 2 + 1,
+            ..input
+        };
+        assert_eq!(decide(large).reasons, vec![Reason::InsufficientMemory]);
+        // An estimate may exceed what is available, never the machine.
+        let estimate = Input {
+            requested: 6 * GIB,
+            idle_start: IdleStart::Estimate,
+            ..input
+        };
+        assert_eq!(decide(estimate).outcome, Outcome::Grant);
+        let impossible = Input {
+            requested: 15 * GIB,
+            ..estimate
+        };
+        assert_eq!(decide(impossible).outcome, Outcome::Reject);
+        // Every other blocker still holds.
+        let short = Reason::InsufficientMemory;
+        let closed = Input {
+            sample: input.sample.map(|sample| Sample {
+                pressure_closed: true,
+                ..sample
+            }),
+            ..estimate
+        };
+        assert_eq!(decide(closed).reasons, vec![Reason::Pressure, short]);
+        let behind = Input {
+            ticket: 2,
+            ..estimate
+        };
+        assert_eq!(decide(behind).reasons, vec![Reason::BehindHead, short]);
+        let running = [Reservation {
+            requested: GIB,
+            resident: GIB,
+        }];
+        let busy = Input {
+            active: &running,
+            ..estimate
+        };
+        assert_eq!(decide(busy).reasons, vec![short]);
+    }
+
+    #[test]
     fn cgroup_ceiling_rejects_impossible_request_instead_of_waiting() {
         let sample = Sample {
             measured_ms: 1000,
@@ -167,6 +244,7 @@ mod tests {
             ticket: 1,
             requested: 5 * GIB,
             allow_mild_pressure: false,
+            idle_start: IdleStart::No,
         };
         // Without static cgroup ceiling, 5 GiB <= 16 GiB - 2 GiB so it waits.
         let without_ceiling = decide(input);
@@ -228,6 +306,7 @@ mod tests {
             ticket: 1,
             requested: GIB,
             allow_mild_pressure: true,
+            idle_start: IdleStart::No,
         };
         let allowed = decide(input);
         assert_eq!(allowed.outcome, Outcome::Grant);
@@ -236,6 +315,7 @@ mod tests {
 
         let waiting = decide(Input {
             allow_mild_pressure: false,
+            idle_start: IdleStart::No,
             ..input
         });
         assert_eq!(waiting.outcome, Outcome::Wait);

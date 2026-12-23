@@ -236,10 +236,12 @@ fn hook_element(client: Client, exe: &Path) -> io::Result<Value> {
         .to_str()
         .ok_or_else(|| io::Error::other("expected UTF-8 executable path"))?;
     let command = crate::hooks::installed_command(hook_agent(client)?, exe);
-    Ok(json!({
-        "matcher": "Bash",
-        "hooks": [{"type": "command", "command": command, "timeout": 10}]
-    }))
+    let mut hook = json!({"type": "command", "command": command, "timeout": 10});
+    if client == Client::Codex {
+        // Codex lists a hook by this text and calls it unnamed without one.
+        hook["statusMessage"] = json!("Puffkip: queue heavy builds");
+    }
+    Ok(json!({"matcher": "Bash", "hooks": [hook]}))
 }
 fn codex_active_key(key: &str) -> bool {
     matches!(

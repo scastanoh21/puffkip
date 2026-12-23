@@ -519,6 +519,7 @@ impl<'a> Sim<'a> {
                 ticket: head.ticket,
                 requested: requested_bytes,
                 allow_mild_pressure: false,
+                idle_start: Default::default(),
             });
 
             match decision.outcome {

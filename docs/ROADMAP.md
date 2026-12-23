@@ -13,6 +13,13 @@
 | R57 | [0.21.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.21.0) | Live queue and execution times |
 | R58–R61 | [0.22.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.22.0) | Reliability, idle-host scheduling, wider coverage and continuous measurement |
 | R62–R65 | [0.23.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.0) | Agent hooks, work without the scheduler, mild macOS pressure |
+| R66 | [0.23.1](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.1) | Idle start, stable hook path and named Codex hook |
+
+## R66 · Idle start
+
+| Round | Operator question | Outcome | Metric it should move |
+| --- | --- | --- | --- |
+| R66 | Why does one job wait an hour on an empty machine? | After 30 idle seconds with calm memory the first job starts without its full reservation: automatic sizes on macOS, any size into the margin on Linux | `IDLE` in `puffkip trend` |
 
 ## R62–R65 · Agent hooks, scheduler fallback and mild macOS pressure
 

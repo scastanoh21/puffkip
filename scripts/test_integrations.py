@@ -218,6 +218,8 @@ def hooks(home):
     assert codex_hooks.is_file() and active_hooks.is_file()
     assert has_hook_command(hook_items(codex_hooks)[-1], " hook codex")
     assert has_hook_command(hook_items(active_hooks)[-1], " hook codex")
+    # Codex lists a hook by its status message.
+    assert hook_items(codex_hooks)[-1]["hooks"][0]["statusMessage"].startswith("Puffkip: ")
 
     # CODEX_HOME active and inactive profiles.
     del env["CODEX_HOME"]

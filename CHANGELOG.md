@@ -4,7 +4,11 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
-* Agent hooks now write the stable `~/.local/bin/puffkip` or Homebrew link into the command instead of the versioned binary, so a client permission rule keeps matching after an update.
+## 0.23.1 · 2026-12-22
+
+* A queue that has stood still for 30 seconds with calm memory starts its first job even when the full reservation does not fit. On macOS this applies to automatic sizes, never to an explicit `--mib`. On Linux the reservation may reach into the margin and a quarter of the margin stays free. Before, one job could wait more than an hour on an idle machine for the 5 GiB default. The decision shows `pressure_reason=idle_start`.
+* Agent hooks write the stable `~/.local/bin/puffkip` or Homebrew link into the command instead of the versioned binary, so a client permission rule keeps matching after an update.
+* The Codex hook has a name in `/hooks`: "Puffkip: queue heavy builds". Updating changes the managed entry, so Codex asks for approval once more.
 
 ## 0.23.0 · 2026-12-22
 

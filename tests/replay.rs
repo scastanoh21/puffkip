@@ -40,6 +40,7 @@ fn simple_input<'a>(
         ticket: 0,
         requested,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     }
 }
 
@@ -170,6 +171,7 @@ fn low_memory_admits_none_for_idle_queue_and_unrelated_load() {
             ticket: 0,
             requested,
             allow_mild_pressure: false,
+            idle_start: Default::default(),
         });
         assert_eq!(decision.outcome, Outcome::Wait);
         assert_eq!(decision.reasons, vec![Reason::InsufficientMemory]);
@@ -194,6 +196,7 @@ fn low_memory_admits_none_for_idle_queue_and_unrelated_load() {
         ticket: 0,
         requested: 512 * MIB,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(tracked.outcome, Outcome::Wait);
     assert_eq!(tracked.reasons, vec![Reason::InsufficientMemory]);
@@ -254,6 +257,7 @@ fn ordered_blockers_follow_declaration_order() {
         ticket: 2,
         requested: 950,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(decision.outcome, Outcome::Reject);
     assert_eq!(
@@ -280,6 +284,7 @@ fn ordered_blockers_follow_declaration_order() {
         ticket: 2,
         requested: 500,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(missing.outcome, Outcome::Wait);
     assert_eq!(
@@ -305,6 +310,7 @@ fn ordered_blockers_follow_declaration_order() {
         ticket: 0,
         requested: 500,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(stale.outcome, Outcome::Wait);
     assert_eq!(stale.reasons, vec![Reason::StaleSample]);
@@ -328,6 +334,7 @@ fn bypass_zero_overrides_every_other_condition() {
         ticket: 3,
         requested: 0,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(decision.outcome, Outcome::Bypass);
     assert!(decision.reasons.is_empty());
@@ -389,6 +396,7 @@ fn ancestor_and_growth_arithmetic_never_double_counts() {
         ticket: 0,
         requested: 2000 * MIB,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(fits.outcome, Outcome::Grant);
     assert_eq!(fits.budget, 2000 * MIB);
@@ -404,6 +412,7 @@ fn ancestor_and_growth_arithmetic_never_double_counts() {
         ticket: 0,
         requested: 2000 * MIB + 1,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(does_not_fit.outcome, Outcome::Wait);
     assert_eq!(does_not_fit.reasons, vec![Reason::InsufficientMemory]);
@@ -422,6 +431,7 @@ fn ancestor_and_growth_arithmetic_never_double_counts() {
         ticket: 0,
         requested: 7394 * MIB,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(min_available.outcome, Outcome::Grant);
     assert_eq!(min_available.budget, 7394 * MIB);
@@ -449,6 +459,7 @@ fn ancestor_and_growth_arithmetic_never_double_counts() {
         ticket: 0,
         requested: 1226 * MIB,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(growth.pending_growth, 5120 * MIB);
     assert_eq!(growth.budget, 1226 * MIB);
@@ -465,6 +476,7 @@ fn ancestor_and_growth_arithmetic_never_double_counts() {
         ticket: 0,
         requested: 1226 * MIB + 1,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(over_growth.outcome, Outcome::Wait);
     assert_eq!(over_growth.reasons, vec![Reason::InsufficientMemory]);
@@ -494,6 +506,7 @@ fn growth_and_capacity_arithmetic_saturate_on_overflow() {
         ticket: 0,
         requested: 1,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(saturated.pending_growth, u64::MAX);
     assert_eq!(saturated.budget, 0);
@@ -525,6 +538,7 @@ fn growth_and_capacity_arithmetic_saturate_on_overflow() {
         ticket: 0,
         requested: 1,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(clamped.pending_growth, u64::MAX);
     assert_eq!(clamped.budget, 0);
@@ -542,6 +556,7 @@ fn growth_and_capacity_arithmetic_saturate_on_overflow() {
         ticket: 0,
         requested: 1,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(margin_equals_total.outcome, Outcome::Reject);
     assert_eq!(
@@ -562,6 +577,7 @@ fn growth_and_capacity_arithmetic_saturate_on_overflow() {
         ticket: 0,
         requested: u64::MAX,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(exact_total.outcome, Outcome::Grant);
     assert_eq!(exact_total.budget, u64::MAX);
@@ -581,6 +597,7 @@ fn pressure_reports_with_memory_blocker_in_order() {
         ticket: 0,
         requested: 500,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(blocked_by_pressure.outcome, Outcome::Wait);
     assert_eq!(blocked_by_pressure.reasons, vec![Reason::Pressure]);
@@ -597,6 +614,7 @@ fn pressure_reports_with_memory_blocker_in_order() {
         ticket: 0,
         requested: 500,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(pressure_and_memory.outcome, Outcome::Wait);
     assert_eq!(
@@ -860,6 +878,7 @@ fn damped_synchronized_credit_unlocks_concurrency_without_margin_violation_on_re
         ticket: 1,
         requested: job_b_req,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(with_zero.outcome, Outcome::Wait);
     assert_eq!(with_zero.reasons, vec![Reason::InsufficientMemory]);
@@ -883,6 +902,7 @@ fn damped_synchronized_credit_unlocks_concurrency_without_margin_violation_on_re
         ticket: 1,
         requested: job_b_req,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(with_damped.outcome, Outcome::Grant);
     assert_eq!(with_damped.budget, 2 * GIB);
@@ -911,6 +931,7 @@ fn damped_synchronized_credit_unlocks_concurrency_without_margin_violation_on_re
         ticket: 2,
         requested: job_c_req,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(naive_decision.outcome, Outcome::Grant);
     assert!(baseline_available - job_a_req - job_c_req < margin);
@@ -934,6 +955,7 @@ fn damped_synchronized_credit_unlocks_concurrency_without_margin_violation_on_re
         ticket: 2,
         requested: job_c_req,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(damped_release.outcome, Outcome::Wait);
     assert_eq!(damped_release.reasons, vec![Reason::InsufficientMemory]);
@@ -956,6 +978,7 @@ fn damped_synchronized_credit_unlocks_concurrency_without_margin_violation_on_re
         ticket: 2,
         requested: job_c_req,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     });
     assert_eq!(damped_regrow.outcome, Outcome::Wait);
     assert_eq!(damped_regrow.reasons, vec![Reason::InsufficientMemory]);
@@ -981,6 +1004,7 @@ fn cgroup_ceiling_six_gib_with_two_gib_margin_rejects_five_gib_as_impossible() {
         ticket: 0,
         requested: 5 * GIB,
         allow_mild_pressure: false,
+        idle_start: Default::default(),
     };
 
     // Without static cgroup ceiling, the request appears feasible against 16 GiB

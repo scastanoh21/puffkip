@@ -21,7 +21,7 @@ def exercise(home):
     tools.mkdir()
     entry = home / ".local/bin/puffkip"
     # Use the verified managed layout, not a foreign executable at the stable path.
-    target = home / ".local/opt/puffkip" / ("puffkip-0.23.0-" + hashlib.sha256(BINARY.read_bytes()).hexdigest())
+    target = home / ".local/opt/puffkip" / ("puffkip-0.23.1-" + hashlib.sha256(BINARY.read_bytes()).hexdigest())
     for directory in (home / ".local", entry.parent, target.parent.parent, target.parent):
         directory.mkdir(mode=0o700)
     shutil.copy2(BINARY, target)

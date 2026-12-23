@@ -41,7 +41,7 @@ python3 -B scripts/formula.py "$ARCHIVE" "$OUTPUT_DIR/puffkip.rb"
 
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.23.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.23.1. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -335,6 +335,15 @@ After a closure, free swap must meet the floor and both full PSI and swap-out mu
 Inspect `puffkip doctor --json` on the execution host. Compare `notification_level`, `sysctl_pressure_level`, `swapout_bytes_per_sec` and `recovery_state` over time. A retained dispatch warning may outlast current kernel pressure. Fresh warnings and critical alerts reset recovery. Reopening requires 30 seconds of normal kernel samples and measured swap-out below 1 MiB/s. Missing inputs and sampling gaps over 1.5 seconds interrupt recovery. Lowering a reservation cannot override pressure. Avoid starting another daemon to bypass a closure.
 
 A lasting kernel warning does not block every job. On macOS the sample is mild only when a fresh warning is the sole closed cause: pressure is closed with a known swap baseline, no stale gap, swap-out below 1 MiB/s, and no critical level, new alert of unclear level or missing evidence. Puffkip samples the kernel level twice a second. macOS may never deliver a notification to the daemon, so `notification_level=unknown` alone does not count. When the queue is idle (no active, uncertain, offered or unanswered work) and mild samples stay fresh and continuous for 10 seconds, one job that fits the budget may start. A second job waits, and any active job, missing or stale sample or gap restarts the window. Severe pressure (critical alert, unavailable evidence or swap-out at or above 8 MiB/s) expires after 30 seconds of quiet samples even if a kernel warning remains. `why` labels the case `mild_pressure_single` or `mild_pressure_wait`.
+
+## Idle start
+
+A job that does not fit normally waits for others to release memory. When nothing is running that never happens. Once the queue has had no active, uncertain, offered or unanswered work for 30 seconds and pressure is open, the first job may start anyway if memory is its only blocker. Smaller jobs that fit still go first. Pressure itself reopens only after 30 calm seconds.
+
+- **macOS**: an automatic size may exceed the available memory, because it is an estimate and the system compresses and swaps first. A size set with `--mib` keeps its full requirement.
+- **Linux**: any size may reach into the margin, but the reservation plus a quarter of the margin must be available.
+
+A request larger than the machine minus its margin is still rejected. The CPU gate, prevention and drain still apply. The next job waits until this one ends. `puffkip why ID` shows `pressure_reason=idle_start`.
 
 The launch helper authenticates the parent before acknowledging readiness. It receives permission only after the parent registers the group. Investigate a gate error using the original request ID. Never automatically repeat a command whose launch outcome is unclear. R7 reads the boot session UUID. An old macOS timestamp alone cannot establish that a previous group exited.
 
