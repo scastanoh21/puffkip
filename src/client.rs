@@ -139,14 +139,19 @@ pub fn execute(mut command: ClientCommand, json: bool) -> io::Result<i32> {
         crate::shims::resolve_explicit(argv)?;
     }
     if let ClientCommand::Learning(crate::learning::Command::Explain {
-        project, family, ..
+        profile,
+        project,
+        family,
     }) = &mut command
     {
         let cwd = std::env::current_dir().ok();
         *project = cwd
             .as_deref()
             .and_then(|p| crate::dependencies::generation(p, crate::database::key(p).ok()?).ok());
-        *family = cwd.as_deref().and_then(family_key);
+        *family = cwd
+            .as_deref()
+            .zip(usual_command(*profile))
+            .and_then(|(path, command)| family_key(path, command));
     }
     let mode = match &command {
         ClientCommand::Run { mode, .. } | ClientCommand::Plan { mode, .. } => *mode,
@@ -391,83 +396,110 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
         hint.keyed(
             generation,
             cwd.as_deref()
-                .filter(|_| shareable(argv, bounded))
-                .and_then(family_key),
+                .zip(standard_command(argv, bounded))
+                .and_then(|(path, command)| family_key(path, &command)),
             bounded,
         ),
     )
 }
 
-/// Whether a command is this package's standard workload, so that its evidence
-/// stands for the same command in another worktree. Every argument has to be
-/// known: a filter, a target or an option that changes the size keeps the run in
-/// its own project. An unknown argument costs a discount, never memory.
-fn shareable(argv: &[OsString], bounded: bool) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    const WORDS: [&[u8]; 20] = [
-        b"build",
-        b"cargo",
-        b"check",
-        b"clippy",
-        b"eslint",
-        b"exec",
-        b"lint",
-        b"next",
-        b"npm",
-        b"npx",
-        b"pnpm",
-        b"run",
-        b"test",
-        b"tsc",
-        b"type-check",
-        b"typecheck",
-        b"vite",
-        b"vitest",
-        b"x",
-        b"yarn",
+/// The name of this package's standard workload, when a command is one. It is
+/// part of the shared key, so evidence only stands for the same command in
+/// another worktree. Every argument has to be known: a filter, a target or an
+/// option that changes the size keeps the run in its own project. An unknown
+/// argument costs a discount, never memory.
+fn standard_command(argv: &[OsString], bounded: bool) -> Option<String> {
+    const SCRIPTS: [&str; 6] = ["build", "check", "lint", "test", "type-check", "typecheck"];
+    const TOOLS: [&[&str]; 8] = [
+        &["cargo", "build"],
+        &["cargo", "check"],
+        &["cargo", "clippy"],
+        &["cargo", "test"],
+        &["next", "build"],
+        &["tsc"],
+        &["vite", "build"],
+        &["vitest", "run"],
     ];
-    const FLAGS: [&[u8]; 14] = [
-        b"--",
-        b"--if-present",
-        b"--locked",
-        b"--no-color",
-        b"--noEmit",
-        b"--passWithNoTests",
-        b"--pretty",
-        b"--quiet",
-        b"--reporter",
-        b"--run",
-        b"--silent",
-        b"--yes",
-        b"-s",
-        b"-y",
+    const FLAGS: [&str; 14] = [
+        "--",
+        "--if-present",
+        "--locked",
+        "--no-color",
+        "--noEmit",
+        "--passWithNoTests",
+        "--pretty",
+        "--quiet",
+        "--reporter",
+        "--run",
+        "--silent",
+        "--yes",
+        "-s",
+        "-y",
     ];
     // Their files and single worker are already verified, one by one.
-    const BOUNDED: [&[u8]; 4] = [b"--bail", b"--globals", b"--maxWorkers", b"--minWorkers"];
+    const BOUNDED: [&str; 4] = ["--bail", "--globals", "--maxWorkers", "--minWorkers"];
     let inner = crate::launchers::inner(argv);
     let (launcher, _) = argv.split_at(argv.len() - inner.len());
     // `timeout 300` and the like. The program's own path is not a target.
-    let launched = launcher.iter().skip(1).all(|arg| {
-        let bytes = arg.as_bytes();
-        bytes.first().is_some_and(u8::is_ascii_digit) && !bytes.contains(&b'/')
-    });
-    launched
-        && inner.iter().skip(1).all(|arg| {
-            let bytes = arg.as_bytes();
-            if !bytes.starts_with(b"-") {
-                return WORDS.contains(&bytes)
-                    || (bounded
-                        && !Path::new(arg)
-                            .components()
-                            .any(|part| part == std::path::Component::ParentDir));
-            }
-            let name = bytes.split(|byte| *byte == b'=').next().unwrap_or_default();
-            FLAGS.contains(&name) || (bounded && BOUNDED.contains(&name))
+    let duration = |arg: &OsString| {
+        arg.to_str().is_some_and(|text| {
+            text.starts_with(|c: char| c.is_ascii_digit()) && !text.contains('/')
         })
+    };
+    if !launcher.iter().skip(1).all(duration) {
+        return None;
+    }
+    let (program, args) = inner.split_first()?;
+    let mut words = vec![Path::new(program).file_name()?.to_str()?];
+    for arg in args {
+        let text = arg.to_str()?;
+        if !text.starts_with('-') {
+            words.push(text);
+            continue;
+        }
+        let name = text.split('=').next()?;
+        let known = FLAGS.contains(&name) || (bounded && BOUNDED.contains(&name));
+        if !known {
+            return None;
+        }
+    }
+    if bounded {
+        let climbs = |word: &&str| {
+            Path::new(word)
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        };
+        return (!words.iter().any(climbs)).then(|| "bounded vitest".to_owned());
+    }
+    let mut rest = words.as_slice();
+    let runner = matches!(rest[0], "npm" | "npx" | "pnpm" | "yarn");
+    if runner {
+        rest = &rest[1..];
+        if matches!(rest.first(), Some(&("exec" | "run" | "x"))) {
+            rest = &rest[1..];
+        }
+    }
+    let script = runner && rest.len() == 1 && SCRIPTS.contains(&rest[0]);
+    (script || TOOLS.contains(&rest)).then(|| rest.join(" "))
 }
 
-fn family_key(path: &Path) -> Option<[u8; 32]> {
-    crate::dependencies::family(path, &crate::database::salt().ok()?)
+fn family_key(path: &Path, command: &str) -> Option<[u8; 32]> {
+    crate::dependencies::family(path, command, &crate::database::salt().ok()?)
+}
+
+/// The command `learning explain` describes for a workload.
+const fn usual_command(work: crate::learning::Work) -> Option<&'static str> {
+    use crate::learning::Work;
+    match work {
+        Work::Typecheck => Some("typecheck"),
+        Work::Lint => Some("lint"),
+        Work::Test => Some("test"),
+        Work::Build => Some("build"),
+        Work::Vite => Some("vite build"),
+        Work::Vitest => Some("vitest run"),
+        Work::Cargo | Work::CargoCold | Work::CargoIncremental => Some("cargo test"),
+        Work::Rustc | Work::Docker => None,
+    }
 }
 
 fn command_profile(argv: &[OsString]) -> Option<Profile> {
@@ -2495,24 +2527,32 @@ mod tests {
 
     #[test]
     fn only_standard_commands_share_evidence() {
-        let shares = |line: &str| {
+        let name = |line: &str| {
             let argv: Vec<OsString> = line.split(' ').map(Into::into).collect();
             let inner = crate::launchers::inner(&argv);
             let tool = Path::new(&inner[0]).file_name().unwrap().to_str().unwrap();
-            shareable(&argv, crate::javascript::bounded(tool, &inner[1..]))
+            standard_command(&argv, crate::javascript::bounded(tool, &inner[1..]))
         };
-        for line in [
-            "pnpm typecheck",
-            "pnpm test",
-            "npm run build --if-present",
-            "timeout 300 pnpm test",
-            "../../node_modules/.bin/tsc --noEmit",
-            "pnpm exec vitest run --reporter=dot",
-            "cargo test --locked",
-            "vitest run --maxWorkers=1 src/a.test.ts b.test.ts",
-            "pnpm exec vitest run --maxWorkers 1 --bail=1 src/a.test.ts",
+        for (line, expected) in [
+            ("pnpm typecheck", "typecheck"),
+            ("pnpm test", "test"),
+            ("npm run build --if-present", "build"),
+            ("timeout 300 pnpm test", "test"),
+            ("../../node_modules/.bin/tsc --noEmit", "tsc"),
+            ("pnpm exec vitest run --reporter=dot", "vitest run"),
+            ("npx next build", "next build"),
+            ("cargo test --locked", "cargo test"),
+            ("cargo check", "cargo check"),
+            (
+                "vitest run --maxWorkers=1 src/a.test.ts b.test.ts",
+                "bounded vitest",
+            ),
+            (
+                "pnpm exec vitest run --maxWorkers 1 --bail=1 src/a.test.ts",
+                "bounded vitest",
+            ),
         ] {
-            assert!(shares(line), "{line}");
+            assert_eq!(name(line).as_deref(), Some(expected), "{line}");
         }
         for line in [
             // Another directory or package.
@@ -2538,14 +2578,15 @@ mod tests {
             "vitest run a.test.ts --maxWorkers=1 --silent",
             "vitest run --maxWorkers=1",
             "vitest run login",
+            "vitest run build",
             "vitest run -t login",
-            "pnpm test login",
+            "pnpm test build",
             "pnpm test:unit",
-            "cargo test one_test",
+            "cargo test build",
             "cargo build --release",
             "pnpm build --some-future-option",
         ] {
-            assert!(!shares(line), "{line}");
+            assert_eq!(name(line), None, "{line}");
         }
     }
 

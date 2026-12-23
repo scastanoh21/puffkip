@@ -47,25 +47,27 @@ pub(crate) fn generation(cwd: &Path, stable: [u8; 32]) -> io::Result<[u8; 32]> {
     Ok(if found { digest } else { stable })
 }
 
-/// Identity shared by all worktrees of one repository, per package.
+/// Identity shared by all worktrees of one repository, per package and command.
 ///
 /// Manifest contents are left out on purpose: a new branch or a dependency
-/// bump keeps the evidence of its siblings until it has its own.
-pub(crate) fn family(cwd: &Path, salt: &[u8; 32]) -> Option<[u8; 32]> {
+/// bump keeps the evidence of its siblings until it has its own. Below the
+/// package root a tool may cover less, so nothing is shared from there.
+pub(crate) fn family(cwd: &Path, command: &str, salt: &[u8; 32]) -> Option<[u8; 32]> {
     let canonical = fs::canonicalize(cwd).ok()?;
     let repository = crate::origin_git::detect(&canonical, salt).project?;
     let root = crate::project::project_root(&canonical);
     let package = nearest_package(&canonical, &root).ok()?;
-    let relative = package
-        .as_deref()
-        .unwrap_or(&root)
-        .strip_prefix(&root)
-        .ok()?;
+    let package = package.as_deref().unwrap_or(&root);
+    if canonical != package {
+        return None;
+    }
+    let relative = package.strip_prefix(&root).ok()?;
     let mut hasher = Sha256::new();
     hasher.update(FAMILY_DOMAIN);
     hasher.update([0]);
     field(&mut hasher, repository.as_bytes());
     field(&mut hasher, relative.as_os_str().as_encoded_bytes());
+    field(&mut hasher, command.as_bytes());
     Some(hasher.finalize().into())
 }
 
@@ -190,7 +192,7 @@ mod tests {
             write(&root.join("package.json"), b"{}\n");
             write(&root.join("packages/web/package.json"), b"{}\n");
         }
-        let id = |path: &Path| family(path, &KEY);
+        let id = |path: &Path| family(path, "test", &KEY);
         let shared = id(&main).expect("family");
         assert_eq!(id(&linked), Some(shared));
         // A dependency change starts a new generation, not a new family.
@@ -203,7 +205,11 @@ mod tests {
         let web = id(&main.join("packages/web")).expect("package");
         assert_ne!(web, shared);
         assert_eq!(id(&linked.join("packages/web")), Some(web));
-        assert_ne!(family(&main, &OTHER), Some(shared));
+        assert_ne!(family(&main, "test", &OTHER), Some(shared));
+        // Another command, or a directory below the package, never mixes in.
+        assert_ne!(family(&main, "build", &KEY), Some(shared));
+        fs::create_dir_all(main.join("src")).expect("src");
+        assert_eq!(id(&main.join("src")), None);
         // Without a repository nothing is shared.
         let plain = temp.path().join("plain");
         write(&plain.join("package.json"), b"{}\n");
