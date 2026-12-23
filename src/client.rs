@@ -401,8 +401,8 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
 /// evidence then stays with this directory instead of reaching the repository.
 fn redirected(argv: &[OsString]) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    const SHORT: [&[u8]; 4] = [b"-C", b"-F", b"-p", b"-w"];
-    const FLAGS: [&[u8]; 10] = [
+    const SHORT: [&[u8]; 5] = [b"-C", b"-F", b"-p", b"-r", b"-w"];
+    const FLAGS: [&[u8]; 11] = [
         b"--dir",
         b"--chdir",
         b"--cwd",
@@ -413,18 +413,36 @@ fn redirected(argv: &[OsString]) -> bool {
         b"--workspace-root",
         b"--workspace",
         b"--package",
+        b"--recursive",
     ];
-    argv.iter().any(|arg| {
+    // The program's own path is not a target.
+    argv.iter().skip(1).any(|arg| {
         let bytes = arg.as_bytes();
         SHORT.iter().any(|flag| bytes.starts_with(flag))
             || bytes.starts_with(b"--filter")
             || bytes == b"workspace"
+            || elsewhere(bytes)
             || FLAGS.iter().any(|flag| {
                 bytes
                     .strip_prefix(*flag)
                     .is_some_and(|rest| rest.is_empty() || rest[0] == b'=')
             })
     })
+}
+
+/// Whether an argument, or the value after its `=`, climbs out of this directory
+/// or names another package. This covers positional roots and future options.
+fn elsewhere(argument: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let value = argument
+        .iter()
+        .position(|byte| *byte == b'=')
+        .filter(|_| argument.starts_with(b"-"))
+        .map_or(argument, |at| &argument[at + 1..]);
+    let path = Path::new(std::ffi::OsStr::from_bytes(value));
+    path.components()
+        .any(|part| part == std::path::Component::ParentDir)
+        || (!value.is_empty() && value != b"." && path.join("package.json").is_file())
 }
 
 fn family_key(path: &Path) -> Option<[u8; 32]> {
@@ -2468,9 +2486,20 @@ mod tests {
             &["yarn", "workspace", "web", "build"],
             &["cargo", "test", "-p", "core"],
             &["cargo", "test", "--manifest-path=../b/Cargo.toml"],
+            &["vitest", "run", "-r", "../b"],
+            &["vitest", "run", "-r", "b"],
+            &["pnpm", "--recursive", "build"],
+            &["vite", "build", "../b"],
+            &["tsc", "--unknown=../b/tsconfig.json"],
         ] {
             assert!(is(call), "{call:?}");
         }
+        let other = tempfile::tempdir().expect("temporary directory");
+        let root = other.path().to_str().expect("UTF-8 path");
+        assert!(!is(&["vite", "build", root]));
+        std::fs::write(other.path().join("package.json"), "{}").expect("write package");
+        assert!(is(&["vite", "build", root]));
+        assert!(!is(&["../../node_modules/.bin/tsc", "--noEmit", "."]));
         assert!(!is(&[
             "pnpm",
             "exec",
