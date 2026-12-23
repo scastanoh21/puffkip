@@ -685,6 +685,17 @@ mod project_tests {
             run(&mut b, tree(1), 900, false, false);
         }
         assert_eq!(b.bytes(BASE, Some(tree(1))), BASE);
+        // A heavy red run protects even when the window is full of clean ones.
+        for _ in 0..32 {
+            run(&mut b, tree(4), 900, true, false);
+        }
+        assert_eq!(b.bytes(BASE, Some(tree(4))), 1536 << 20);
+        run(&mut b, tree(4), 6000, false, false);
+        assert!(b.bytes(BASE, Some(tree(4))) >= 7500 << 20);
+        let tree = |n| worktree(n, 202, Work::Lint, false);
+        for _ in 0..12 {
+            run(&mut b, tree(2), 900, true, false);
+        }
         // A red run elsewhere is neutral for everyone, also after a restart.
         run(&mut b, tree(2), 900, false, false);
         drop(b);

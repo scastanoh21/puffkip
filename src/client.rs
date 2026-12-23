@@ -402,7 +402,7 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
 fn redirected(argv: &[OsString]) -> bool {
     use std::os::unix::ffi::OsStrExt;
     const SHORT: [&[u8]; 4] = [b"-C", b"-F", b"-p", b"-w"];
-    const FLAGS: [&[u8]; 11] = [
+    const FLAGS: [&[u8]; 10] = [
         b"--dir",
         b"--chdir",
         b"--cwd",
@@ -412,12 +412,13 @@ fn redirected(argv: &[OsString]) -> bool {
         b"--project",
         b"--workspace-root",
         b"--workspace",
-        b"--filter",
         b"--package",
     ];
     argv.iter().any(|arg| {
         let bytes = arg.as_bytes();
         SHORT.iter().any(|flag| bytes.starts_with(flag))
+            || bytes.starts_with(b"--filter")
+            || bytes == b"workspace"
             || FLAGS.iter().any(|flag| {
                 bytes
                     .strip_prefix(*flag)
@@ -2463,6 +2464,8 @@ mod tests {
             &["pnpm", "-C../b", "typecheck"],
             &["pnpm", "--filter", "web", "build"],
             &["pnpm", "-F", "web", "build"],
+            &["pnpm", "--filter-prod", "web", "build"],
+            &["yarn", "workspace", "web", "build"],
             &["cargo", "test", "-p", "core"],
             &["cargo", "test", "--manifest-path=../b/Cargo.toml"],
         ] {

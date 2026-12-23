@@ -220,7 +220,9 @@ pub(super) fn record(c: &Connection, id: [u8; 32], work: Work, sample: Sample) -
     let next_hw = if is_trusted(&sample) {
         super::model::fade(previous, evidence)
     } else {
-        previous.max(evidence)
+        // A full window may have dropped this very row. Its peak still counts.
+        let own = sample.peak_bytes.map_or(0, with_quarter_margin);
+        previous.max(evidence).max(own)
     };
     prof.high_water = (next_hw > 0).then_some(next_hw);
     prof.samples = retained.len();
