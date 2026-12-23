@@ -386,11 +386,40 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
         .zip(cwd.as_deref())
         .and_then(|(stable, path)| crate::dependencies::generation(path, stable).ok());
     let tool = Path::new(inner.first()?).file_name()?.to_str()?;
-    Some(hint.keyed(
-        generation,
-        cwd.as_deref().and_then(family_key),
-        crate::javascript::bounded(tool, &inner[1..]),
-    ))
+    Some(
+        hint.keyed(
+            generation,
+            cwd.as_deref()
+                .filter(|_| !redirected(argv))
+                .and_then(family_key),
+            crate::javascript::bounded(tool, &inner[1..]),
+        ),
+    )
+}
+
+/// Whether an argument may point the work at another directory. Its evidence
+/// then stays with this directory instead of reaching the whole repository.
+fn redirected(argv: &[OsString]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const FLAGS: [&[u8]; 8] = [
+        b"--dir",
+        b"--chdir",
+        b"--cwd",
+        b"--prefix",
+        b"--root",
+        b"--manifest-path",
+        b"--project",
+        b"--workspace-root",
+    ];
+    argv.iter().any(|arg| {
+        let bytes = arg.as_bytes();
+        bytes.starts_with(b"-C")
+            || FLAGS.iter().any(|flag| {
+                bytes
+                    .strip_prefix(*flag)
+                    .is_some_and(|rest| rest.is_empty() || rest[0] == b'=')
+            })
+    })
 }
 
 fn family_key(path: &Path) -> Option<[u8; 32]> {
@@ -2418,6 +2447,28 @@ mod tests {
             TestCli::try_parse_from(["puffkip", "recover", "bad id", "--ticket", "1"]).is_err()
         );
         assert!(TestCli::try_parse_from(["puffkip", "recover", "job-1", "--ticket", "x"]).is_err());
+    }
+
+    #[test]
+    fn redirected_commands_keep_their_evidence_local() {
+        let is = |items: &[&str]| redirected(&items.iter().map(Into::into).collect::<Vec<_>>());
+        for call in [
+            &["env", "-C", "../b", "vitest", "run"][..],
+            &["env", "--chdir=../b", "tsc"],
+            &["pnpm", "--dir", "../b", "typecheck"],
+            &["pnpm", "-C../b", "typecheck"],
+            &["cargo", "test", "--manifest-path=../b/Cargo.toml"],
+        ] {
+            assert!(is(call), "{call:?}");
+        }
+        assert!(!is(&[
+            "pnpm",
+            "exec",
+            "vitest",
+            "run",
+            "--directive",
+            "a.test.ts"
+        ]));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Small per-project series. Only digests and closed workload names reach SQL.
 use super::{
     Sample, Work,
-    reduction::{CONVERGED_STREAK, is_trusted, trailing_streak},
+    reduction::{CONVERGED_STREAK, is_rebound, is_trusted, trailing_streak},
 };
 use crate::database::{err, hex};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,6 +12,8 @@ use std::io;
 // reduction evaluator applies its p90 floor, so persistence must retain that
 // floor before later churn can evict those rows.
 const MIN_TRUSTED_P90: usize = 3;
+// The eviction query keeps 128 keys: each measured project may add its
+// repository, so at least the 64 latest projects always remain.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ProjectProfile {
@@ -98,7 +100,8 @@ pub(super) struct Evidence {
 ///
 /// The longer clean streak wins, so a new worktree starts where its siblings
 /// are and never climbs back while it collects runs of its own. Both high-water
-/// floors apply while the shared rows are in use.
+/// floors apply while the shared rows are in use. A project that retains a
+/// killed or partially measured failure relies on its own rows only.
 pub(super) fn evidence(
     c: &Connection,
     id: [u8; 32],
@@ -108,7 +111,8 @@ pub(super) fn evidence(
     let own = rows(c, id, work)?;
     let own_floor = profile(c, id, work)?.floor();
     let streak = trailing_streak(&own);
-    if let Some(family) = family.filter(|_| streak < CONVERGED_STREAK) {
+    let alone = streak >= CONVERGED_STREAK || own.iter().any(is_rebound);
+    if let Some(family) = family.filter(|_| !alone) {
         let shared = rows(c, family, work)?;
         if trailing_streak(&shared) > streak {
             return Ok(Evidence {
@@ -226,7 +230,7 @@ pub(super) fn record(c: &Connection, id: [u8; 32], work: Work, sample: Sample) -
     )
     .map_err(err)?;
     if c.execute(
-        "DELETE FROM projects WHERE project IN (SELECT project FROM projects ORDER BY updated DESC LIMIT -1 OFFSET 64)",
+        "DELETE FROM projects WHERE project IN (SELECT project FROM projects ORDER BY updated DESC LIMIT -1 OFFSET 128)",
         [],
     )
     .map_err(err)?
@@ -272,6 +276,7 @@ mod tests {
             readings: 3,
             complete: true,
             success: true,
+            exited: false,
         }
     }
 

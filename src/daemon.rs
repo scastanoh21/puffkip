@@ -827,9 +827,7 @@ impl Queue {
                         let ok = code == 0 && launch.is_some() && !oom;
                         // Exit codes from 128 report a signal, such as an abort
                         // or a kill for lack of memory.
-                        if oom || !(0..128).contains(&code) {
-                            capture.interrupt();
-                        }
+                        capture.exited = !oom && (1..128).contains(&code);
                         self.book.record(capture, ok);
                         peak
                     });

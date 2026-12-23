@@ -432,6 +432,7 @@ mod tests {
             readings: 3,
             complete: true,
             success: true,
+            exited: false,
         }
     }
 
@@ -448,6 +449,7 @@ mod tests {
                 readings: 0,
                 complete: false,
                 success: false,
+                exited: false,
             },
         );
         history.observe(Work::Test, trusted(400, 20));

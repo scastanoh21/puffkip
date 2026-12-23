@@ -244,22 +244,18 @@ impl Book {
         let mut initial = self.capacity.map_or(fixed, |(total, margin, slots)| {
             hardware::initial(work, fixed, total, margin, slots)
         });
-        // Host history mixes whole suites with bounded runs.
-        let (mut host, mut host_high_water) =
-            (self.data.history.rows(work), self.host_high_water(work));
         if bounded {
             initial = hardware::bounded_initial(initial, fixed);
-            (host, host_high_water) = (&[], 0);
         }
         let advice = reduction::evaluate_with(
             rows,
-            host,
+            self.data.history.rows(work),
             reduction::Context {
                 work,
                 fixed,
                 initial,
                 project_high_water,
-                host_high_water,
+                host_high_water: self.host_high_water(work),
             },
         );
         (advice, initial)
@@ -427,7 +423,13 @@ impl Book {
         let work = capture.work;
         let keys: Vec<_> = capture.project.into_iter().chain(capture.family).collect();
         let sample = capture.finish(success);
-        data.history.observe(work, sample);
+        data.history.observe(
+            work,
+            Sample {
+                exited: false,
+                ..sample
+            },
+        );
         if data.history.recommend(work, baseline(work)).eligible {
             data.qualified.insert(work);
         }
@@ -446,6 +448,8 @@ fn baseline(work: Work) -> u64 {
 pub(crate) struct Capture {
     pub project: Option<[u8; 32]>,
     pub family: Option<[u8; 32]>,
+    /// Ended with an ordinary exit code, not a signal or a lack of memory.
+    pub exited: bool,
     work: Work,
     start: Instant,
     last: Option<Instant>,
@@ -459,16 +463,13 @@ impl Capture {
             work,
             project: None,
             family: None,
+            exited: false,
             start: Instant::now(),
             last: None,
             peak: None,
             readings: 0,
             partial: false,
         }
-    }
-    /// The run was killed, so its peak may be cut short.
-    pub fn interrupt(&mut self) {
-        self.partial = true;
     }
     pub fn peak_bytes(&self) -> Option<u64> {
         self.peak
@@ -496,6 +497,7 @@ impl Capture {
             && self.last.is_some_and(|t| t.elapsed().as_millis() <= 1500);
         Sample {
             success,
+            exited: self.exited && !success,
             complete,
             readings: self.readings,
             peak_bytes: self.peak,
@@ -597,9 +599,7 @@ mod project_tests {
                 Some(mib << 20),
             )));
         }
-        if killed {
-            c.interrupt();
-        }
+        c.exited = !killed;
         book.record(c, ok);
         assert!(!book.failed);
     }
@@ -670,6 +670,36 @@ mod project_tests {
     }
 
     #[test]
+    fn siblings_never_hide_a_killed_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = reduce_book(dir.path());
+        let tree = |n| worktree(n, 200, Work::Lint, false);
+        run(&mut b, tree(1), 900, false, true);
+        for _ in 0..12 {
+            run(&mut b, tree(2), 900, true, false);
+        }
+        assert_eq!(b.bytes(BASE, Some(tree(1))), BASE);
+        assert_eq!(b.bytes(BASE, Some(tree(3))), 1536 << 20);
+        // A red run elsewhere is neutral for everyone, also after a restart.
+        run(&mut b, tree(2), 900, false, false);
+        drop(b);
+        let mut b = Book::open(dir.path()).unwrap();
+        b.capacity(Some(18 << 30), 2 << 30, 4);
+        assert_eq!(b.bytes(BASE, Some(tree(3))), 1536 << 20);
+        // Host rows keep the format that 0.23.1 accepts.
+        let marked: i64 =
+            b.db.as_ref()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM samples WHERE project='' AND data LIKE '%exited%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(marked, 0);
+    }
+
+    #[test]
     fn bounded_vitest_never_sizes_a_whole_suite() {
         let dir = tempfile::tempdir().unwrap();
         let mut b = reduce_book(dir.path());
@@ -685,10 +715,18 @@ mod project_tests {
         }
         assert_eq!(b.bytes(BASE, Some(small)), 1536 << 20);
         assert_eq!(b.bytes(BASE, Some(suite)), 4 << 30);
-        // Nor does a heavy suite inflate bounded runs.
+        // Nor does a heavy suite inflate bounded runs that have evidence.
         run(&mut b, suite, 4500, true, false);
         assert!(b.bytes(BASE, Some(suite)) > 4 << 30);
         assert_eq!(b.bytes(BASE, Some(small)), 1536 << 20);
+        // Without evidence, the largest Vitest seen on the host protects them.
+        // After an update that includes bounded runs recorded before it.
+        let elsewhere = worktree(2, 201, Work::Vitest, true);
+        assert!(b.bytes(BASE, Some(elsewhere)) >= 4500 << 20);
+        for _ in 0..3 {
+            run(&mut b, elsewhere, 900, true, false);
+        }
+        assert_eq!(b.bytes(BASE, Some(elsewhere)), 2 << 30);
         // An explicit size and a serial policy keep their rules.
         let explicit = Hint {
             explicit: true,
@@ -696,10 +734,7 @@ mod project_tests {
         };
         assert_eq!(b.bytes(77, Some(explicit)), 77);
         b.capacity(Some(18 << 30), 2 << 30, 1);
-        assert_eq!(
-            b.bytes(BASE, Some(worktree(9, 9, Work::Vitest, true))),
-            BASE
-        );
+        assert!(b.bytes(BASE, Some(worktree(9, 9, Work::Vitest, true))) >= BASE);
     }
 
     #[test]
@@ -840,15 +875,18 @@ mod project_tests {
             yes: true,
         })
         .unwrap();
-        for id in 1..=65 {
+        for id in 1..=129 {
             observe(&mut b, id, 64, true);
         }
         for _ in 0..35 {
-            observe(&mut b, 65, 64, true);
+            observe(&mut b, 129, 64, true);
         }
         let c = b.db.as_ref().unwrap();
         assert!(local::rows(c, [1; 32], Work::Typecheck).unwrap().is_empty());
-        assert_eq!(local::rows(c, [65; 32], Work::Typecheck).unwrap().len(), 32);
+        assert_eq!(
+            local::rows(c, [129; 32], Work::Typecheck).unwrap().len(),
+            32
+        );
         drop(b);
         state.export(dir.path()).unwrap();
         let old: Data =

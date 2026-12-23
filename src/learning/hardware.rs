@@ -39,7 +39,8 @@ pub(super) fn initial(work: Work, fixed: u64, total: u64, margin: u64, slots: us
     share.clamp(floor, ceiling) as u64
 }
 
-/// Cold start of a Vitest run limited to named files and one worker.
+/// Cold start of a Vitest run limited to named files and one worker. The host
+/// peak floor still applies on top.
 ///
 /// It cannot grow with the suite or the core count, so it starts at 40% of
 /// `fixed` instead of a slot's share. A disabled cold start stays disabled.

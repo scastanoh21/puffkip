@@ -473,9 +473,24 @@ pub(crate) fn bounded(tool: &str, args: &[OsString]) -> bool {
         return false;
     };
     single_worker(vitest)
+        && vitest.iter().all(known_vitest_option)
         && named_test_files(vitest).is_some_and(|files| {
             !files.is_empty() && files.iter().all(|arg| is_small_test_file(arg))
         })
+}
+
+/// Options whose use of the next argument is certain. An unknown one could take
+/// a file name as its value and run the whole suite.
+fn known_vitest_option(arg: &OsString) -> bool {
+    let bytes = arg_bytes(arg);
+    !bytes.starts_with(b"-")
+        || bytes.contains(&b'=')
+        || bytes.starts_with(b"--no-")
+        || matches!(
+            bytes,
+            b"--" | b"--run" | b"--passWithNoTests" | b"--globals"
+        )
+        || VITEST_VALUE_OPTIONS.iter().any(|name| arg_is(arg, name))
 }
 
 /// Every worker limit given is exactly one, and at least one is given.
@@ -1994,6 +2009,14 @@ mod tests {
             (
                 "vitest",
                 &["run", "--maxWorkers=1", "--coverage", "a.test.ts"],
+            ),
+            (
+                "vitest",
+                &["run", "--maxWorkers=1", "--diff.aAnnotation", "a.test.ts"],
+            ),
+            (
+                "vitest",
+                &["run", "--maxWorkers=1", "--silent", "a.test.ts"],
             ),
             ("pnpm", &["test", "--maxWorkers=1", "a.test.ts"]),
             ("tsc", &["--maxWorkers=1", "a.test.ts"]),

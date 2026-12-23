@@ -62,9 +62,10 @@ pub(super) fn is_trusted(sample: &Sample) -> bool {
 
 /// Whether a run failed on its own terms, such as a red test, after a full
 /// measurement. It says nothing against the measured peak, so it neither
-/// extends nor breaks the streak. The daemon marks killed runs incomplete.
+/// extends nor breaks the streak. Killed runs never carry `exited`.
 pub(super) fn is_measured_failure(sample: &Sample) -> bool {
     !sample.success
+        && sample.exited
         && is_trusted(&Sample {
             success: true,
             ..*sample
@@ -210,7 +211,7 @@ pub(super) fn evaluate_with(rows: &[Sample], host: &[Sample], ctx: Context) -> A
 
     let stable_streak = !has_failure
         && !failed_at_tail
-        && streak == rows.len()
+        && streak == rows.iter().filter(|row| !is_measured_failure(row)).count()
         && streak >= GLIDE_START_STREAK
         && tight_spread(&streak_peaks);
 
@@ -313,6 +314,7 @@ mod tests {
             readings: 3,
             complete: true,
             success: true,
+            exited: false,
         }
     }
 
@@ -323,6 +325,7 @@ mod tests {
             readings,
             complete: false,
             success: true,
+            exited: false,
         }
     }
 
@@ -477,6 +480,7 @@ mod tests {
             readings: 3,
             complete: false,
             success: true,
+            exited: false,
         });
         let after_fast = evaluate_with(&rows, &[], ctx);
         assert_eq!(after_fast.streak, 10);
@@ -494,12 +498,24 @@ mod tests {
         // A fully measured failure, such as a red test, changes nothing.
         let red = Sample {
             success: false,
+            exited: true,
             ..trusted(800 * MIB)
         };
         rows.push(red);
         let after_red = evaluate_with(&rows, &[], ctx);
         assert_eq!(after_red.streak, 10);
         assert_eq!(after_red.bytes, 1536 * MIB);
+        // Nor does it slow a stable glide that has not finished.
+        let mut gliding = with_streak(7, 872 * MIB);
+        gliding.push(red);
+        assert_eq!(evaluate_with(&gliding, &[], ctx).bytes, 1536 * MIB);
+        // Older rows cannot tell a red test from a killed run.
+        let mut old = with_streak(10, 872 * MIB);
+        old.push(Sample {
+            exited: false,
+            ..red
+        });
+        assert_eq!(evaluate_with(&old, &[], ctx).bytes, BASE);
         // Its peak still protects.
         let mut heavy_red = rows.clone();
         heavy_red.push(Sample {
@@ -585,6 +601,7 @@ mod tests {
             readings: 0,
             complete: false,
             success: false,
+            exited: false,
         };
         let saturated = evaluate(&[max_failure], BASE);
         assert_eq!(saturated.streak, 0);
@@ -694,6 +711,7 @@ mod tests {
             readings: 3,
             complete: true,
             success: false,
+            exited: false,
         };
         let mut after_failure = vec![failed];
         after_failure.extend(with_streak(5, 872 * MIB));

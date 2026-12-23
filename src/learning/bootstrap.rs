@@ -82,6 +82,7 @@ mod tests {
             readings: MIN_READINGS,
             complete: true,
             success: true,
+            exited: false,
         }
     }
 
@@ -109,6 +110,7 @@ mod tests {
             readings: 0,
             complete: false,
             success: false,
+            exited: false,
         };
         assert_eq!(
             seed(&[], &[failed], 1_000, fixed),
@@ -183,6 +185,7 @@ mod tests {
         // A fully measured failure, such as a red test, is a no-op as well.
         let red = Sample {
             success: false,
+            exited: true,
             ..clean(100)
         };
         assert_eq!(
@@ -191,7 +194,7 @@ mod tests {
         );
         // A failure cut short rebounds to fixed.
         let failed = Sample {
-            complete: false,
+            exited: false,
             ..red
         };
         assert_eq!(seed(&[failed], &[], 1_000, fixed), (fixed, "rebound"));

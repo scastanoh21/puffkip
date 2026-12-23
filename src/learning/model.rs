@@ -21,6 +21,11 @@ pub struct Sample {
     pub readings: u32,
     pub complete: bool,
     pub success: bool,
+    /// The command failed with an ordinary exit code. Only project rows keep
+    /// it: older versions reject unknown fields in host rows. Rows without it
+    /// are ambiguous failures and stay conservative.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exited: bool,
 }
 
 /// Summary evidence and reservation recommendation for one work class.
@@ -230,6 +235,7 @@ mod tests {
             readings: 3,
             complete: true,
             success: true,
+            exited: false,
         }
     }
 
@@ -285,6 +291,7 @@ mod tests {
                 readings: 5,
                 complete: true,
                 success: false,
+                exited: false,
             },
             Sample {
                 peak_bytes: Some(100),
@@ -292,6 +299,7 @@ mod tests {
                 readings: 5,
                 complete: false,
                 success: true,
+                exited: false,
             },
             Sample {
                 peak_bytes: None,
@@ -299,6 +307,7 @@ mod tests {
                 readings: 5,
                 complete: true,
                 success: true,
+                exited: false,
             },
             Sample {
                 peak_bytes: Some(0),
@@ -306,6 +315,7 @@ mod tests {
                 readings: 5,
                 complete: true,
                 success: true,
+                exited: false,
             },
             Sample {
                 peak_bytes: Some(300),
@@ -313,6 +323,7 @@ mod tests {
                 readings: 2,
                 complete: true,
                 success: true,
+                exited: false,
             },
         ];
         for sample in invalid {
@@ -408,6 +419,7 @@ mod tests {
             readings: 3,
             complete: true,
             success: false,
+            exited: false,
         };
         let mut previous = before.recommended_bytes;
         for _ in 0..32 {
@@ -453,6 +465,7 @@ mod tests {
             readings: 0,
             complete: false,
             success: false,
+            exited: false,
         };
         history.observe(Work::Test, failure_high);
         let partial = history.recommend(Work::Test, 4_000);
@@ -539,6 +552,7 @@ mod tests {
             readings: 3,
             complete: true,
             success: false,
+            exited: false,
         };
         for _ in 0..32 {
             history.observe(Work::CargoCold, low_failure);
