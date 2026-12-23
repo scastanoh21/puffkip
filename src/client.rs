@@ -386,87 +386,84 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
         .zip(cwd.as_deref())
         .and_then(|(stable, path)| crate::dependencies::generation(path, stable).ok());
     let tool = Path::new(inner.first()?).file_name()?.to_str()?;
+    let bounded = crate::javascript::bounded(tool, &inner[1..]);
     Some(
         hint.keyed(
             generation,
             cwd.as_deref()
-                .filter(|_| !redirected(argv))
+                .filter(|_| shareable(argv, bounded))
                 .and_then(family_key),
-            crate::javascript::bounded(tool, &inner[1..]),
+            bounded,
         ),
     )
 }
 
-/// Whether the work may cover anything but this directory's own package. Only
-/// arguments known to keep it here share evidence with the repository: an
-/// unknown one costs a discount, while a missed one could undersize a run.
-fn redirected(argv: &[OsString]) -> bool {
+/// Whether a command is this package's standard workload, so that its evidence
+/// stands for the same command in another worktree. Every argument has to be
+/// known: a filter, a target or an option that changes the size keeps the run in
+/// its own project. An unknown argument costs a discount, never memory.
+fn shareable(argv: &[OsString], bounded: bool) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    // The program's own path is not a target.
-    !argv
-        .iter()
-        .skip(1)
-        .all(|arg| stays_here(arg.as_os_str().as_bytes()))
-}
-
-fn stays_here(argument: &[u8]) -> bool {
-    const FLAGS: [&[u8]; 29] = [
+    const WORDS: [&[u8]; 20] = [
+        b"build",
+        b"cargo",
+        b"check",
+        b"clippy",
+        b"eslint",
+        b"exec",
+        b"lint",
+        b"next",
+        b"npm",
+        b"npx",
+        b"pnpm",
+        b"run",
+        b"test",
+        b"tsc",
+        b"type-check",
+        b"typecheck",
+        b"vite",
+        b"vitest",
+        b"x",
+        b"yarn",
+    ];
+    const FLAGS: [&[u8]; 14] = [
         b"--",
-        b"-b",
-        b"-q",
-        b"-s",
-        b"-y",
-        b"--all-features",
-        b"--all-targets",
-        b"--bail",
-        b"--build",
-        b"--cache",
-        b"--coverage",
-        b"--force",
         b"--if-present",
-        b"--incremental",
-        b"--lib",
         b"--locked",
-        b"--max-warnings",
-        b"--maxWorkers",
-        b"--minWorkers",
+        b"--no-color",
         b"--noEmit",
         b"--passWithNoTests",
         b"--pretty",
         b"--quiet",
-        b"--release",
         b"--reporter",
         b"--run",
         b"--silent",
-        b"--tests",
         b"--yes",
+        b"-s",
+        b"-y",
     ];
-    if !argument.starts_with(b"-") {
-        return names_nothing_else(argument);
-    }
-    let mut parts = argument.splitn(2, |byte| *byte == b'=');
-    let name = parts.next().unwrap_or_default();
-    (FLAGS.contains(&name) || name.starts_with(b"--no-"))
-        && parts.next().is_none_or(names_nothing_else)
-}
-
-/// A plain word or a named test file, but no other path, directory or package.
-fn names_nothing_else(word: &[u8]) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let text = std::ffi::OsStr::from_bytes(word);
-    let path = Path::new(text);
-    if word == b"." {
-        return true;
-    }
-    if matches!(word, b"workspace" | b"workspaces" | b"foreach")
-        || path
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-    {
-        return false;
-    }
-    (!word.contains(&b'/') || (path.is_relative() && crate::javascript::is_small_test_file(text)))
-        && !path.is_dir()
+    // Their files and single worker are already verified, one by one.
+    const BOUNDED: [&[u8]; 4] = [b"--bail", b"--globals", b"--maxWorkers", b"--minWorkers"];
+    let inner = crate::launchers::inner(argv);
+    let (launcher, _) = argv.split_at(argv.len() - inner.len());
+    // `timeout 300` and the like. The program's own path is not a target.
+    let launched = launcher.iter().skip(1).all(|arg| {
+        let bytes = arg.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_digit) && !bytes.contains(&b'/')
+    });
+    launched
+        && inner.iter().skip(1).all(|arg| {
+            let bytes = arg.as_bytes();
+            if !bytes.starts_with(b"-") {
+                return WORDS.contains(&bytes)
+                    || (bounded
+                        && !Path::new(arg)
+                            .components()
+                            .any(|part| part == std::path::Component::ParentDir));
+            }
+            let name = bytes.split(|byte| *byte == b'=').next().unwrap_or_default();
+            FLAGS.contains(&name) || (bounded && BOUNDED.contains(&name))
+        })
 }
 
 fn family_key(path: &Path) -> Option<[u8; 32]> {
@@ -2497,49 +2494,58 @@ mod tests {
     }
 
     #[test]
-    fn redirected_commands_keep_their_evidence_local() {
-        let is = |items: &[&str]| redirected(&items.iter().map(Into::into).collect::<Vec<_>>());
-        for call in [
-            &["env", "-C", "../b", "vitest", "run"][..],
-            &["env", "--chdir=../b", "tsc"],
-            &["pnpm", "--dir", "../b", "typecheck"],
-            &["pnpm", "-C../b", "typecheck"],
-            &["pnpm", "--filter", "web", "build"],
-            &["pnpm", "-F", "web", "build"],
-            &["pnpm", "--filter-prod", "web", "build"],
-            &["yarn", "workspace", "web", "build"],
-            &["cargo", "test", "-p", "core"],
-            &["cargo", "test", "--manifest-path=../b/Cargo.toml"],
-            &["vitest", "run", "-r", "../b"],
-            &["vitest", "run", "-r", "b"],
-            &["pnpm", "--recursive", "build"],
-            &["vite", "build", "../b"],
-            &["tsc", "--unknown=../b/tsconfig.json"],
-            &["tsc", "-b", "packages/ui/tsconfig.json"],
-            &["npm", "test", "--workspaces"],
-            &["yarn", "workspaces", "run", "build"],
-            &["pnpm", "build", "--some-future-option"],
-            // A directory that exists where the tests run.
-            &["vite", "build", "src"],
+    fn only_standard_commands_share_evidence() {
+        let shares = |line: &str| {
+            let argv: Vec<OsString> = line.split(' ').map(Into::into).collect();
+            let inner = crate::launchers::inner(&argv);
+            let tool = Path::new(&inner[0]).file_name().unwrap().to_str().unwrap();
+            shareable(&argv, crate::javascript::bounded(tool, &inner[1..]))
+        };
+        for line in [
+            "pnpm typecheck",
+            "pnpm test",
+            "npm run build --if-present",
+            "timeout 300 pnpm test",
+            "../../node_modules/.bin/tsc --noEmit",
+            "pnpm exec vitest run --reporter=dot",
+            "cargo test --locked",
+            "vitest run --maxWorkers=1 src/a.test.ts b.test.ts",
+            "pnpm exec vitest run --maxWorkers 1 --bail=1 src/a.test.ts",
         ] {
-            assert!(is(call), "{call:?}");
+            assert!(shares(line), "{line}");
         }
-        for call in [
-            &["../../node_modules/.bin/tsc", "--noEmit", "."][..],
-            &["pnpm", "typecheck"],
-            &["pnpm", "run", "build", "--if-present"],
-            &["timeout", "300", "pnpm", "test"],
-            &["cargo", "test", "--locked"],
-            &[
-                "pnpm",
-                "exec",
-                "vitest",
-                "run",
-                "--maxWorkers=1",
-                "src/lib/a.test.ts",
-            ],
+        for line in [
+            // Another directory or package.
+            "env -C ../b vitest run",
+            "env --chdir=../b tsc",
+            "pnpm --dir ../b typecheck",
+            "pnpm -C../b typecheck",
+            "pnpm --filter web build",
+            "pnpm --filter-prod web build",
+            "pnpm -r build",
+            "pnpm recursive build",
+            "yarn workspace web build",
+            "yarn workspaces run build",
+            "npm test --workspaces",
+            "vitest run -r b",
+            "vitest run --maxWorkers=1 ../b/a.test.ts",
+            "vite build web",
+            "tsc -b packages/ui/tsconfig.json",
+            "cargo test -p core",
+            "cargo test --manifest-path=../b/Cargo.toml",
+            // Part of the suite, or another size.
+            "vitest run a.test.ts b.test.ts c.test.ts",
+            "vitest run a.test.ts --maxWorkers=1 --silent",
+            "vitest run --maxWorkers=1",
+            "vitest run login",
+            "vitest run -t login",
+            "pnpm test login",
+            "pnpm test:unit",
+            "cargo test one_test",
+            "cargo build --release",
+            "pnpm build --some-future-option",
         ] {
-            assert!(!is(call), "{call:?}");
+            assert!(!shares(line), "{line}");
         }
     }
 

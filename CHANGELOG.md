@@ -6,7 +6,7 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## 0.23.2 · 2026-12-23
 
-* With `learning set reduce`, worktrees of one repository share their measured runs, per package and workload. A new worktree or a dependency change starts from what its siblings measured instead of the cold start, until it has ten clean runs of its own. The peaks of both still protect it, and a project that retains a killed run relies on its own rows. `learning explain` shows `scope=repository` while shared runs are in use.
+* With `learning set reduce`, worktrees of one repository share the measured runs of standard commands such as `pnpm typecheck` or `pnpm test`, per package and workload. A new worktree or a dependency change starts from what its siblings measured instead of the cold start, until it has ten clean runs of its own. The peaks of both still protect it, and a project that retains a killed run relies on its own rows. `learning explain` shows `scope=repository` while shared runs are in use.
 * Vitest limited to named test files with `--maxWorkers=1` has its own series, separate from whole suites, and starts at 40% of the fixed estimate (2 GiB) instead of a slot's share. Before, it asked for 4 GiB on an 18 GiB Mac to use less than 1 GiB and could wait for hours. `puffkip plan -- COMMAND` shows the size.
 * A red test, or any failure measured from start to end, no longer returns the reservation to 5 GiB. It does not lower it either. Killed, out-of-memory and partially measured runs still restore the fixed size.
 

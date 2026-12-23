@@ -606,7 +606,7 @@ fn named_test_files(args: &[OsString]) -> Option<Vec<&OsString>> {
     Some(positionals)
 }
 
-pub(crate) fn is_small_test_file(arg: &std::ffi::OsStr) -> bool {
+fn is_small_test_file(arg: &OsString) -> bool {
     let bytes = arg_bytes(arg);
     if bytes
         .iter()
