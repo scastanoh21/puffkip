@@ -283,11 +283,16 @@ impl Queue {
                         })
                     {
                         // A size given by hand has to fit in the real reservation.
-                        let automatic = hint.is_some_and(|h| !h.explicit);
-                        let room = match self.hints.get(&i).filter(|_| automatic) {
+                        // Otherwise sibling worktrees must not turn away work that
+                        // fits by the evidence of this project alone.
+                        let automatic = hint.filter(|h| !h.explicit);
+                        let room = match self.hints.get(&i).filter(|_| automatic.is_some()) {
                             Some(&h) => parent.bytes.max(self.book.unlearned_bytes(self.state.requested(parent)?, h)),
                             None => parent.bytes,
                         };
+                        let bytes = automatic.map_or(bytes, |h| {
+                            bytes.min(self.book.bytes(raw, Some(crate::learning::Hint { family: None, ..h })))
+                        });
                         if parent.phase != Phase::Running || matches!(membership, Nested::Unverified) {
                             Reply::Error("incompatible or unverifiable nested reservation".into())
                         } else if bytes > room {

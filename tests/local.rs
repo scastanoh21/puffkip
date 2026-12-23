@@ -1727,6 +1727,81 @@ fn project_stats_explain_and_reduced_launch_match_the_current_root() {
     );
 }
 
+#[test]
+fn learned_sizes_keep_accepting_nested_automatic_work() {
+    let mut h = Host::new();
+    let dir = h.dir.path().to_owned();
+    let root = dir.join("web");
+    std::fs::create_dir(&root).unwrap();
+    // Without manifests, the project of a job is also its learning key.
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let pnpm = root.join("pnpm");
+    std::fs::write(
+        &pnpm,
+        "#!/bin/sh\n[ \"$1\" = test ] || { echo nested; exit; }\nexec \"$TOOL\" run $SIZE -- ./pnpm typecheck\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let call = |args: &[&str], size: &str| {
+        Command::new(env!("CARGO_BIN_EXE_puffkip"))
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("PUFFKIP_HOME", &dir)
+            .env("PUFFKIP_NO_PROCESS_SCAN", "1")
+            .env("TOOL", env!("CARGO_BIN_EXE_puffkip"))
+            .env("SIZE", size)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let nested = |size: &str| call(&["run", "--", "./pnpm", "test"], size);
+    assert!(
+        call(&["learning", "set", "reduce", "--yes"], "")
+            .status
+            .success()
+    );
+    assert!(nested("").status.success());
+    let seed = |path: &std::path::Path, work: &str, mib: u64| {
+        let db = rusqlite::Connection::open(path.join("puffkip.db")).unwrap();
+        let key: String = db
+            .query_row("SELECT project FROM jobs WHERE ticket=1", [], |r| r.get(0))
+            .unwrap();
+        let sample = serde_json::json!({"success":true,"complete":true,"readings":6,
+            "duration_ms":3000,"peak_bytes":mib << 20})
+        .to_string();
+        db.execute(
+            "DELETE FROM samples WHERE project=? AND work=?",
+            [&key, work],
+        )
+        .unwrap();
+        for slot in 1..=10 {
+            db.execute(
+                "INSERT INTO samples VALUES(?,?,?,?)",
+                rusqlite::params![key, work, slot, sample],
+            )
+            .unwrap();
+        }
+    };
+    // The outer run now reserves 768 MiB, below any automatic nested size.
+    h.restart_with(|path| seed(path, "test", 128));
+    let light = nested("");
+    assert!(light.status.success(), "{light:?}");
+    assert!(String::from_utf8_lossy(&light.stdout).contains("nested"));
+    let snapshot: serde_json::Value = serde_json::from_slice(&snapshot(&dir)).unwrap();
+    let jobs = snapshot["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1]["bytes"], 768 << 20);
+    // A size given by hand still has to fit.
+    assert!(!nested("--mib=900").status.success());
+    // So does nested work that this project has seen need more.
+    h.restart_with(|path| seed(path, "typecheck", 5000));
+    let heavy = nested("");
+    assert!(!heavy.status.success(), "{heavy:?}");
+}
+
 fn settings_snapshot(h: &Host) -> puffkip::settings::Snapshot {
     let Reply::Read(v) = h
         .call(Request::Settings(puffkip::settings::Command::Get))

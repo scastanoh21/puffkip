@@ -1236,10 +1236,9 @@ where
     let max_wait = env.max_wait()?;
     let hint = hint(argv, env.mode(), env.explicit());
     // Validate the daemon's grant against the class-specific hard floor.
-    let minimum = match hint
-        .filter(|h| h.project.is_some() && !h.explicit && !h.unclassified)
-        .map(|h| h.work)
-    {
+    let sized = hint.filter(|h| h.project.is_some() && !h.explicit && !h.unclassified);
+    let automatic = sized.is_some();
+    let minimum = match sized.map(|h| h.work) {
         Some(work) => crate::learning::minimum_automatic_bytes(work, bytes),
         None => bytes,
     };
@@ -1282,7 +1281,10 @@ where
     };
     let queued = match submitted.result {
         Reply::Reuse { parent } => {
-            validate_reuse(&parent, minimum, argv, scope_requested)?;
+            // The scheduler already compared automatic sizes. Only it knows what
+            // the outer run would reserve without its learned reduction.
+            let needed = if automatic { 0 } else { bytes };
+            validate_reuse(&parent, needed, argv, scope_requested)?;
             drop(connection);
             return launch(argv);
         }
