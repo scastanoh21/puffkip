@@ -4,6 +4,9 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
+* On macOS the idle start also applies under a lasting mild warning, which some Macs report all day. Severe pressure and heavy swap-out still hold every job.
+* The CPU gate no longer holds the first job of a queue that has stood still for 30 seconds. It protects running jobs from each other, and other programs can keep the CPU above its limit for hours.
+
 ## 0.23.1 · 2026-12-23
 
 * A queue that has stood still for 30 seconds with calm memory starts its first job even when the full reservation does not fit. On macOS this applies to automatic sizes, never to an explicit `--mib`. On Linux the reservation may reach into the margin and a quarter of the margin stays free. Before, one job could wait more than an hour on an idle machine for the 5 GiB default. The decision shows `pressure_reason=idle_start`.

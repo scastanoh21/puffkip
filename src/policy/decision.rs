@@ -73,7 +73,7 @@ pub fn decide_with_ceiling(input: Input<'_>, ancestor_limit_bytes: Option<u64>) 
 
         idle_start = input.active.is_empty()
             && input.ticket == input.head_ticket
-            && !sample.pressure_closed
+            && (!sample.pressure_closed || mild_grant)
             && match input.idle_start {
                 IdleStart::No => false,
                 IdleStart::Margin => input.requested.saturating_add(input.margin / 4) <= capacity,
@@ -207,6 +207,20 @@ mod tests {
             ..estimate
         };
         assert_eq!(decide(closed).reasons, vec![Reason::Pressure, short]);
+        // A lasting mild warning on macOS does not keep the machine empty.
+        let mild = Input {
+            sample: closed.sample.map(|sample| Sample {
+                pressure_mild: true,
+                ..sample
+            }),
+            ..closed
+        };
+        assert_eq!(decide(mild).reasons, vec![Reason::Pressure, short]);
+        let ready = Input {
+            allow_mild_pressure: true,
+            ..mild
+        };
+        assert_eq!(decide(ready).outcome, Outcome::Grant);
         let behind = Input {
             ticket: 2,
             ..estimate

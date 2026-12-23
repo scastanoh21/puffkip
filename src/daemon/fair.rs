@@ -64,21 +64,25 @@ impl Queue {
                 .idle_ms(self.now())
                 .is_some_and(|ms| ms >= IDLE_GRACE_MS)
     }
+    /// Nothing has run or been offered for a while. The CPU gate protects
+    /// running jobs from each other, so by then it has nothing to protect.
+    pub(super) fn stands_still(&self) -> bool {
+        self.idle()
+            && self
+                .turns
+                .idle_ms(self.now())
+                .is_some_and(|ms| ms >= IDLE_START_MS)
+    }
     /// What this ticket may overlook on a queue that has stood still. macOS
     /// compresses and swaps before a job fails, so an automatic estimate may
     /// not keep the machine empty. A size the caller chose is respected there.
     /// Elsewhere any request may only reach into the margin.
     pub(super) fn idle_start(&self, ticket: u64, macos: bool) -> policy::IdleStart {
         use policy::IdleStart;
-        let ready = self.idle()
-            && self
-                .turns
-                .idle_ms(self.now())
-                .is_some_and(|ms| ms >= IDLE_START_MS);
         let Some(index) = self.state.jobs.iter().position(|j| j.ticket == ticket) else {
             return IdleStart::No;
         };
-        if !ready {
+        if !self.stands_still() {
             IdleStart::No
         } else if !macos {
             IdleStart::Margin

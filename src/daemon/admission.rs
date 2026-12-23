@@ -158,7 +158,7 @@ impl Queue {
             },
             self.reading.ancestor_limit_bytes(),
         );
-        let cpu_blocked = self.config.adaptive && !self.cpu.open();
+        let cpu_blocked = self.config.adaptive && !self.cpu.open() && !self.stands_still();
         if let Some(e) = &mut d.evidence {
             let cooling = self.cooling(ticket);
             e.prevention = cooling
@@ -706,6 +706,43 @@ mod tests {
         q.state.transition(5, Phase::Running).unwrap();
         assert_eq!(q.idle_start(second, false), IdleStart::No);
         assert_eq!(q.decision(6700 << 20, second).outcome, Outcome::Wait);
+    }
+    #[test]
+    fn a_busy_mac_with_a_lasting_warning_still_runs_one_job() {
+        let dir = tempfile::tempdir().unwrap();
+        // 7048 MiB are available, so the estimate does not fit the budget.
+        let mut q = idle_queue(dir.path(), &[5659]);
+        let ticket = q.state.jobs[5].ticket;
+        q.reading.diagnostics = vec!["cpu_bp=9600".into()];
+        let feed = |q: &mut Queue, from: u64, until: u64| {
+            for t in (from..=until).step_by(500) {
+                let sample = mild_sample(t);
+                q.reading.sample = Some(sample);
+                let (idle, cpu) = (q.idle(), q.cpu_bp());
+                q.mild.update(t, Some(sample), idle);
+                q.cpu.update(t, cpu, q.config.cpu_high, q.config.cpu_low);
+            }
+            q.start = Instant::now() - Duration::from_millis(until);
+        };
+        feed(&mut q, 0, 29_000);
+        assert!(!q.cpu.open());
+        let waiting = q.decision(5659 << 20, ticket);
+        assert_eq!(waiting.outcome, Outcome::Wait);
+        assert!(waiting.evidence.unwrap().cpu_blocked);
+        feed(&mut q, 29_500, 31_500);
+        assert!(q.stands_still());
+        let still = q.decision(5659 << 20, ticket);
+        assert!(!still.evidence.unwrap().cpu_blocked);
+        let hint =
+            crate::learning::Hint::classify(crate::calibration::Profile::Tsc, None, None, false);
+        q.hints.insert(5, hint);
+        assert_eq!(q.idle_start(ticket, true), policy::IdleStart::Estimate);
+        // Only the Mac build waives the size.
+        if cfg!(target_os = "macos") {
+            assert_eq!(q.decision(5659 << 20, ticket).outcome, Outcome::Grant);
+        }
+        q.state.transition(5, Phase::Running).unwrap();
+        assert!(!q.stands_still());
     }
     fn mild_sample(at_ms: u64) -> policy::Sample {
         policy::Sample {

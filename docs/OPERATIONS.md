@@ -338,12 +338,12 @@ A lasting kernel warning does not block every job. On macOS the sample is mild o
 
 ## Idle start
 
-A job that does not fit normally waits for others to release memory. When nothing is running that never happens. Once the queue has had no active, uncertain, offered or unanswered work for 30 seconds and pressure is open, the first job may start anyway if memory is its only blocker. Smaller jobs that fit still go first. Pressure itself reopens only after 30 calm seconds.
+A job that does not fit normally waits for others to release memory. When nothing is running that never happens. Once the queue has had no active, uncertain, offered or unanswered work for 30 seconds and pressure is open, the first job may start anyway if memory is its only blocker. Smaller jobs that fit still go first. Pressure itself reopens only after 30 calm seconds. On macOS a mild warning that stays stable for ten seconds counts as open here.
 
 - **macOS**: an automatic size may exceed the available memory, because it is an estimate and the system compresses and swaps first. A size set with `--mib` keeps its full requirement.
 - **Linux**: any size may reach into the margin, but the reservation plus a quarter of the margin must be available.
 
-A request larger than the machine minus its margin is still rejected. The CPU gate, prevention and drain still apply. The next job waits until this one ends. `puffkip why ID` shows `pressure_reason=idle_start`.
+A request larger than the machine minus its margin is still rejected. The CPU gate does not hold this one job. Prevention and drain still apply. The next job waits until this one ends. `puffkip why ID` shows `pressure_reason=idle_start`.
 
 The launch helper authenticates the parent before acknowledging readiness. It receives permission only after the parent registers the group. Investigate a gate error using the original request ID. Never automatically repeat a command whose launch outcome is unclear. R7 reads the boot session UUID. An old macOS timestamp alone cannot establish that a previous group exited.
 
