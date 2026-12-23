@@ -397,11 +397,12 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
     )
 }
 
-/// Whether an argument may point the work at another directory. Its evidence
-/// then stays with this directory instead of reaching the whole repository.
+/// Whether an argument may point the work at another directory or package. Its
+/// evidence then stays with this directory instead of reaching the repository.
 fn redirected(argv: &[OsString]) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    const FLAGS: [&[u8]; 8] = [
+    const SHORT: [&[u8]; 4] = [b"-C", b"-F", b"-p", b"-w"];
+    const FLAGS: [&[u8]; 11] = [
         b"--dir",
         b"--chdir",
         b"--cwd",
@@ -410,10 +411,13 @@ fn redirected(argv: &[OsString]) -> bool {
         b"--manifest-path",
         b"--project",
         b"--workspace-root",
+        b"--workspace",
+        b"--filter",
+        b"--package",
     ];
     argv.iter().any(|arg| {
         let bytes = arg.as_bytes();
-        bytes.starts_with(b"-C")
+        SHORT.iter().any(|flag| bytes.starts_with(flag))
             || FLAGS.iter().any(|flag| {
                 bytes
                     .strip_prefix(*flag)
@@ -2457,6 +2461,9 @@ mod tests {
             &["env", "--chdir=../b", "tsc"],
             &["pnpm", "--dir", "../b", "typecheck"],
             &["pnpm", "-C../b", "typecheck"],
+            &["pnpm", "--filter", "web", "build"],
+            &["pnpm", "-F", "web", "build"],
+            &["cargo", "test", "-p", "core"],
             &["cargo", "test", "--manifest-path=../b/Cargo.toml"],
         ] {
             assert!(is(call), "{call:?}");

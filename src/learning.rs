@@ -680,6 +680,11 @@ mod project_tests {
         }
         assert_eq!(b.bytes(BASE, Some(tree(1))), BASE);
         assert_eq!(b.bytes(BASE, Some(tree(3))), 1536 << 20);
+        // Nor do red runs of its own push it out of the window.
+        for _ in 0..40 {
+            run(&mut b, tree(1), 900, false, false);
+        }
+        assert_eq!(b.bytes(BASE, Some(tree(1))), BASE);
         // A red run elsewhere is neutral for everyone, also after a restart.
         run(&mut b, tree(2), 900, false, false);
         drop(b);

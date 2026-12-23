@@ -1,7 +1,7 @@
 //! Small per-project series. Only digests and closed workload names reach SQL.
 use super::{
     Sample, Work,
-    reduction::{CONVERGED_STREAK, is_rebound, is_trusted, trailing_streak},
+    reduction::{CONVERGED_STREAK, is_measured_failure, is_rebound, is_trusted, trailing_streak},
 };
 use crate::database::{err, hex};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -153,8 +153,8 @@ pub(super) fn record(c: &Connection, id: [u8; 32], work: Work, sample: Sample) -
     .map_err(err)?;
 
     // Keep at most 32 rows per (project, work). When evicting, drop insufficient
-    // successful (fast/partial no-op) rows first so repeated fast runs cannot
-    // flush trusted build history out of the 32-row window.
+    // successful (fast/partial no-op) and red rows first, so that repeating
+    // them cannot flush trusted history or a killed run out of the window.
     let count: i64 = c
         .query_row(
             "SELECT count(*) FROM samples WHERE project=?1 AND work=?2",
@@ -182,7 +182,8 @@ pub(super) fn record(c: &Connection, id: [u8; 32], work: Work, sample: Sample) -
         let mut candidates: Vec<(u8, i64)> = entries
             .iter()
             .map(|(slot, s)| {
-                let tier = if s.success && !is_trusted(s) { 0 } else { 1 };
+                let neutral = is_measured_failure(s) || (s.success && !is_trusted(s));
+                let tier = u8::from(!neutral);
                 (tier, *slot)
             })
             .collect();
