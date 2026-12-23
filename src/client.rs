@@ -397,52 +397,76 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
     )
 }
 
-/// Whether an argument may point the work at another directory or package. Its
-/// evidence then stays with this directory instead of reaching the repository.
+/// Whether the work may cover anything but this directory's own package. Only
+/// arguments known to keep it here share evidence with the repository: an
+/// unknown one costs a discount, while a missed one could undersize a run.
 fn redirected(argv: &[OsString]) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    const SHORT: [&[u8]; 5] = [b"-C", b"-F", b"-p", b"-r", b"-w"];
-    const FLAGS: [&[u8]; 11] = [
-        b"--dir",
-        b"--chdir",
-        b"--cwd",
-        b"--prefix",
-        b"--root",
-        b"--manifest-path",
-        b"--project",
-        b"--workspace-root",
-        b"--workspace",
-        b"--package",
-        b"--recursive",
-    ];
     // The program's own path is not a target.
-    argv.iter().skip(1).any(|arg| {
-        let bytes = arg.as_bytes();
-        SHORT.iter().any(|flag| bytes.starts_with(flag))
-            || bytes.starts_with(b"--filter")
-            || bytes == b"workspace"
-            || elsewhere(bytes)
-            || FLAGS.iter().any(|flag| {
-                bytes
-                    .strip_prefix(*flag)
-                    .is_some_and(|rest| rest.is_empty() || rest[0] == b'=')
-            })
-    })
+    !argv
+        .iter()
+        .skip(1)
+        .all(|arg| stays_here(arg.as_os_str().as_bytes()))
 }
 
-/// Whether an argument, or the value after its `=`, climbs out of this directory
-/// or names another package. This covers positional roots and future options.
-fn elsewhere(argument: &[u8]) -> bool {
+fn stays_here(argument: &[u8]) -> bool {
+    const FLAGS: [&[u8]; 29] = [
+        b"--",
+        b"-b",
+        b"-q",
+        b"-s",
+        b"-y",
+        b"--all-features",
+        b"--all-targets",
+        b"--bail",
+        b"--build",
+        b"--cache",
+        b"--coverage",
+        b"--force",
+        b"--if-present",
+        b"--incremental",
+        b"--lib",
+        b"--locked",
+        b"--max-warnings",
+        b"--maxWorkers",
+        b"--minWorkers",
+        b"--noEmit",
+        b"--passWithNoTests",
+        b"--pretty",
+        b"--quiet",
+        b"--release",
+        b"--reporter",
+        b"--run",
+        b"--silent",
+        b"--tests",
+        b"--yes",
+    ];
+    if !argument.starts_with(b"-") {
+        return names_nothing_else(argument);
+    }
+    let mut parts = argument.splitn(2, |byte| *byte == b'=');
+    let name = parts.next().unwrap_or_default();
+    (FLAGS.contains(&name) || name.starts_with(b"--no-"))
+        && parts.next().is_none_or(names_nothing_else)
+}
+
+/// A plain word or a named test file, but no other path, directory or package.
+fn names_nothing_else(word: &[u8]) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let value = argument
-        .iter()
-        .position(|byte| *byte == b'=')
-        .filter(|_| argument.starts_with(b"-"))
-        .map_or(argument, |at| &argument[at + 1..]);
-    let path = Path::new(std::ffi::OsStr::from_bytes(value));
-    path.components()
-        .any(|part| part == std::path::Component::ParentDir)
-        || (!value.is_empty() && value != b"." && path.join("package.json").is_file())
+    let text = std::ffi::OsStr::from_bytes(word);
+    let path = Path::new(text);
+    if word == b"." {
+        return true;
+    }
+    if matches!(word, b"workspace" | b"workspaces" | b"foreach")
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    (!word.contains(&b'/') || (path.is_relative() && crate::javascript::is_small_test_file(text)))
+        && !path.is_dir()
 }
 
 fn family_key(path: &Path) -> Option<[u8; 32]> {
@@ -2491,23 +2515,32 @@ mod tests {
             &["pnpm", "--recursive", "build"],
             &["vite", "build", "../b"],
             &["tsc", "--unknown=../b/tsconfig.json"],
+            &["tsc", "-b", "packages/ui/tsconfig.json"],
+            &["npm", "test", "--workspaces"],
+            &["yarn", "workspaces", "run", "build"],
+            &["pnpm", "build", "--some-future-option"],
+            // A directory that exists where the tests run.
+            &["vite", "build", "src"],
         ] {
             assert!(is(call), "{call:?}");
         }
-        let other = tempfile::tempdir().expect("temporary directory");
-        let root = other.path().to_str().expect("UTF-8 path");
-        assert!(!is(&["vite", "build", root]));
-        std::fs::write(other.path().join("package.json"), "{}").expect("write package");
-        assert!(is(&["vite", "build", root]));
-        assert!(!is(&["../../node_modules/.bin/tsc", "--noEmit", "."]));
-        assert!(!is(&[
-            "pnpm",
-            "exec",
-            "vitest",
-            "run",
-            "--directive",
-            "a.test.ts"
-        ]));
+        for call in [
+            &["../../node_modules/.bin/tsc", "--noEmit", "."][..],
+            &["pnpm", "typecheck"],
+            &["pnpm", "run", "build", "--if-present"],
+            &["timeout", "300", "pnpm", "test"],
+            &["cargo", "test", "--locked"],
+            &[
+                "pnpm",
+                "exec",
+                "vitest",
+                "run",
+                "--maxWorkers=1",
+                "src/lib/a.test.ts",
+            ],
+        ] {
+            assert!(!is(call), "{call:?}");
+        }
     }
 
     #[test]

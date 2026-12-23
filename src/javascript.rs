@@ -472,11 +472,31 @@ pub(crate) fn bounded(tool: &str, args: &[OsString]) -> bool {
     }) else {
         return false;
     };
-    single_worker(vitest)
+    plain_launch(tool, args, vitest)
+        && single_worker(vitest)
         && vitest.iter().all(known_vitest_option)
         && named_test_files(vitest).is_some_and(|files| {
             !files.is_empty() && files.iter().all(|arg| is_small_test_file(arg))
         })
+}
+
+/// Whether what precedes Vitest's own arguments only launches it once, here, and
+/// hands them over untouched. Without a separator, npm keeps options for itself.
+fn plain_launch(tool: &str, args: &[OsString], vitest: &[OsString]) -> bool {
+    let Some(launch) = args.strip_suffix(vitest) else {
+        return false;
+    };
+    let vitest_file = |arg: &OsString| {
+        Path::new(arg)
+            .file_name()
+            .is_some_and(|name| name == "vitest" || name == "vitest.mjs")
+    };
+    let npm = Path::new(tool)
+        .file_name()
+        .is_some_and(|name| name == "npm");
+    launch.iter().all(|arg| {
+        matches!(arg_bytes(arg), b"exec" | b"x" | b"--" | b"-y" | b"--yes") || vitest_file(arg)
+    }) && (!npm || launch.iter().any(|arg| arg_is(arg, "--")))
 }
 
 /// Options whose use of the next argument is certain. An unknown one could take
@@ -586,7 +606,7 @@ fn named_test_files(args: &[OsString]) -> Option<Vec<&OsString>> {
     Some(positionals)
 }
 
-fn is_small_test_file(arg: &OsString) -> bool {
+pub(crate) fn is_small_test_file(arg: &std::ffi::OsStr) -> bool {
     let bytes = arg_bytes(arg);
     if bytes
         .iter()
@@ -1990,6 +2010,12 @@ mod tests {
             assert!(is("vitest", &call), "{call:?}");
             let nested: Vec<_> = ["exec", "vitest"].iter().chain(&call).copied().collect();
             assert!(is("pnpm", &nested), "{nested:?}");
+            let separated: Vec<_> = ["exec", "--", "vitest"]
+                .iter()
+                .chain(&call)
+                .copied()
+                .collect();
+            assert!(is("npm", &separated), "{separated:?}");
         }
         for (tool, call) in [
             ("vitest", &["run", "--maxWorkers=1"][..]),
@@ -2017,6 +2043,22 @@ mod tests {
                 &["run", "--maxWorkers=1", "--silent", "a.test.ts"],
             ),
             ("vitest", &["run", "--maxWorkers=1", "--", "a.test.ts"]),
+            (
+                "npm",
+                &["exec", "vitest", "run", "--maxWorkers=1", "a.test.ts"],
+            ),
+            (
+                "pnpm",
+                &[
+                    "--filter-prod",
+                    "./packages/*",
+                    "exec",
+                    "vitest",
+                    "run",
+                    "--maxWorkers=1",
+                    "a.test.ts",
+                ],
+            ),
             ("pnpm", &["test", "--maxWorkers=1", "a.test.ts"]),
             ("tsc", &["--maxWorkers=1", "a.test.ts"]),
         ] {
