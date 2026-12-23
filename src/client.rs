@@ -1234,7 +1234,12 @@ where
     ensure_job_id(id)?;
     let attribution = env.attribution();
     let max_wait = env.max_wait()?;
-    let hint = hint(argv, env.mode(), env.explicit());
+    let mut hint = hint(argv, env.mode(), env.explicit());
+    // A scope turns the reservation into a hard kernel limit. It must not come
+    // from what another worktree measured.
+    if let Some(hint) = hint.as_mut().filter(|_| scope_requested) {
+        hint.family = None;
+    }
     // Validate the daemon's grant against the class-specific hard floor.
     let sized = hint.filter(|h| h.project.is_some() && !h.explicit && !h.unclassified);
     let automatic = sized.is_some();
