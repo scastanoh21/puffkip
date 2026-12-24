@@ -213,7 +213,7 @@ echo '{"tag_name":"v9.0.0","draft":false,"prerelease":false}'
                 fake = home / "candidate"
                 fake.write_text(f"""#!/bin/sh
 case "$1" in
-    --version) echo 'puffkip 0.24.1' ;;
+    --version) echo 'puffkip 0.24.2' ;;
     __handoff_version) echo '{generation}' ;;
     *) exit 42 ;;
 esac

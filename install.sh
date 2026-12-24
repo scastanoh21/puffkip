@@ -20,7 +20,7 @@ set -eu
 umask 077
 unset GH_DEBUG DEBUG GH_TRACE GIT_TRACE GIT_CURL_VERBOSE TAR_OPTIONS
 export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
-PUFFKIP_VERSION=0.24.0
+PUFFKIP_VERSION=0.24.1
 # Minisign public key of the release signer. Empty until a release key is
 # provisioned. The release workflow refuses to sign with any other key.
 PUFFKIP_PUBKEY=

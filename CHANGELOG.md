@@ -4,11 +4,13 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
+## 0.24.1 · 2026-12-24
+
 * With `learning set reduce`, `vitest run` limited to paths shares its measured runs between the worktrees of a repository, per package and worker limit. Before, each new worktree started again near the 5 GiB default on a host with two slots.
 * Whole Vitest suites, path selections and other Vitest runs no longer share rows inside one worktree. Ten light selections could size a whole suite, and with `--scope` turn that size into its hard limit. Whole suites start their local rows again after the update.
 * A killed run in one worktree now restores the fixed size in siblings without a clean run of their own.
 
-## 0.24.0 · candidate
+## 0.24.0 · 2026-12-23
 
 * `puffkip update --background` detaches the updater and returns a private log path. The scheduler keeps admitting work during download and verification.
 * Compatible busy daemons transfer the queue in place on update and rollback. Existing runners and waiters retain their connections, tickets and reservations. A candidate checks the handoff before taking over. The first upgrade from 0.23.x still requires an idle queue.
