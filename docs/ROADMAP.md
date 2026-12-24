@@ -16,6 +16,16 @@
 | R66 | [0.23.1](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.1) | Idle start, stable hook path and named Codex hook |
 | R68 | [0.23.2](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.2) | Repository-wide learning, bounded Vitest and neutral red runs |
 
+## R71 · Shared evidence for partial Vitest runs (unreleased)
+
+| Round | Operator question | Outcome | Metric it should move |
+| --- | --- | --- | --- |
+| R71 | Why does a 1.2 GiB test selection reserve 5 GiB in every new worktree? | `vitest run` with paths shares measured runs per repository package and worker limit, apart from whole suites | `R/P` and queue wait in `puffkip trend` |
+
+Within one worktree, whole suites, path selections and other Vitest runs also keep separate rows. A killed shared run now reaches worktrees without rows of their own. A cold start from host-wide peaks was rejected: light runs in one repository would size a heavy suite in another. Requires `reduce`. Explicit `--mib` values are unchanged.
+
+Local verification on Apple Silicon, 2026-12-23. Formatting, strict Clippy, 874 library tests, the integration tests and thirteen black-box suites passed, including a new one for keys across real Git worktrees. Not run on Linux. Open: a learned reduction ignores dependency changes in sibling worktrees, and nested work may exceed a reduced outer reservation.
+
 ## R70 · Live upgrades (0.24.0 candidate)
 
 The CLI stages a verified release while the daemon continues to schedule. A compatible busy daemon re-execs between turns with the same listener, lock and active client sockets. The trial process checks the anonymous transfer file, socket inventory, host and tickets. The scheduler only resumes normal admission after a successful restore. Incompatible versions retain the idle-only path. The previous executable is the recovery target for a failed restore.

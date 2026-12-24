@@ -152,6 +152,7 @@ pub fn execute(mut command: ClientCommand, json: bool) -> io::Result<i32> {
             .as_deref()
             .zip(usual_command(*profile))
             .and_then(|(path, command)| family_key(path, command));
+        *project = project.map(|id| profile.command_key(id, usual_command(*profile)));
     }
     let mode = match &command {
         ClientCommand::Run { mode, .. } | ClientCommand::Plan { mode, .. } => *mode,
@@ -392,15 +393,12 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
         .and_then(|(stable, path)| crate::dependencies::generation(path, stable).ok());
     let tool = Path::new(inner.first()?).file_name()?.to_str()?;
     let bounded = crate::javascript::bounded(tool, &inner[1..]);
-    Some(
-        hint.keyed(
-            generation,
-            cwd.as_deref()
-                .zip(standard_command(argv, bounded))
-                .and_then(|(path, command)| family_key(path, &command)),
-            bounded,
-        ),
-    )
+    let command = standard_command(argv, bounded);
+    let family = cwd
+        .as_deref()
+        .zip(command.as_deref())
+        .and_then(|(path, command)| family_key(path, command));
+    Some(hint.keyed(generation, family, command.as_deref(), bounded))
 }
 
 /// The name of this package's standard workload, when a command is one. It is
@@ -445,6 +443,9 @@ fn standard_command(argv: &[OsString], bounded: bool) -> Option<String> {
     if !launcher.iter().skip(1).all(duration) {
         return None;
     }
+    if !bounded && let Some(name) = partial_vitest(inner) {
+        return Some(name);
+    }
     let (program, args) = inner.split_first()?;
     let mut words = vec![Path::new(program).file_name()?.to_str()?];
     for arg in args {
@@ -477,6 +478,82 @@ fn standard_command(argv: &[OsString], bounded: bool) -> Option<String> {
     }
     let script = runner && rest.len() == 1 && SCRIPTS.contains(&rest[0]);
     (script || TOOLS.contains(&rest)).then(|| rest.join(" "))
+}
+
+/// The shared name of a Vitest run limited to some paths, whichever they are.
+///
+/// Worktrees rarely repeat the same paths, so these runs share one series per
+/// package and worker limit, apart from whole suites. Its largest peak protects
+/// all of them. Every path has to narrow the run: one directory name such as
+/// `packages` can match the whole suite. An option that might take the next
+/// argument as its value would too, so only options with `=` or without a value
+/// are accepted.
+fn partial_vitest(inner: &[OsString]) -> Option<String> {
+    let mut words = Vec::with_capacity(inner.len());
+    for arg in inner {
+        words.push(arg.to_str()?);
+    }
+    let (program, mut rest) = words.split_first()?;
+    let tool = Path::new(program).file_name()?.to_str()?;
+    if matches!(tool, "npx" | "pnpm" | "yarn") {
+        if tool != "npx" && rest.first() == Some(&"exec") {
+            rest = &rest[1..];
+        }
+        rest = rest.strip_prefix(&["vitest"])?;
+    } else if tool != "vitest" {
+        return None;
+    }
+    let mut workers = Vec::new();
+    let mut paths = 0;
+    for &arg in rest.strip_prefix(&["run"])? {
+        if !arg.starts_with('-') {
+            if !narrows(arg) {
+                return None;
+            }
+            paths += 1;
+            continue;
+        }
+        match arg.split_once('=') {
+            Some(("--maxWorkers" | "--minWorkers", value)) => {
+                let digits = value.strip_suffix('%').unwrap_or(value);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                workers.push(arg);
+            }
+            Some(("--bail" | "--globals" | "--passWithNoTests" | "--reporter", _)) => {}
+            None if matches!(
+                arg,
+                "--globals" | "--no-color" | "--passWithNoTests" | "--run"
+            ) => {}
+            _ => return None,
+        }
+    }
+    workers.sort_unstable();
+    workers.insert(0, "partial vitest");
+    (paths > 0).then(|| workers.join(" "))
+}
+
+/// Whether a Vitest filter is a test file or lies below a second directory
+/// level of this package.
+fn narrows(filter: &str) -> bool {
+    use std::path::Component;
+    if filter.contains(['*', '?', '[', '{', '!']) {
+        return false;
+    }
+    let mut depth = 0;
+    for part in Path::new(filter).components() {
+        match part {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    // `.test.` alone matches every test file.
+    let named = [".test.", ".spec."]
+        .iter()
+        .any(|mark| filter.find(mark).is_some_and(|at| at > 0));
+    depth >= 2 || (depth == 1 && named && !filter.starts_with("./."))
 }
 
 fn family_key(path: &Path, command: &str) -> Option<[u8; 32]> {
@@ -2575,7 +2652,6 @@ mod tests {
             "cargo test -p core",
             "cargo test --manifest-path=../b/Cargo.toml",
             // Part of the suite, or another size.
-            "vitest run a.test.ts b.test.ts c.test.ts",
             "vitest run a.test.ts --maxWorkers=1 --silent",
             "vitest run --maxWorkers=1",
             "vitest run login",
@@ -2586,6 +2662,63 @@ mod tests {
             "cargo test build",
             "cargo build --release",
             "pnpm build --some-future-option",
+        ] {
+            assert_eq!(name(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn partial_vitest_runs_share_one_series_per_worker_limit() {
+        let name = |line: &str| {
+            let argv: Vec<OsString> = line.split(' ').map(Into::into).collect();
+            let inner = crate::launchers::inner(&argv);
+            let tool = Path::new(&inner[0]).file_name().unwrap().to_str().unwrap();
+            standard_command(&argv, crate::javascript::bounded(tool, &inner[1..]))
+        };
+        for (line, expected) in [
+            ("vitest run packages/core", "partial vitest"),
+            (
+                "timeout 600 node_modules/.bin/vitest run packages/core jobs/tests/a.test.ts",
+                "partial vitest",
+            ),
+            ("vitest run a.test.ts b.test.ts c.test.ts", "partial vitest"),
+            (
+                "pnpm exec vitest run ./packages/core --reporter=dot",
+                "partial vitest",
+            ),
+            (
+                "npx vitest run --passWithNoTests=false --maxWorkers=2 packages/core/a.test.ts",
+                "partial vitest --maxWorkers=2",
+            ),
+        ] {
+            assert_eq!(name(line).as_deref(), Some(expected), "{line}");
+        }
+        // The whole suite keeps its own series.
+        assert_eq!(name("vitest run").as_deref(), Some("vitest run"));
+        for line in [
+            // Could still be the whole suite.
+            "vitest run .",
+            "vitest run ./",
+            "vitest run packages",
+            "vitest run packages/",
+            "vitest run .test.",
+            "vitest run ./.test.ts",
+            "vitest run packages/*",
+            "vitest run --maxWorkers=all packages/core",
+            "vitest run --maxWorkers=2",
+            "vitest run --reporter packages/core",
+            "vitest run --silent packages/core",
+            "vitest run -- packages/core",
+            // Another package, size or mode.
+            "vitest run ../b/packages/core",
+            "vitest run /srv/b/packages/core",
+            "vitest run --coverage packages/core",
+            "vitest run --root=../b packages/core",
+            "vitest packages/core",
+            "vitest watch packages/core",
+            "npm exec vitest run packages/core",
+            "pnpm --filter web exec vitest run packages/core",
+            "env -C ../b vitest run packages/core",
         ] {
             assert_eq!(name(line), None, "{line}");
         }

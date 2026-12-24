@@ -114,7 +114,8 @@ pub(super) fn evidence(
     let alone = streak >= CONVERGED_STREAK || own.iter().any(is_rebound);
     if let Some(family) = family.filter(|_| !alone) {
         let shared = rows(c, family, work)?;
-        if trailing_streak(&shared) > streak {
+        // Without a clean run of its own, a killed sibling also counts.
+        if trailing_streak(&shared) > streak || (streak == 0 && shared.iter().any(is_rebound)) {
             return Ok(Evidence {
                 rows: shared,
                 high_water: own_floor.max(profile(c, family, work)?.floor()),

@@ -40,6 +40,17 @@ pub enum Work {
     Vitest,
     Docker,
 }
+impl Work {
+    /// Local key of one Vitest command. A light selection must not size the
+    /// whole suite of its own worktree. Runs without a standard name stay
+    /// under the plain key, together with the rows recorded before the split.
+    pub(crate) fn command_key(self, id: [u8; 32], command: Option<&str>) -> [u8; 32] {
+        match command {
+            Some(name) if self == Work::Vitest => derived_key(name.as_bytes(), id),
+            _ => id,
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Hint {
     pub work: Work,
@@ -89,19 +100,33 @@ impl Hint {
             bounded: false,
         }
     }
-    /// Attach the evidence keys. Bounded Vitest gets its own series.
+    /// Attach the evidence keys. Each standard Vitest command gets its own
+    /// series, and so does bounded Vitest.
     pub(crate) fn keyed(
         mut self,
         project: Option<[u8; 32]>,
         family: Option<[u8; 32]>,
+        command: Option<&str>,
         bounded: bool,
     ) -> Self {
         self.bounded = bounded && self.work == Work::Vitest;
-        let key = |id| if self.bounded { bounded_key(id) } else { id };
-        self.project = project.map(key);
-        self.family = family.map(key);
+        if self.bounded {
+            self.project = project.map(bounded_key);
+            self.family = family.map(bounded_key);
+        } else {
+            self.project = project.map(|id| self.work.command_key(id, command));
+            self.family = family;
+        }
         self
     }
+}
+fn derived_key(name: &[u8], id: [u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"puffkip.command.v1\0");
+    hasher.update(id);
+    hasher.update(name);
+    hasher.finalize().into()
 }
 fn bounded_key(id: [u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -638,7 +663,12 @@ mod project_tests {
             work,
             ..hint(project)
         }
-        .keyed(Some([project; 32]), Some([family; 32]), bounded)
+        .keyed(
+            Some([project; 32]),
+            Some([family; 32]),
+            Some(&format!("command {family}")),
+            bounded,
+        )
     }
 
     #[test]
@@ -769,6 +799,75 @@ mod project_tests {
         assert_eq!(b.bytes(77, Some(explicit)), 77);
         b.capacity(Some(18 << 30), 2 << 30, 1);
         assert!(b.bytes(BASE, Some(worktree(9, 9, Work::Vitest, true))) >= BASE);
+    }
+
+    #[test]
+    fn partial_runs_of_one_repository_size_the_next_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = reduce_book(dir.path());
+        // A host with two slots, where the cold start saves almost nothing.
+        b.capacity(Some(12_238_200_832), 2 << 30, 2);
+        let partial = |n| worktree(n, 200, Work::Vitest, false);
+        let suite = |n| worktree(n, 201, Work::Vitest, false);
+        assert_eq!(b.bytes(BASE, Some(partial(1))), 4864 << 20);
+        for (n, peak) in (1..).zip([350, 500, 650, 760, 930, 1100, 1210, 1290, 1370, 1464]) {
+            run(&mut b, partial(n), peak, true, false);
+        }
+        // The largest peak plus 25%, or P90 plus 50%, in steps of 256 MiB.
+        assert_eq!(b.bytes(BASE, Some(partial(99))), 2304 << 20);
+        // Whole suites and other repositories stay at their cold start.
+        assert_eq!(b.bytes(BASE, Some(suite(99))), 4864 << 20);
+        assert_eq!(
+            b.bytes(BASE, Some(worktree(98, 202, Work::Vitest, false))),
+            4864 << 20
+        );
+        // One heavy selection protects every later one.
+        run(&mut b, partial(20), 3500, true, false);
+        assert!(b.bytes(BASE, Some(partial(99))) >= 4375 << 20);
+    }
+
+    #[test]
+    fn light_selections_never_size_the_suite_of_their_own_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = reduce_book(dir.path());
+        b.capacity(Some(12_238_200_832), 2 << 30, 2);
+        let light = worktree(1, 200, Work::Vitest, false);
+        let suite = worktree(1, 201, Work::Vitest, false);
+        for _ in 0..10 {
+            run(&mut b, light, 900, true, false);
+        }
+        assert_eq!(b.bytes(BASE, Some(suite)), 4864 << 20);
+        // A hard scope limit only uses rows of this worktree.
+        let scoped = Hint {
+            family: None,
+            ..suite
+        };
+        assert_eq!(b.bytes(BASE, Some(scoped)), 4864 << 20);
+        // Nor does a heavy suite hold back the selections beside it.
+        run(&mut b, suite, 4600, true, false);
+        assert_eq!(b.bytes(BASE, Some(light)), 1536 << 20);
+        // Runs without a standard name keep the plain key.
+        let hint = Hint {
+            work: Work::Vitest,
+            ..hint(1)
+        };
+        let other = hint.keyed(Some([1; 32]), None, None, false);
+        assert_eq!(other.project, Some([1; 32]));
+        assert_ne!(other.project, light.project);
+        assert_ne!(other.project, suite.project);
+    }
+
+    #[test]
+    fn a_killed_sibling_reaches_a_worktree_without_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = reduce_book(dir.path());
+        let tree = |n| worktree(n, 200, Work::Vitest, false);
+        for n in 1..=10 {
+            run(&mut b, tree(n), 900, true, false);
+        }
+        assert_eq!(b.bytes(BASE, Some(tree(99))), 1536 << 20);
+        run(&mut b, tree(3), 900, false, true);
+        assert_eq!(b.bytes(BASE, Some(tree(99))), BASE);
     }
 
     #[test]
