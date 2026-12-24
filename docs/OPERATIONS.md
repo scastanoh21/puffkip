@@ -375,6 +375,10 @@ Never resubmit work under a fresh ID to bypass a queue or an uncertain reservati
 
 ## Upgrade and rollback
 
+For a managed user service, `puffkip update --wait-seconds 3600` waits up to an hour for running and queued jobs to finish. If time runs out, the service stays on the current version. The scheduled updater skips a busy queue. A daemon started by a separate system unit requires maintenance through its own service manager after the queue is idle.
+
+**Before returning to 0.23.2 or earlier**, remove any managed Pi and OMP extensions with `puffkip integrations disable pi --hooks --yes` and `puffkip integrations disable omp --hooks --yes`. Earlier binaries reject these manifest entries.
+
 **Before returning to a version earlier than 0.23**, disable managed agent hooks: `puffkip integrations disable all --hooks --yes`. `puffkip rollback` refuses while the integration manifest lists a `.hook` entry, because older binaries cannot read agent hooks. The rollback keeps the links and hook files unchanged until this is done.
 
 **Before returning to a version earlier than 0.22**, remove the `npx` shim, which older binaries do not recognize: `rm ~/.local/share/puffkip/shims/npx`. `puffkip rollback` refuses until it is gone. The other links keep working.

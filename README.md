@@ -66,7 +66,7 @@ Watch the queue with `puffkip top`. Press `?` for help.
 
 ## Cover an agent
 
-Agent hooks are opt-in for Claude Code, Codex and OpenCode. They rewrite recognized shell builds to `puffkip run --agent -- COMMAND` before they run, so builds enter the queue without explicit wrapping. Preview and install them with:
+Agent hooks are opt-in for Claude Code, Codex, OpenCode, Pi and Oh My Pi (OMP). They rewrite recognized shell builds to `puffkip run --agent -- COMMAND` before they run, so builds enter the queue without explicit wrapping. Preview and install them with:
 
 ```sh
 puffkip integrations enable all --hooks

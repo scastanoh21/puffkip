@@ -4,6 +4,8 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
+* `puffkip integrations enable all --hooks --yes` now includes detected Pi and Oh My Pi clients. Their Bash tools queue recognized builds without a launcher or PATH changes. Rollback checks protect both extensions.
+
 ## 0.23.2 · 2026-12-23
 
 * With `learning set reduce`, worktrees of one repository share the measured runs of standard commands such as `pnpm typecheck` or `pnpm test`, per package and command. A new worktree or a dependency change starts from what its siblings measured instead of the cold start, until it has ten clean runs of its own. The peaks of both still protect it, and a project that retains a killed run relies on its own rows. `learning explain` shows `scope=repository` while shared runs are in use.

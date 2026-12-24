@@ -254,7 +254,7 @@ fn compatible(install: &Install, next: &Path) -> io::Result<()> {
             ));
         }
         let manifest = home.join(".puffkip/integrations.json");
-        if crate::latest::compare(version, "0.23.0")?.is_lt() {
+        if !crate::latest::compare(version, "0.23.2")?.is_gt() {
             match crate::changes::read(&manifest)? {
                 crate::changes::Node::Missing => {}
                 crate::changes::Node::File(bytes) => {
@@ -263,9 +263,20 @@ fn compatible(install: &Install, next: &Path) -> io::Result<()> {
                         .get("entries")
                         .and_then(|entries| entries.as_object())
                         .is_some_and(|entries| entries.keys().any(|key| key.ends_with(".hook")));
-                    if has_hook {
+                    if has_hook && crate::latest::compare(version, "0.23.0")?.is_lt() {
                         return Err(invalid(
                             "Rollback blocked. Versions before 0.23 cannot read agent hooks. Run puffkip integrations disable all --hooks --yes and retry rollback. For a hook in another Codex profile, set CODEX_HOME to that profile first.",
+                        ));
+                    }
+                    if saved
+                        .get("entries")
+                        .and_then(|entries| entries.as_object())
+                        .is_some_and(|entries| {
+                            entries.contains_key("pi.hook") || entries.contains_key("omp.hook")
+                        })
+                    {
+                        return Err(invalid(
+                            "Rollback blocked. Versions through 0.23.2 cannot manage the Pi and OMP extensions. Run puffkip integrations disable pi --hooks --yes and puffkip integrations disable omp --hooks --yes before rollback.",
                         ));
                     }
                 }

@@ -354,6 +354,51 @@ else assert.equal(invocation.command, "pnpm test");
     run_plugin(str(home / "missing" / "puffkip"), "unchanged")
 
 
+def test_pi_extensions(home, env, prefix):
+    node = shutil.which("node")
+    if node is None:
+        print("node is missing: Pi and OMP extensions NOT tested")
+        return
+    harness = home / "extension.mjs"
+    harness.write_text("""
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const [file, client, prefix] = process.argv.slice(2);
+const register = (await import(pathToFileURL(file).href)).default;
+let call;
+register({ on(name, fn) { assert.equal(name, "tool_call"); call = fn; } });
+async function execute(command, toolName = "bash") {
+    const event = { toolName, input: { command, timeout: 10 } };
+    const result = await call(event, { cwd: process.cwd() });
+    if (client === "pi") assert.equal(result, undefined);
+    else assert.equal(event.input.command, command);
+    const input = result?.input ?? event.input;
+    assert.equal(input.timeout, 10);
+    return input.command;
+}
+const heavy = "pnpm test";
+const wrapped = prefix + " run --agent -- " + heavy;
+assert.equal(await execute(heavy), wrapped);
+assert.equal(await execute(wrapped), wrapped);
+assert.equal(await execute("git status"), "git status");
+assert.equal(await execute(heavy, "other"), heavy);
+process.env.PUFFKIP_HOOK = "off";
+assert.equal(await execute(heavy), heavy);
+delete process.env.PUFFKIP_HOOK;
+assert.equal(await execute("pnpm test"), wrapped);
+""")
+    for client in ("pi", "omp"):
+        cli(["integrations", "enable", client, "--hooks", "--yes"], home, env)
+        ext = home / f".{client}/agent/extensions/puffkip.js"
+        module = home / f"{client}.mjs"
+        module.write_bytes(ext.read_bytes())
+        result = subprocess.run([node, harness, module, client, prefix],
+                                cwd=home, env=env, capture_output=True, timeout=15)
+        assert result.returncode == 0, (client, result.stderr)
+        cli(["integrations", "disable", client, "--hooks", "--yes"], home, env)
+        assert not ext.exists()
+
+
 def main():
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else DEFAULT_BINARY.resolve()
     global BINARY
@@ -374,6 +419,7 @@ def main():
         test_scanner_cases(home, env, prefix)
         test_protocol_rewrites(home, env, prefix)
         test_opencode_plugin(home, env, prefix)
+        test_pi_extensions(home, env, prefix)
 
     print("hook tests passed")
 

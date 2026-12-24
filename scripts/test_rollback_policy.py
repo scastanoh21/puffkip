@@ -53,6 +53,21 @@ def test(home):
     assert (entry.readlink(), previous.readlink()) == before[:2] and hooks.is_file()
     cli("integrations", "disable", "all", "--hooks", "--yes")
     assert not hooks.exists()
+    # A pre-extension binary would reject a manifest with either new key.
+    old = previous.readlink()
+    pre_extension = root / old.name.replace("0.10.0", "0.23.1")
+    if not pre_extension.exists():
+        shutil.copy2(old, pre_extension)
+    previous.unlink()
+    previous.symlink_to(pre_extension)
+    for name in ("pi", "omp"):
+        cli("integrations", "enable", name, "--hooks", "--yes")
+        result = sp.run([entry, "rollback"], env=env, cwd=home, capture_output=True, timeout=30)
+        assert result.returncode and b"Pi and OMP" in result.stderr, result
+        assert entry.readlink() == before[0]
+        cli("integrations", "disable", name, "--hooks", "--yes")
+    previous.unlink()
+    previous.symlink_to(old)
     cli("rollback")
     assert (entry.readlink(), previous.readlink()) == (before[1], before[0])
     if CLI != OLD:

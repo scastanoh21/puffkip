@@ -16,6 +16,12 @@
 | R66 | [0.23.1](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.1) | Idle start, stable hook path and named Codex hook |
 | R68 | [0.23.2](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.2) | Repository-wide learning, bounded Vitest and neutral red runs |
 
+## R69 · Pi and Oh My Pi hooks (unreleased)
+
+Both agents share the shell decision protocol. The managed extensions update Bash calls through the respective client APIs. OMP is available only for hooks. Hook installation remains opt-in.
+
+Local verification on Apple Silicon, 2026-12-23. Formatting, strict Clippy, 869 library tests and the hook, integration, setup, agent coverage and rollback suites passed. Synthetic homes exercised real extension discovery in Pi and OMP with a loopback model simulator and a fake build tool. The maintenance fixture checked a busy scheduled update, a manual timeout, a successful wait for a running job and recovery after startup failure. No live service or client configuration changed.
+
 ## R68 · Repository-wide learning
 
 | Round | Operator question | Outcome | Metric it should move |

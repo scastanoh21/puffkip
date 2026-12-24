@@ -33,8 +33,8 @@ pub enum Command {
     /// Answer one Codex PreToolUse event from standard input.
     #[command(hide = true)]
     Codex,
-    /// Answer one OpenCode shell event from standard input.
-    #[command(hide = true)]
+    /// Answer one shell extension event from OpenCode, Pi or Oh My Pi.
+    #[command(hide = true, aliases = ["pi", "omp"])]
     Opencode,
     /// Show what the hook would do with a shell command, without running it.
     Explain {
@@ -542,6 +542,12 @@ fn runs_together(command: &str, start: usize, end: usize) -> bool {
         index += 1;
     }
     piped || open.contains(&true)
+}
+
+pub(crate) fn pi_extension(client: &str, exe: &str) -> String {
+    include_str!("../integrations/pi-extension.js")
+        .replace("__CLIENT__", client)
+        .replace(PLACEHOLDER, &Value::String(exe.to_owned()).to_string())
 }
 
 /// The text of the managed OpenCode plugin for this executable.

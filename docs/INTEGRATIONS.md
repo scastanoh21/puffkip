@@ -34,7 +34,7 @@ For R11, inspect `puffkip setup --auto --adopt --dry-run` before repeating with 
 
 ## Agent hooks
 
-Agent hooks are opt-in for Claude Code, Codex and OpenCode. Before a shell command runs, the client sends it to `puffkip hook <agent>`. Puffkip parses it locally and inserts `run --agent --` before each recognized heavy build. Quoting, operators, redirections, assignments and every other byte stay unchanged.
+Agent hooks are opt-in for Claude Code, Codex, OpenCode, Pi and Oh My Pi (OMP). Before a shell command runs, the client sends it to `puffkip hook <agent>`. Puffkip parses it locally and inserts `run --agent --` before each recognized heavy build. Quoting, operators, redirections, assignments and every other byte stay unchanged.
 
 Before:
 
@@ -55,7 +55,11 @@ puffkip integrations enable all --hooks
 puffkip integrations enable all --hooks --yes
 ```
 
-`all --hooks` covers only detected clients among Claude Code, Codex and OpenCode. Name one client to manage it alone. Enabling hooks also installs the shared skill and its links where supported; disabling the last hook or MCP entry removes them. After enabling Codex, open Codex and run `/hooks` to approve the new hook.
+`all --hooks` covers only detected clients among Claude Code, Codex, OpenCode, Pi and Oh My Pi (OMP). Name one client to manage it alone. Enabling hooks also installs the shared skill and its links where supported; disabling the last hook or MCP entry removes them. After enabling Codex, open Codex and run `/hooks` to approve the new hook.
+
+For Pi or OMP alone, use `puffkip integrations enable pi --hooks --yes` or `puffkip integrations enable omp --hooks --yes`. The managed files are `~/.pi/agent/extensions/puffkip.js` and `~/.omp/agent/extensions/puffkip.js`. OMP supports only hooks here. Start a new session with extension discovery enabled. The default user directories are assumed. Custom profiles may load a different directory.
+
+The extensions intercept the agent's Bash tool through `tool_call`. Pi changes the command in place. OMP returns the complete replacement input for validation. Both keep other arguments intact and leave the call alone on error or timeout. You can start either agent directly in Herdr without a launcher or a shell PATH change. Commands typed in a terminal, user shell escapes, other tools and work hidden inside scripts can still bypass this hook. For those, use `puffkip run -- COMMAND` or keep shims enabled.
 
 Inspect a command before it runs:
 
@@ -64,7 +68,7 @@ puffkip hook explain 'pnpm test'
 puffkip --json hook explain 'cargo build && cargo fmt'
 ```
 
-`explain` lists each candidate command with `queue` or `skip` and the reason, then prints the rewritten command or why it stays unchanged. All three hooks use the same decision.
+`explain` lists each candidate command with `queue` or `skip` and the reason, then prints the rewritten command or why it stays unchanged. All five hooks use the same decision.
 
 Remove hooks from all detected clients:
 
@@ -86,7 +90,7 @@ The hook leaves a command unchanged when:
 
 A shell function or alias named like a build tool is not used once the hook rewrites that call: Puffkip starts the program found on `PATH`. Set `PUFFKIP_HOOK=off` if you depend on such a function.
 
-Permission rules in the client see the rewritten command. A rule written for the original command, such as `Bash(pnpm test:*)`, may prompt again because the line now starts with the Puffkip executable. Add a rule for the rewritten form if you need prompt-free runs. The hook never approves or denies a command itself. Codex receives `permissionDecision: "allow"` only because Codex 0.179 ignores a rewritten command without it; Codex still runs its own approval checks on the new command. On OpenCode, a managed plugin at `~/.config/opencode/plugins/puffkip.js` uses the `create.before` shell hook and leaves the command alone on error or timeout. Codex, Claude Code and OpenCode are supported. Pi, Oh My Pi (`omp`) and Antigravity (`agy`) have no hook yet.
+Permission rules in the client see the rewritten command. A rule written for the original command, such as `Bash(pnpm test:*)`, may prompt again because the line now starts with the Puffkip executable. Add a rule for the rewritten form if you need prompt-free runs. The hook never approves or denies a command itself. Codex receives `permissionDecision: "allow"` only because Codex 0.179 ignores a rewritten command without it; Codex still runs its own approval checks on the new command. On OpenCode, a managed plugin at `~/.config/opencode/plugins/puffkip.js` uses the `create.before` shell hook and leaves the command alone on error or timeout. Antigravity (`agy`) has no hook yet.
 
 ## Build shims
 

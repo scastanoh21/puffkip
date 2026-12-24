@@ -248,9 +248,33 @@ def hooks(home):
     cli("integrations", "enable", "opencode", "--hooks", "--yes", ok=False)
     assert plugin.read_bytes() == b"// user plugin\n"
     plugin.unlink()
-    for name in ("pi", "agy"):
-        error = cli("integrations", "enable", name, "--hooks", "--yes", ok=False)
-        assert "hooks are not available for" in error and name in error and "yet" in error
+    # Both shell extensions work independently of MCP, including edited files.
+    for name in ("pi", "omp"):
+        ext = home / f".{name}/agent/extensions/puffkip.js"
+        assert not ext.exists()
+        cli("integrations", "enable", name, "--hooks", "--dry-run")
+        assert not ext.exists()
+        cli("integrations", "enable", name, "--hooks", "--yes")
+        original = ext.read_bytes()
+        assert f'const CLIENT = "{name}"'.encode() in original and skill.is_file()
+        assert not any(k.endswith(".mcp") for k in json.loads(state.read_text())["entries"])
+        cli("integrations", "enable", name, "--hooks", "--yes")
+        assert ext.read_bytes() == original
+        assert "· hook managed" in line(cli("doctor"), name)
+        ext.write_bytes(original + b"// custom")
+        cli("integrations", "disable", name, "--hooks", "--yes", ok=False)
+        assert "· hook edited" in line(cli("integrations", "list"), name)
+        assert ext.read_bytes() == original + b"// custom"
+        ext.write_bytes(original)
+        cli("integrations", "disable", name, "--hooks", "--yes")
+        assert not ext.exists() and not skill.exists() and not state.exists()
+        ext.write_bytes(b"// custom")
+        cli("integrations", "enable", name, "--hooks", "--yes", ok=False)
+        assert ext.read_bytes() == b"// custom"
+        ext.unlink()
+    assert "--hooks" in cli("integrations", "enable", "omp", "--yes", ok=False)
+    error = cli("integrations", "enable", "agy", "--hooks", "--yes", ok=False)
+    assert "hooks are not available for agy yet" in error
     conflict = cli("integrations", "enable", "claude", "--hooks", "--instructions", "--yes", ok=False)
     assert "instructions" in conflict
 
@@ -351,7 +375,7 @@ def hooks(home):
     (home / ".pi/agent").mkdir(parents=True, exist_ok=True, mode=0o700)
     cli("integrations", "enable", "all", "--hooks", "--yes")
     manifest = json.loads(state.read_text())["entries"]
-    for key in ("claude.hook", "codex.hook", "codex-active.hook", "opencode.hook"):
+    for key in ("claude.hook", "codex.hook", "codex-active.hook", "opencode.hook", "pi.hook", "omp.hook"):
         assert key in manifest
     assert codex_hooks.is_file() and active_hooks.is_file() and plugin.is_file()
     cli("integrations", "disable", "all", "--hooks", "--yes")
@@ -365,6 +389,7 @@ def hooks(home):
     auto = cli("init", "--auto", "--host", HOST, "--dry-run")
     assert "Enable claude.hook" not in auto and "Enable codex.hook" not in auto
     assert "Enable opencode.hook" not in auto
+    assert "pi.hook" not in auto and "omp." not in auto
     assert claude_settings.read_bytes() == raw and not state.exists()
 
 

@@ -60,6 +60,7 @@ pub enum Client {
     Codex,
     Opencode,
     Pi,
+    Omp,
     #[value(alias = "antigravity")]
     Agy,
     All,
@@ -156,7 +157,7 @@ enum Kind {
     Skill,
     Mcp(Client),
     Hook(Client),
-    Plugin,
+    Plugin(fn(&str) -> String),
 }
 pub(crate) fn tracked() -> io::Result<bool> {
     Ok(changes::read(&distribution::home()?.join(STATE))? != Node::Missing)
@@ -282,7 +283,7 @@ impl Target {
                     return Err(io::Error::other("expected symlink"));
                 }
             }
-            Kind::Skill => Some(digest(text(node)?)),
+            Kind::Skill | Kind::Plugin(_) => Some(digest(text(node)?)),
             Kind::Block(block) => {
                 let body = text(node)?;
                 block_range(body, block)?.map(|range| digest(&body[range]))
@@ -296,7 +297,6 @@ impl Target {
                 registry::array_entry("json", text(node)?, HOOK_ARRAY, &predicate)?
                     .map(|value| digest(value.to_string()))
             }
-            Kind::Plugin => Some(digest(text(node)?)),
         })
     }
     fn render(&self, node: &Node, exe: &Path, r: &Record, enable: bool) -> io::Result<Node> {
@@ -341,12 +341,12 @@ impl Target {
                     enable.then(|| mcp(*client, exe, r.host.as_deref().unwrap_or_default()));
                 registry::edit(fmt, text(node)?, s, "puffkip", value.as_ref())?
             }
-            Kind::Plugin => {
+            Kind::Plugin(render) => {
                 return Ok(if enable {
                     let exe = exe
                         .to_str()
                         .ok_or_else(|| io::Error::other("expected UTF-8 executable path"))?;
-                    Node::File(crate::hooks::opencode_plugin(exe).into_bytes())
+                    Node::File(render(exe).into_bytes())
                 } else {
                     Node::Missing
                 });
@@ -497,9 +497,16 @@ impl Plan {
                 Client::Codex => path
                     .parent()
                     .map(|parent| (parent.join("hooks.json"), Kind::Hook(Client::Codex))),
-                Client::Opencode => path
-                    .parent()
-                    .map(|parent| (parent.join("plugins/puffkip.js"), Kind::Plugin)),
+                Client::Opencode => path.parent().map(|parent| {
+                    (
+                        parent.join("plugins/puffkip.js"),
+                        Kind::Plugin(crate::hooks::opencode_plugin),
+                    )
+                }),
+                Client::Pi => Some((
+                    home.join(".pi/agent/extensions/puffkip.js"),
+                    Kind::Plugin(|exe| crate::hooks::pi_extension("pi", exe)),
+                )),
                 _ => None,
             };
             targets.insert(
@@ -526,6 +533,18 @@ impl Plan {
                 );
             }
         }
+        let omp = home.join(".omp/agent");
+        let omp_detected = omp.is_dir()
+            || env::split_paths(&env::var_os("PATH").unwrap_or_default())
+                .any(|p| p.join("omp").is_file());
+        clients.push((Client::Omp, "omp".into(), omp_detected));
+        targets.insert(
+            "omp.hook".into(),
+            Target {
+                path: omp.join("extensions/puffkip.js"),
+                kind: Kind::Plugin(|exe| crate::hooks::pi_extension("omp", exe)),
+            },
+        );
         clients.push((Client::Agy, "agy".into(), detected));
         for (name, path, dest) in [
             (
@@ -839,7 +858,7 @@ impl Plan {
             (Some(r), _)
                 if matches!(
                     t.kind,
-                    Kind::Mcp(_) | Kind::Link(_) | Kind::Hook(_) | Kind::Plugin
+                    Kind::Mcp(_) | Kind::Link(_) | Kind::Hook(_) | Kind::Plugin(_)
                 ) && t
                     .render(&Node::Missing, &self.exe, r, true)
                     .and_then(|n| t.observed(&n))
@@ -856,6 +875,14 @@ impl Plan {
     fn lines(&self) -> Vec<String> {
         let mut list = self.notes.clone();
         for (_, name, detected) in &self.clients {
+            if name == "omp" {
+                list.push(format!(
+                    "omp · {} · hook {}",
+                    if *detected { "detected" } else { "absent" },
+                    self.status("omp.hook")
+                ));
+                continue;
+            }
             if name == "agy" {
                 list.push(format!(
                     "agy · Antigravity CLI · {} · MCP {} · shared skill {}",
@@ -1011,15 +1038,11 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
         crate::onboard::require_single()?;
     }
     let mut plan = Plan::open()?;
-    if selection.hooks && matches!(selection.client, Client::Pi | Client::Agy) {
-        let name = if selection.client == Client::Pi {
-            "pi"
-        } else {
-            "agy"
-        };
-        return Err(io::Error::other(format!(
-            "hooks are not available for {name} yet"
-        )));
+    if selection.hooks && selection.client == Client::Agy {
+        return Err(io::Error::other("hooks are not available for agy yet"));
+    }
+    if !selection.hooks && selection.client == Client::Omp {
+        return Err(io::Error::other("omp supports only --hooks"));
     }
     if selection.client == Client::Agy && selection.instructions {
         return Err(io::Error::other(
@@ -1032,7 +1055,7 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
         .filter(|(c, name, detected)| {
             if selection.hooks {
                 let installed = plan.manifest.entries.contains_key(&format!("{name}.hook"));
-                matches!(c, Client::Claude | Client::Codex | Client::Opencode)
+                plan.targets.contains_key(&format!("{name}.hook"))
                     && if selection.client == Client::All {
                         // Removal also covers clients that are no longer detected.
                         *detected || (!enable && installed)
@@ -1042,6 +1065,7 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
             } else {
                 selection.client == *c
                     || (selection.client == Client::All
+                        && *c != Client::Omp
                         && (*c != Client::Agy || (!enable && !selection.instructions)))
             }
         })
@@ -1125,6 +1149,7 @@ pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
         let clients = plan
             .clients
             .iter()
+            .filter(|(c, _, _)| *c != Client::Omp)
             .map(|(_, n, d)| (n.clone(), *d))
             .collect::<Vec<_>>();
         let Some(opts) = crate::menu::choose(&clients, offline, shell)? else {
@@ -1136,8 +1161,8 @@ pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
         let detected_hooks = plan
             .clients
             .iter()
-            .filter(|(c, _, detected)| {
-                *detected && matches!(c, Client::Claude | Client::Codex | Client::Opencode)
+            .filter(|(_, name, detected)| {
+                *detected && plan.targets.contains_key(&format!("{name}.hook"))
             })
             .map(|(_, n, _)| n.clone())
             .collect::<Vec<_>>();
@@ -1186,7 +1211,7 @@ pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
             names = plan
                 .clients
                 .iter()
-                .filter(|(c, _, d)| *d && *c != Client::Agy)
+                .filter(|(c, _, d)| *d && !matches!(c, Client::Agy | Client::Omp))
                 .map(|(_, n, _)| n.clone())
                 .collect();
         }
