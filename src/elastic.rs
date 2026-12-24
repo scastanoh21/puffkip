@@ -2,13 +2,14 @@
 const MAX_GAP: u64 = 1_500;
 const CPU_MS: u64 = 1_500;
 const CALM_MS: u64 = 5_000;
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Elastic {
     limit: Option<usize>,
     last_ms: Option<u64>,
     high_since: Option<u64>,
     calm_since: Option<u64>,
     config: Option<crate::adaptive::Config>,
+    #[serde(skip)]
     reason: Option<&'static str>,
 }
 fn threshold_bp(v: u64) -> u64 {

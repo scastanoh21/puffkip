@@ -460,13 +460,16 @@ fn baseline(work: Work) -> u64 {
         Profile::Build
     })
 }
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Capture {
     pub project: Option<[u8; 32]>,
     pub family: Option<[u8; 32]>,
     /// Ended with an ordinary exit code, not a signal or a lack of memory.
     pub exited: bool,
     work: Work,
+    #[serde(with = "crate::daemon::handoff::elapsed")]
     start: Instant,
+    #[serde(with = "crate::daemon::handoff::age")]
     last: Option<Instant>,
     peak: Option<u64>,
     readings: u32,

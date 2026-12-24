@@ -72,16 +72,12 @@ fn snapshot() -> io::Result<Option<Snapshot>> {
     }))
 }
 
-pub(super) fn busy() -> io::Result<bool> {
-    Ok(snapshot()?.is_some_and(|s| s.busy))
-}
-
 #[cfg(target_os = "linux")]
-fn executable(pid: u32) -> io::Result<std::path::PathBuf> {
+pub(super) fn executable(pid: u32) -> io::Result<std::path::PathBuf> {
     fs::read_link(format!("/proc/{pid}/exe"))
 }
 #[cfg(target_os = "macos")]
-fn executable(pid: u32) -> io::Result<std::path::PathBuf> {
+pub(super) fn executable(pid: u32) -> io::Result<std::path::PathBuf> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     unsafe extern "C" {
         fn proc_pidpath(pid: libc::c_int, buf: *mut libc::c_void, len: u32) -> libc::c_int;
@@ -311,6 +307,123 @@ fn compatible(install: &Install, next: &Path) -> io::Result<()> {
     }
 }
 
+// A host may run the same stable user binary under a system unit. Only
+// authorize an in-place exec, never a stop/start of that external unit.
+#[cfg(target_os = "linux")]
+fn system_unit(pid: u32, link: &Path) -> bool {
+    let Ok(info) = std::process::Command::new("/usr/bin/systemctl")
+        .args([
+            "--system",
+            "show",
+            "puffkip.service",
+            "-p",
+            "MainPID",
+            "-p",
+            "ExecStart",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&info.stdout);
+    info.status.success() && system_matches(&text, pid, link)
+}
+#[cfg(any(test, target_os = "linux"))]
+fn system_matches(text: &str, pid: u32, link: &Path) -> bool {
+    let Some(path) = link.to_str() else {
+        return false;
+    };
+    let prefix = format!("ExecStart={{ path={path} ; argv[]={path} daemon");
+    text.lines().any(|line| line == format!("MainPID={pid}"))
+        && text.lines().any(|line| {
+            line.strip_prefix(&prefix)
+                .is_some_and(|args| args.starts_with(' '))
+        })
+}
+#[cfg(not(target_os = "linux"))]
+fn system_unit(_: u32, _: &Path) -> bool {
+    false
+}
+
+fn supports_handoff(next: &Path) -> io::Result<bool> {
+    let info = std::process::Command::new(next)
+        .arg("__handoff_version")
+        .output()?;
+    Ok(info.status.success()
+        && info.stdout == format!("{}\n", crate::daemon::HANDOFF_VERSION).as_bytes())
+}
+
+fn live(
+    install: &Install,
+    original: &Snapshot,
+    old: &Path,
+    next: &Path,
+    previous: Option<&Path>,
+) -> io::Result<bool> {
+    let target = next
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| invalid("invalid release name"))?;
+    let admission = File::open(runtime::existing_directory()?)?;
+    admission
+        .try_lock()
+        .map_err(|_| invalid("another admission change is active"))?;
+    let now = online()?;
+    original.same(&now)?;
+    if now.drained != original.drained {
+        return Err(invalid("drain state changed before upgrade"));
+    }
+    compatible(install, next)?;
+    install.activate(next)?;
+    let exchange = (|| -> io::Result<()> {
+        let (mut socket, peer) = connect()?.ok_or_else(|| invalid("scheduler stopped"))?;
+        if !identity::same_process(&original.identity, &peer) {
+            return Err(invalid("scheduler process changed"));
+        }
+        socket.set_read_timeout(Some(Duration::from_secs(15)))?;
+        ipc::send(
+            &mut socket,
+            &Request::Handoff {
+                host: original.host.clone(),
+                target: target.to_owned(),
+            },
+        )?;
+        let answer: Response = ipc::receive(&mut socket)?;
+        if answer.host != original.host {
+            return Err(invalid("handoff host changed"));
+        }
+        match answer.result {
+            Reply::Ok => Ok(()),
+            Reply::Error(reason) => Err(io::Error::other(reason)),
+            _ => Err(invalid("unexpected handoff reply")),
+        }
+    })();
+    // Never stop a scheduler to recover a lost acknowledgement. Identify
+    // the live image independently before deciding which links to retain.
+    let current = online()?;
+    original.same(&current)?;
+    let running = executable(current.identity.pid)?.canonicalize()?;
+    if running == next.canonicalize()? && current.drained == original.drained {
+        println!("Live upgrade complete. Queue connections and reservations retained.");
+        return Ok(true);
+    }
+    if running != old.canonicalize()? {
+        return Err(invalid("unknown scheduler image after handoff"));
+    }
+    install.activate(old)?;
+    if let Some(saved) = previous {
+        install.point(&install.previous, saved)?;
+    } else if install.previous.is_symlink() {
+        fs::remove_file(&install.previous)?;
+    }
+    let reason = exchange
+        .err()
+        .unwrap_or_else(|| invalid("old scheduler still active"));
+    Err(io::Error::other(format!(
+        "Live upgrade refused: {reason}. Restored previous version"
+    )))
+}
+
 pub(super) fn replace(
     install: &Install,
     next: &Path,
@@ -343,7 +456,23 @@ pub(super) fn replace(
         install.activate(next)?;
         return Ok(true);
     };
-    original.managed(&old)?;
+    let pid = original.identity.pid;
+    let system = system_unit(pid, &install.link);
+    if system {
+        if executable(pid)?.canonicalize()? != old.canonicalize()? {
+            return Err(invalid("system scheduler executable changed"));
+        }
+    } else {
+        original.managed(&old)?;
+    }
+    if (original.busy || system) && supports_handoff(next)? {
+        return live(install, &original, &old, next, previous.as_deref());
+    }
+    if system {
+        return Err(invalid(
+            "system service requires a compatible live update or separate maintenance",
+        ));
+    }
     let deadline = Instant::now() + Duration::from_secs(seconds);
     while original.busy {
         if automatic {
@@ -393,4 +522,23 @@ pub(super) fn replace(
         };
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_service_requires_the_exact_stable_link_and_pid() {
+        let link = Path::new("/home/test/.local/bin/puffkip");
+        let sample = "MainPID=42\nExecStart={ path=/home/test/.local/bin/puffkip ; argv[]=/home/test/.local/bin/puffkip daemon --margin-mib 4096 ; ignore_errors=no }";
+        assert!(system_matches(sample, 42, link));
+        assert!(!system_matches(sample, 4, link));
+        assert!(!system_matches(sample, 42, Path::new("/opt/puffkip")));
+        assert!(!system_matches(
+            &sample.replace(" daemon ", " daemon-other "),
+            42,
+            link
+        ));
+    }
 }

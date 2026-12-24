@@ -215,9 +215,10 @@ fn payload_len(header: &[u8]) -> io::Result<usize> {
 
 /// Read at most one frame across event-loop turns. An idle active job has
 /// no deadline until its first byte. A partial message cannot stall peers.
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Incoming {
     bytes: Vec<u8>,
+    #[serde(with = "crate::daemon::handoff::age")]
     started: Option<Instant>,
 }
 impl Incoming {
@@ -271,6 +272,10 @@ fn partial_frames_survive_ticks_and_never_consume_the_next() {
     let mut input = Incoming::default();
     tx.write_all(&MAGIC).unwrap();
     assert_eq!(input.poll::<bool>(&rx).unwrap(), None);
+    // A live upgrade can land between any two bytes of a frame.
+    let saved = serde_json::to_vec(&input).unwrap();
+    let mut input: Incoming = serde_json::from_slice(&saved).unwrap();
+    assert!(input.started.is_some());
     tx.write_all(&[VERSION, 0, 0, 0, 4]).unwrap();
     tx.write_all(b"true").unwrap();
     send(&mut tx, &false).unwrap();

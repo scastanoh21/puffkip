@@ -100,14 +100,21 @@ fn digest(data: &[u8]) -> String {
 
 impl Install {
     fn open(create: bool) -> io::Result<Self> {
+        let install = Self::inspect(create)?;
+        install
+            ._lock
+            .try_lock()
+            .map_err(|_| invalid("another installation operation is active"))?;
+        Ok(install)
+    }
+    fn inspect(create: bool) -> io::Result<Self> {
         let local = home()?.join(".local");
         let root = local.join("opt").join(SLUG);
         for dir in [&local, &local.join("bin"), &local.join("opt"), &root] {
             managed_dir(dir, create)?;
         }
         let lock = File::open(&root)?;
-        lock.try_lock()
-            .map_err(|_| invalid("another installation operation is active"))?;
+
         Ok(Self {
             link: local.join("bin").join(SLUG),
             previous: root.join("previous"),
@@ -212,6 +219,32 @@ impl Install {
         }
         Ok(())
     }
+}
+
+/// The daemon never accepts an executable path from the socket. The updater
+/// owns the install lock and has already activated the verified stable link.
+pub(crate) fn handoff_binary(target: Option<&str>) -> io::Result<PathBuf> {
+    let install = Install::inspect(false)?;
+    // On macOS current_exe may name the stable symlink, now pointing
+    // to the candidate. Ask the kernel which image is actually running.
+    let current = maintenance::executable(std::process::id())?.canonicalize()?;
+    let (source, destination) = if target.is_some() {
+        (&install.previous, &install.link)
+    } else {
+        (&install.link, &install.previous)
+    };
+    if fs::read_link(source)?.canonicalize()? != current {
+        return Err(invalid("handoff source differs from running daemon"));
+    }
+    let next = install
+        .target(destination)?
+        .ok_or_else(|| invalid("missing handoff target"))?;
+    if next.canonicalize()? == current
+        || target.is_some_and(|name| next.file_name() != Some(name.as_ref()))
+    {
+        return Err(invalid("handoff target changed"));
+    }
+    Ok(next)
 }
 
 pub fn install(archive_hash: &str) -> io::Result<i32> {
@@ -349,7 +382,10 @@ pub struct Update {
     /// Download an Actions artifact by run ID instead of a release.
     #[arg(long, conflicts_with = "version")]
     run: Option<u64>,
-    /// Maximum seconds to wait for queued and running jobs.
+    /// Return immediately and write the detached update result to a private log.
+    #[arg(long, conflicts_with = "check")]
+    background: bool,
+    /// Maximum idle wait in seconds for releases without a compatible handoff.
     #[arg(long,default_value_t=45,value_parser=clap::value_parser!(u64).range(0..=600))]
     wait_seconds: u64,
 }
@@ -412,8 +448,47 @@ printf '%s' "$signed" > "$stage/signature"
     Ok((fs::read_to_string(dir.join("version"))?, evidence))
 }
 
+fn background(json: bool) -> io::Result<i32> {
+    use std::{os::unix::process::CommandExt, process::Stdio};
+    let (log, path) = tempfile::Builder::new()
+        .prefix("update-")
+        .suffix(".log")
+        .tempfile_in(runtime::directory()?)?
+        .keep()
+        .map_err(|e| e.error)?;
+    let mut command = Command::new(env::current_exe()?);
+    command
+        .args(env::args_os().skip(1).filter(|arg| arg != "--background"))
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    // SAFETY: setsid is async-signal-safe and does not access Rust process state.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    if json {
+        println!("{}", serde_json::json!({"pid":child.id(),"log":path}));
+    } else {
+        println!(
+            "Update started (PID {}). Log: {}",
+            child.id(),
+            path.display()
+        );
+    }
+    Ok(0)
+}
+
 pub fn update(mut opts: Update, json: bool, automatic: bool) -> io::Result<i32> {
     crate::onboard::before_update()?;
+    if opts.background {
+        return background(json);
+    }
     if !automatic && opts.repo.is_none() && opts.from.is_none() {
         opts.repo = env::var("PUFFKIP_REPO").ok().filter(|s| !s.is_empty());
     }
@@ -541,10 +616,7 @@ pub fn scheduled(mode: &str) -> io::Result<i32> {
     if !crate::schedule::matches_mode(mode)? {
         return Err(invalid("scheduled updates not enabled for this mode"));
     }
-    if maintenance::busy()? {
-        println!("Skipped update while busy");
-        return Ok(0);
-    }
+
     update(
         Update {
             check: mode == "notify",

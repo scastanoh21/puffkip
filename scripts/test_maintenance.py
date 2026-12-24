@@ -33,9 +33,6 @@ def exercise(home, target, legacy):
 set -eu
 cd "$HOME"
 case "$*" in
-    'print '*|'--user show '*) if test -f armed; then echo ready > inspected; fi ;;
-esac
-case "$*" in
     *io.puffkip.sched*) exit 0 ;;
     'print '*)
         if test -f pid; then
@@ -183,44 +180,75 @@ echo '{"tag_name":"v9.0.0","draft":false,"prerelease":false}'
         cli("resume")
         job = sp.Popen([entry, "run", "--mib", "32", "--", "/bin/sh", "-c",
                         "echo started > running; n=0; while [ ! -f release ]; do "
-                        "n=$((n+1)); [ $n -le 1800 ] || exit 98; sleep .05; done; "
+                        "n=$((n+1)); [ $n -le 6000 ] || exit 98; sleep .05; done; "
                         "echo done > completed"], cwd=home, env=env)
-        waiting = None
+        queued = None
         release = home / "release"
         try:
-            for _ in range(250):
-                if (home / "running").exists():
-                    break
-                time.sleep(.05)
-            assert (home / "running").exists()
+            def wait_for(condition):
+                until = time.monotonic() + 25
+                while not condition():
+                    assert time.monotonic() < until
+                    time.sleep(.05)
+
+            wait_for(lambda: (home / "running").exists())
             before = list(trace)
-            assert "Skipped" in cli("__scheduled", "apply")
-            assert (home / "lookups").read_text().splitlines() == ["checked"]
-            assert "queue still busy" in cli(*update, "--wait-seconds", "0", ok=False)
-            assert trace == before and status() == (host, False)
-            assert entry.resolve() == original and job.poll() is None
-            (home / "armed").touch()
-            waiting = sp.Popen([entry, *update, "--wait-seconds", "12"],
-                               cwd=home, env=env, stdout=sp.PIPE, stderr=sp.PIPE, text=True)
-            deadline = time.monotonic() + 25
-            while not (home / "inspected").exists():
-                assert time.monotonic() < deadline and waiting.poll() is None
-                assert entry.resolve() == original and job.poll() is None and trace == before
-                time.sleep(.05)
-            assert entry.resolve() == original and trace == before and job.poll() is None
+            running_pid = pidfile.read_text()
+            queued = sp.Popen([entry, "run", "--mib", "24", "--", "/bin/sh", "-c",
+                               "test -f completed && echo once >> queued-result"], cwd=home, env=env)
+            def active():
+                state = json.loads(cli("status", "--json"))["result"]["Status"]
+                return sorted((j["ticket"], j["id"], j["bytes"], j["phase"])
+                              for j in state["jobs"] if j["phase"] in ("Queued", "Running"))
+
+            wait_for(lambda: len(active()) == 2)
+            tickets = active()
+            assert [x[3] for x in tickets] == ["Running", "Queued"], tickets
+            assert "signature" in cli("__scheduled", "apply", ok=False).lower()
+            assert (home / "lookups").read_text().splitlines() == ["checked", "checked"]
+            # A different handoff generation stays on the bounded idle path.
+            # A candidate failing its live probe must leave both clients attached.
+            for generation, message in [("future", "queue still busy"),
+                                        ("puffkip-live-1", "candidate rejected live state")]:
+                fake = home / "candidate"
+                fake.write_text(f"""#!/bin/sh
+case "$1" in
+    --version) echo 'puffkip 0.24.1' ;;
+    __handoff_version) echo '{generation}' ;;
+    *) exit 42 ;;
+esac
+""")
+                fake.chmod(0o700)
+                rejected = artifact(home, fake, target)
+                error = cli("update", "--from", rejected, "--wait-seconds", "0", ok=False)
+                assert message in error, error
+                assert entry.resolve() == original and active() == tickets and trace == before
+            for step, (args, expected) in enumerate([(update, False), (["rollback"], True), (update, False)]):
+                if step == 2:
+                    receipt = json.loads(cli(*args, "--background", "--json", "--wait-seconds", "0"))
+                    log = Path(receipt["log"])
+                    assert receipt["pid"] > 0 and log.stat().st_mode & 0o077 == 0
+                    wait_for(lambda: "Updated puffkip" in log.read_text() or "puffkip:" in log.read_text())
+                    output = log.read_text()
+                else:
+                    output = cli(*args, "--wait-seconds", "0")
+                assert "Live upgrade complete" in output, output
+                assert (entry.resolve() == original) == expected
+                assert trace == before and pidfile.read_text() == running_pid
+                assert status() == (host, False) and active() == tickets
+                assert queued.poll() is None and job.poll() is None
             release.touch()
-            out, err = waiting.communicate(timeout=25)
-            assert waiting.returncode == 0 and entry.resolve() != original, (out, err)
-            assert job.wait(timeout=4) == 0 and (home / "completed").exists()
-            assert status() == (host, False) and trace == before + ["stop", "start"]
+            assert job.wait(timeout=10) == 0 and (home / "completed").exists()
+            assert queued.wait(timeout=20) == 0 and (home / "queued-result").read_text() == "once\n"
+            assert not active() and status() == (host, False)
+            assert trace == before
         finally:
             release.touch(exist_ok=True)
-            if waiting is not None and waiting.poll() is None:
-                waiting.communicate(timeout=30)
-            if job.poll() is None:
-                job.wait(timeout=10)
+            for proc in (job, queued):
+                if proc is not None and proc.poll() is None:
+                    proc.wait(timeout=20)
         cli("updates", "disable", "--yes")
-        print("Managed PID guard, start failure rollback, drain preservation and bounded wait passed")
+        print("Managed PID guard, start failure rollback, drain preservation and live upgrades passed")
     finally:
         stop.set()
         thread.join(10)

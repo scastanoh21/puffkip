@@ -7,7 +7,7 @@
 const FRESH_MS: u64 = 1_500;
 const STABLE_MS: u64 = 10_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MildPressure {
     last_ms: Option<u64>,
     stable_since_ms: Option<u64>,

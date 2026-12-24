@@ -316,6 +316,7 @@ mod tests {
     use super::*;
     fn queue(dir: &Path) -> Queue {
         let mut q = Queue {
+            upgrade: None,
             strict_uncertain: false,
             turns: Default::default(),
             duplicates: Default::default(),

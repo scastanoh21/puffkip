@@ -276,6 +276,16 @@ impl State {
         }
         Ok(())
     }
+    /// Reattach to the exact durable queue during a same-process exec.
+    /// Never run crash recovery or schema migrations on this path.
+    pub(crate) fn resume(dir: &Path) -> io::Result<Self> {
+        let mut state = Self::snapshot(dir)?;
+        let conn = db::open(dir, true)?;
+        conn.execute_batch("PRAGMA synchronous=FULL;")
+            .map_err(err)?;
+        state.db = Some(conn);
+        Ok(state)
+    }
     pub fn snapshot(dir: &Path) -> io::Result<Self> {
         let c = db::open(dir, false)?;
         c.execute_batch("BEGIN").map_err(err)?;

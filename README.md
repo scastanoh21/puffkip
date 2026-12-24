@@ -23,7 +23,7 @@ Several coding agents on one laptop or server will happily start three type-chec
 
 ## Quickstart
 
-Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.23.2. Check the installed version before using features described here.
+Install the latest public release for Apple Silicon, Linux amd64 or Linux arm64. No Rust toolchain is needed. This branch targets 0.24.0. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -155,7 +155,7 @@ Queue status and host vitals refresh every second. The local process scan runs e
 
 ## Upgrades and removal
 
-Use `puffkip update --check`, then `puffkip update`. The updater waits for an idle queue, preserves drain state and restarts only its own user service. Optional daily checks and unattended upgrades require explicit opt-in with `puffkip updates enable`. `puffkip rollback` restores the previous verified binary without rewinding history. Moving from a JSON-era release (before 0.9) or back to one needs the [stopped SQLite procedure](docs/OPERATIONS.md#sqlite-storage-and-downgrade). Coming from Esclusa, follow the [transition guide](docs/OPERATIONS.md#transition-from-esclusa) first. Puffkip refuses to start a second queue beside legacy state.
+Use `puffkip update --check`, then `puffkip update`. Use `puffkip update --background` to return immediately with a private log path. From 0.24.0, compatible daemons can upgrade in place while jobs run and wait. The first upgrade from an older daemon still needs an idle queue. Optional daily checks and unattended upgrades require explicit opt-in with `puffkip updates enable`. `puffkip rollback` restores the previous verified binary without rewinding history. Moving from a JSON-era release (before 0.9) or back to one needs the [stopped SQLite procedure](docs/OPERATIONS.md#sqlite-storage-and-downgrade). Coming from Esclusa, follow the [transition guide](docs/OPERATIONS.md#transition-from-esclusa) first. Puffkip refuses to start a second queue beside legacy state.
 
 `puffkip uninstall` previews removal of managed files and keeps the state directory. See [upgrade and rollback](docs/OPERATIONS.md#upgrade-and-rollback) and [uninstall](docs/OPERATIONS.md#uninstall).
 

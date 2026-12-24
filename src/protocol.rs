@@ -92,6 +92,11 @@ pub enum Request {
         expected: bool,
         draining: bool,
     },
+    /// Replace the scheduler image in place, only from an activated managed link.
+    Handoff {
+        host: String,
+        target: String,
+    },
     Drain,
     Resume,
     /// Negotiate the typed contract. Send [`Hello::request`] and decode the

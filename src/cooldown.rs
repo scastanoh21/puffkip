@@ -13,7 +13,7 @@ const COOLDOWN_MS: u64 = 30_000;
 const MAX_KEYS: usize = 128;
 const MAX_REAL_EXIT_CODE: i32 = 124;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 enum Reason {
     RepeatedFailure,
     ScopeOom,
@@ -28,7 +28,7 @@ impl Reason {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 struct Entry {
     key: [u8; 32],
     last_failure_ms: Option<u64>,
@@ -37,7 +37,7 @@ struct Entry {
 }
 
 /// Bounded in-memory tracker for repeated failures and verified scope OOMs.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub(crate) struct Loops {
     entries: Vec<Entry>,
 }

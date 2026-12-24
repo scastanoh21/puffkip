@@ -58,17 +58,20 @@ struct Pending {
     roots: Vec<Identity>,
     handle: JoinHandle<Option<observation::Scan>>,
 }
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Protection {
     pub(crate) mode: Mode,
+    #[serde(skip)]
     pub(crate) path: PathBuf,
     guard: Guard,
     loops: Loops,
+    #[serde(skip)]
     pending: Option<Pending>,
     next: u64,
     tracked: Vec<Identity>,
     outside: Vec<(Identity, u64, bool)>,
     recent: Vec<(Identity, u64)>,
+    #[serde(skip)]
     evidence: Option<&'static str>,
     last_key: Option<Key>,
 }

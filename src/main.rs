@@ -271,11 +271,26 @@ enum Action {
         margin_mib: u64,
         #[arg(long, default_value_t = 1024)]
         swap_floor_mib: u64,
+        #[arg(long, hide = true)]
+        handoff_fd: Option<i32>,
+        #[arg(long, hide = true, requires = "handoff_fd")]
+        handoff_recovery: bool,
+        #[arg(
+            long,
+            hide = true,
+            requires = "handoff_fd",
+            conflicts_with = "handoff_recovery"
+        )]
+        handoff_check: bool,
     },
     #[command(flatten)]
     Client(ClientCommand),
 }
 fn run() -> io::Result<i32> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__handoff_version")) {
+        println!("{}", daemon::HANDOFF_VERSION);
+        return Ok(0);
+    }
     if let Some(result) = puffkip::shims::dispatch() {
         return result;
     }
@@ -480,6 +495,9 @@ fn run() -> io::Result<i32> {
             options,
             margin_mib,
             swap_floor_mib,
+            handoff_fd,
+            handoff_recovery,
+            handoff_check,
         } => {
             // A daemon must be able to inspect the user's legacy service locations.
             if std::env::var_os("HOME").is_none() {
@@ -492,6 +510,16 @@ fn run() -> io::Result<i32> {
                     .ok_or_else(|| io::Error::other("invalid MiB"))
             };
             let dir = runtime::directory()?;
+            if let Some(fd) = handoff_fd {
+                daemon::resume(
+                    &dir,
+                    fd,
+                    handoff_recovery,
+                    handoff_check,
+                    <Monitor as Sampler>::new(bytes(swap_floor_mib)?),
+                )?;
+                return Ok(0);
+            }
             daemon::serve_options(
                 &dir,
                 <Monitor as Sampler>::new(bytes(swap_floor_mib)?),

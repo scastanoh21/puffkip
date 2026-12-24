@@ -35,7 +35,7 @@ pub(crate) struct Tracker {
     at: Option<Instant>,
     values: BTreeMap<u64, Usage>,
     // Timeline telemetry only. Never feed these maxima into admission or learning.
-    peaks: BTreeMap<u64, u64>,
+    pub(crate) peaks: BTreeMap<u64, u64>,
     prev_private: BTreeMap<u64, u64>,
     worker: Option<JoinHandle<Scan>>,
     prev_roots: Vec<(u64, Identity)>,

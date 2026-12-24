@@ -41,7 +41,7 @@ python3 -B scripts/formula.py "$ARCHIVE" "$OUTPUT_DIR/puffkip.rb"
 
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.23.2. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.24.0. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -375,7 +375,13 @@ Never resubmit work under a fresh ID to bypass a queue or an uncertain reservati
 
 ## Upgrade and rollback
 
-For a managed user service, `puffkip update --wait-seconds 3600` waits up to an hour for running and queued jobs to finish. If time runs out, the service stays on the current version. The scheduled updater skips a busy queue. A daemon started by a separate system unit requires maintenance through its own service manager after the queue is idle.
+### Live updates from 0.24.0
+
+Use `puffkip update --background` to detach the download and installation. The command returns a PID and a private log path in the state directory. Follow that log to see completion or refusal. With `--json` the receipt contains `pid` and `log`. The ordinary foreground command waits for the result. Neither starts a second scheduler.
+
+With jobs running or queued, compatible versions replace the daemon executable inside the existing process. Clients keep their connections and the listener queues new arrivals during a brief pause. The scheduler lock, ticket order, reservations, settings and drain state survive. A trial process checks the transfer before the switch. It cannot grant work. A failed trial keeps the old loop. If initialization fails after exec, the previous executable gets one attempt to restore the same connections. A lost process, reboot or incompatible database still requires normal crash recovery. The first upgrade **from** 0.23.x uses the idle procedure.
+
+The updater also recognizes the system-level Linux unit `puffkip.service` when its main PID matches the authenticated daemon and it starts the stable user link directly. Only a compatible live swap is permitted for that unit. The updater never stops or starts it. Other external supervisors require separate maintenance.
 
 **Before returning to 0.23.2 or earlier**, remove any managed Pi and OMP extensions with `puffkip integrations disable pi --hooks --yes` and `puffkip integrations disable omp --hooks --yes`. Earlier binaries reject these manifest entries.
 
@@ -411,7 +417,7 @@ PUFFKIP_REPO="$repo" puffkip update
 
 The embedded verifier checks the platform, exact SHA-256 sidecar, [release signature](#release-signatures), archive member and executable version before service operations. Explicit archives and workflow runs may replace a same-version development build if its bytes differ. Identical binaries are skipped. A manual `puffkip update` accepts a checksum-only archive because you chose the source. A signature that is present and fails stops it. Set `PUFFKIP_REQUIRE_SIGNATURE=1` to hold a manual update to the same standard as a scheduled one. Only install artifacts you trust.
 
-Run the active user installation at `~/.local/bin/puffkip`. For a managed daemon the updater compares the exact service definition, manager PID, authenticated socket peer, process identity and executable. It waits up to 45 seconds for running and queued jobs by default. Choose 0 to fail immediately when busy or up to 600 seconds. The limit covers job waiting. Downloads, verification and service operations take additional time. No job is cancelled. Uncertain work, a changed host or an external daemon blocks automatic maintenance. For a foreground or independently supervised daemon, drain and stop it yourself before updating.
+Run the active user installation at `~/.local/bin/puffkip`. For a managed daemon the updater compares the exact service definition, manager PID, authenticated socket peer, process identity and executable. For an incompatible release it waits up to 45 seconds for running and queued jobs by default. Choose 0 to fail immediately when busy or up to 600 seconds. The limit covers job waiting. Downloads, verification and service operations take additional time. No job is cancelled. Uncertain work, a changed host or an unrecognized external daemon blocks automatic maintenance. For a foreground or independently supervised daemon, drain and stop it yourself before updating.
 
 Once idle, the daemon checks the original drain state and queue together and persists a closed gate. The updater stops only that user service, locks the stopped state, switches the stable link, refreshes owned resources and starts the service. It verifies the new process and original host before restoring admission. A drained queue stays drained. An installation that was offline stays offline.
 
@@ -431,7 +437,7 @@ puffkip updates enable --mode apply --yes
 puffkip updates disable --yes
 ```
 
-Notify checks the public release metadata and stores a local version notice for `puffkip doctor` in `~/.puffkip/update-notice.json`. Apply also permits automatic installation of newer public releases. Both skip busy queues. Automatic apply checks again before maintenance.
+Notify checks the public release metadata and stores a local version notice for `puffkip doctor` in `~/.puffkip/update-notice.json`. Apply also permits automatic installation of newer public releases. Both can check while busy. Apply uses the live path for compatible releases and defers incompatible changes until an idle run. It checks the schedule again before maintenance.
 
 **Apply installs signed releases only.** A timer has no operator to judge a download, so a scheduled apply requires a verified [release signature](#release-signatures): a minisign signature against the pinned key, or build provenance through `gh`. It ignores `PUFFKIP_REPO`, `PUFFKIP_MINISIGN_PUBKEY` and `PUFFKIP_REQUIRE_SIGNATURE` from the environment. When no key is pinned it reads one minisign public key from `~/.puffkip/release.pub`, which must be a regular file you own that others cannot write. If neither verifier can work on the host it stops before downloading. If the release is unsigned or the check fails, nothing from the archive is executed or installed, the run exits non-zero with `unattended apply refused. Cryptographic signature verification is required`, and the version notice stays so `puffkip doctor` still reports the release. Review it and run `puffkip update` yourself.
 

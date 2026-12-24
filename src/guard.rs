@@ -22,7 +22,7 @@ const EXTERNAL_MAX_GAP_MS: u64 = 4_000;
 ///
 /// Process identity is kept private and is never exposed through the API or
 /// included in the reported reason.
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Guard {
     external_closed: bool,
     external_last_ms: Option<u64>,

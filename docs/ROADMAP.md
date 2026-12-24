@@ -16,7 +16,13 @@
 | R66 | [0.23.1](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.1) | Idle start, stable hook path and named Codex hook |
 | R68 | [0.23.2](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.2) | Repository-wide learning, bounded Vitest and neutral red runs |
 
-## R69 · Pi and Oh My Pi hooks (unreleased)
+## R70 · Live upgrades (0.24.0 candidate)
+
+The CLI stages a verified release while the daemon continues to schedule. A compatible busy daemon re-execs between turns with the same listener, lock and active client sockets. The trial process checks the anonymous transfer file, socket inventory, host and tickets. The scheduler only resumes normal admission after a successful restore. Incompatible versions retain the idle-only path. The previous executable is the recovery target for a failed restore.
+
+Local verification on Apple Silicon, 2026-12-23. Formatting, strict Clippy, 870 library tests, update discovery, hooks, setup and onboarding passed. The maintenance fixture ran a native daemon under a simulated service manager in a private home. Two distinct images of the candidate (one re-signed locally for the test) performed an update, rollback and detached update with one running and one queued command. Host, PID, tickets, IDs, byte reservations and phases matched throughout. Both clients completed and the waiter ran once. An incompatible generation, failed live probe and missing unattended signature left the queue intact. The Linux unit matcher was tested with synthetic input. Native Linux verification remains with CI.
+
+## R69 · Pi and Oh My Pi hooks (0.24.0 candidate)
 
 Both agents share the shell decision protocol. The managed extensions update Bash calls through the respective client APIs. OMP is available only for hooks. Hook installation remains opt-in.
 

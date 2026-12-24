@@ -5,7 +5,7 @@ use crate::{
     rotation::{self, Candidate},
 };
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct Turns {
     pub(super) arrived: BTreeMap<u64, u64>,
     recent: Vec<Option<String>>,

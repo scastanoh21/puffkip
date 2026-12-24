@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 from package import ROOT, pack
 
 BINARY = ROOT / "target/debug/puffkip"
-CURRENT = "0.23.2"
+CURRENT = "0.24.0"
 NEWER = "{}.{}.{}".format(*CURRENT.split(".")[:2], int(CURRENT.split(".")[2]) + 1)
 API = "https://api.github.com/repos/scastanoh21/puffkip/releases/latest"
 DOWNLOAD = "https://github.com/scastanoh21/puffkip/releases/download"
@@ -298,9 +298,9 @@ def check_json(result):
 def test_check(fixture):
     before_home = snapshot(fixture.home)
     before_tmp = snapshot(fixture.tmp)
-    fixture.set_release("v0.24.0")
+    fixture.set_release("v" + NEWER)
     result = fixture.cli("update", "--check", "--json", ok=True)
-    assert check_json(result) == {"current": CURRENT, "latest": "0.24.0", "available": True}
+    assert check_json(result) == {"current": CURRENT, "latest": NEWER, "available": True}
     calls = fixture.calls()
     assert len(calls) == 1 and API in calls[0], calls
     fixture.assert_untouched(before_home, before_tmp)

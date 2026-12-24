@@ -18,6 +18,8 @@ use std::{
 };
 
 mod admission;
+pub(crate) mod handoff;
+pub use handoff::{HANDOFF_VERSION, resume};
 mod fair;
 mod settings;
 /// How long an accepted peer may take to send its first request.
@@ -30,6 +32,7 @@ struct Peer {
     frame: ipc::Incoming,
 }
 struct Queue {
+    upgrade: Option<(UnixStream, String)>,
     incoming: Vec<Peer>,
     frames: BTreeMap<usize, ipc::Incoming>,
     strict_uncertain: bool,
@@ -197,6 +200,14 @@ impl Queue {
             .capacity(capacity, self.margin, self.config.max_active);
         let jobs = &self.state.jobs;
         let reply = match request {
+            Request::Handoff {host, target} => {
+                if host != self.state.host || self.upgrade.is_some() || target.is_empty() {
+                    Reply::Error("invalid handoff or handoff already pending".into())
+                } else {
+                    self.upgrade = Some((socket,target));
+                    return Ok(());
+                }
+            }
             Request::Settings(command) => match self.settings(command) {
                 Ok(s) => Reply::Read(serde_json::to_value(s)?),
                 Err(e) => Reply::Error(e.to_string()),
@@ -1163,7 +1174,7 @@ fn serve_inner(
     stop: &AtomicBool,
     load: impl FnOnce() -> io::Result<crate::adaptive::Config>,
 ) -> io::Result<()> {
-    let _lock = runtime::prepare(dir)?;
+    let lock = runtime::prepare(dir)?;
     let config = load()?;
     config.validate()?;
 
@@ -1175,6 +1186,7 @@ fn serve_inner(
     }
     let state = State::open(dir)?;
     let mut queue = Queue {
+        upgrade: None,
         strict_uncertain: std::env::var("PUFFKIP_STRICT_UNCERTAIN").as_deref() == Ok("1"),
         turns: Default::default(),
         duplicates: Default::default(),
@@ -1211,7 +1223,19 @@ fn serve_inner(
     // readiness must imply SQLite migration and recovery have completed.
     let listener = UnixListener::bind(dir.join("socket"))?;
     listener.set_nonblocking(true)?;
-    let mut last = 0;
+    run_loop(queue, listener, lock, monitor, metrics, stop)
+}
+
+fn run_loop(
+    mut queue: Queue,
+    listener: UnixListener,
+    lock: std::fs::File,
+    mut monitor: impl Sampler,
+    mut metrics: crate::metrics::Meter,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let start = queue.start;
+    let mut last = queue.now();
     while !stop.load(Ordering::Acquire) {
         let now = start.elapsed().as_millis() as u64;
         if now - last >= 500 {
@@ -1262,6 +1286,15 @@ fn serve_inner(
         }
         queue.advance()?;
         queue.accept(&listener)?;
+        if let Some((mut socket, target)) = queue.upgrade.take() {
+            // Only switch between complete event-loop turns, never in the middle of a grant.
+            let error = handoff::replace(&queue, &listener, &lock, &socket, &target);
+            respond(
+                &mut socket,
+                &queue.state.host,
+                Reply::Error(error.to_string()),
+            );
+        }
         thread::sleep(Duration::from_millis(if queue.streams.is_empty() {
             40
         } else {
@@ -1275,6 +1308,7 @@ mod tests {
     use super::*;
     fn queue(state: State) -> Queue {
         Queue {
+            upgrade: None,
             strict_uncertain: false,
             turns: Default::default(),
             duplicates: Default::default(),

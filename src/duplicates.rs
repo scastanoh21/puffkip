@@ -11,13 +11,14 @@ const MAX_ENTRIES: usize = 160;
 const TTL_MS: u64 = 300_000;
 const DOMAIN: &[u8] = b"puffkip.duplicates.v1\0";
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Entry {
     ticket: u64,
     at: u64,
     digest: [u8; 32],
 }
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Index {
     entries: Vec<Entry>,
 }

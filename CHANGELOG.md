@@ -4,6 +4,12 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
+## 0.24.0 · candidate
+
+* `puffkip update --background` detaches the updater and returns a private log path. The scheduler keeps admitting work during download and verification.
+* Compatible busy daemons transfer the queue in place on update and rollback. Existing runners and waiters retain their connections, tickets and reservations. A candidate checks the handoff before taking over. The first upgrade from 0.23.x still requires an idle queue.
+* The daily updater can check while busy. Automatic installation still requires a verified signature or provenance attestation.
+
 * `puffkip integrations enable all --hooks --yes` now includes detected Pi and Oh My Pi clients. Their Bash tools queue recognized builds without a launcher or PATH changes. Rollback checks protect both extensions.
 
 ## 0.23.2 · 2026-12-23

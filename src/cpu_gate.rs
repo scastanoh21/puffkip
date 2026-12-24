@@ -13,7 +13,7 @@ const RECOVERY_MS: u64 = 3_000;
 ///
 /// Thresholds are whole percentages such as `85` and `65`, but values already
 /// expressed in basis points (`8_500` and `6_500`) are accepted as well.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Gate {
     open: bool,
     initialized: bool,
