@@ -387,7 +387,12 @@ impl State {
     }
     pub(crate) fn record_external(&self, build: &crate::observation::Outside) {
         if let Ok(c) = self.conn()
-            && crate::external::record(c, build.agent, &build.profile, build.rss).is_err()
+            && (if build.small {
+                crate::external::record_small(c, build.agent)
+            } else {
+                crate::external::record(c, build.agent, &build.profile, build.rss)
+            })
+            .is_err()
         {
             eprintln!("puffkip: external history unavailable");
         }

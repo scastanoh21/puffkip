@@ -42,13 +42,88 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+// Keep the original incident ledger readable by previous binaries. Small
+// observations never consume its retention budget or inflate trend's EXT.
+pub(crate) fn record_small(c: &Connection, name: &str) -> io::Result<()> {
+    c.execute_batch(TABLE).map_err(err)?;
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS small_vitest(
+        seq INTEGER PRIMARY KEY, created INTEGER NOT NULL, agent TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS trim_small_vitest AFTER INSERT ON small_vitest
+        BEGIN DELETE FROM small_vitest WHERE seq <= NEW.seq - 4096; END;",
+    )
+    .map_err(err)?;
+    c.execute(
+        "INSERT INTO small_vitest(created,agent) VALUES(?1,?2)",
+        params![unix_now(), agent(name)],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Counts {
+    started: u64,
+    external: u64,
+    small: u64,
+}
+type Groups = BTreeMap<(&'static str, &'static str), Counts>;
+
+fn coverage(c: &Connection, since: i64, mut groups: Groups) -> Value {
+    // Aggregate first. Neither argv nor attribution metadata belongs in the report.
+    let started = (|| -> rusqlite::Result<()> {
+        let mut stmt = c.prepare(
+            "SELECT CASE WHEN json_valid(j.attribution) THEN
+            json_extract(j.attribution,'$.origin.agent.value') END AS owner,
+            j.work, count(*) FROM jobs j JOIN timeline t USING(ticket)
+            WHERE t.started_ms>=?1 GROUP BY owner,j.work",
+        )?;
+        let mut rows = stmt.query([since.saturating_mul(1000)])?;
+        while let Some(row) = rows.next()? {
+            let owner = agent(text(row.get_ref(0)?));
+            let tool = match text(row.get_ref(1)?) {
+                "typecheck" => "tsc",
+                "cargo-cold" | "cargo-incremental" => "cargo",
+                "test" => "test",
+                "lint" => "lint",
+                v => profile(v),
+            };
+            groups.entry((owner, tool)).or_default().started += row.get::<_, u64>(2)?;
+        }
+        Ok(())
+    })();
+    let small = (|| -> rusqlite::Result<()> {
+        if !c.table_exists(None, "small_vitest")? {
+            return Ok(());
+        }
+        let mut stmt =
+            c.prepare("SELECT agent,count(*) FROM small_vitest WHERE created>=?1 GROUP BY agent")?;
+        let mut rows = stmt.query([since])?;
+        while let Some(row) = rows.next()? {
+            let owner = agent(text(row.get_ref(0)?));
+            groups.entry((owner, "vitest")).or_default().small += row.get::<_, u64>(1)?;
+        }
+        Ok(())
+    })();
+    let mut rows = Vec::new();
+    for ((owner, tool), g) in groups {
+        let total = g.started + g.external;
+        let pct = (started.is_ok() && total > 0).then(|| (g.started * 100 + total / 2) / total);
+        rows.push(
+            json!({"agent":owner,"tool":tool,"started":started.is_ok().then_some(g.started),
+            "external":g.external,"small":small.is_ok().then_some(g.small),"observed_percent":pct}),
+        );
+    }
+    json!(rows)
+}
+
 fn shell() -> Value {
     let by_agent: Map<String, Value> = crate::origin::AGENTS
         .into_iter()
         .chain(["unknown"])
         .map(|name| (name.to_owned(), Value::from(0u64)))
         .collect();
-    json!({"count": 0, "available": false, "by_agent": by_agent, "latest": [],
+    json!({"coverage": [], "count": 0, "available": false, "by_agent": by_agent, "latest": [],
         "recommendations": [UNAVAILABLE]})
 }
 
@@ -95,10 +170,12 @@ pub(crate) fn report(c: &Connection, hours: u64) -> Value {
     let mut value = shell();
     let span = i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX);
     let since = unix_now().saturating_sub(span);
+    let mut groups = Groups::new();
     let query = "SELECT created,agent,profile,rss_bytes FROM external_incidents \
                  WHERE typeof(created)='integer' AND created>=?1 \
                  ORDER BY created DESC, rowid DESC LIMIT ?2";
     let Ok(mut statement) = c.prepare(query) else {
+        value["coverage"] = coverage(c, since, groups);
         return value;
     };
     let rows = statement.query_map(params![since, MAX_ROWS as i64], |row| {
@@ -123,6 +200,7 @@ pub(crate) fn report(c: &Connection, hours: u64) -> Value {
         let Ok((created, who, what, rss)) = row else {
             continue;
         };
+        groups.entry((who, what)).or_default().external += 1;
         count += 1;
         *counts.entry(who).or_default() += 1;
         max_rss = max_rss.max(rss.unwrap_or(0));
@@ -146,6 +224,7 @@ pub(crate) fn report(c: &Connection, hours: u64) -> Value {
             recommendations.push("External builds used substantial memory; leave headroom and avoid concurrent builds.");
         }
     }
+    value["coverage"] = coverage(c, since, groups);
     value["available"] = Value::Bool(true);
     value["count"] = Value::from(count);
     value["by_agent"] = Value::Object(
@@ -296,5 +375,29 @@ mod tests {
         assert_eq!(report(&c, 3)["count"], 3);
         assert_eq!(report(&c, 3)["by_agent"]["codex"], 1);
         assert_eq!(report(&c, 1)["latest"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn counts_only_starts_and_excludes_small_runs_from_coverage() {
+        let c = open();
+        c.execute_batch(
+            r#"CREATE TABLE jobs(ticket,work,attribution);
+            CREATE TABLE timeline(ticket,started_ms);
+            INSERT INTO jobs VALUES(1,'vitest','{"origin":{"agent":{"value":"claude"}}}'),
+               (2,'vitest','{"origin":{"agent":{"value":"claude"}}}'),(3,'secret','bad');
+            INSERT INTO timeline VALUES(1,unixepoch()*1000),(2,NULL),(3,unixepoch()*1000);"#,
+        )
+        .unwrap();
+        record_small(&c, "claude").unwrap();
+        assert_eq!(report(&c, 1)["count"], 0);
+        record(&c, "claude", "vitest", None).unwrap();
+        let v = report(&c, 1);
+        let first = &v["coverage"][0];
+        assert_eq!(v["count"], 1);
+        assert_eq!(first["small"], 1);
+        assert_eq!(first["started"], 1);
+        assert_eq!(first["external"], 1);
+        assert_eq!(first["observed_percent"], 50);
+        assert!(!v.to_string().contains("secret"));
     }
 }

@@ -546,6 +546,7 @@ fn small_forbidden(arg: &OsString) -> bool {
         "--project",
         "--recursive",
         "--filter",
+        "--filter-prod",
         "--parallel",
         "--standalone",
     ];
@@ -556,9 +557,10 @@ fn small_forbidden(arg: &OsString) -> bool {
 }
 
 fn small_vitest_args(args: &[OsString]) -> bool {
-    named_test_files(args).is_some_and(|files| {
-        (1..=2).contains(&files.len()) && files.iter().all(|arg| is_small_test_file(arg))
-    })
+    args.iter().all(known_vitest_option)
+        && named_test_files(args).is_some_and(|files| {
+            (1..=2).contains(&files.len()) && files.iter().all(|arg| is_small_test_file(arg))
+        })
 }
 
 /// Positional file filters of a Vitest call, or `None` when it is unclear.
@@ -2104,6 +2106,12 @@ mod tests {
             ("vitest", &["run", "a.test.ts", "b.test.ts", "c.test.ts"]),
             ("vitest", &["run", "a.ts"]),
             ("vitest", &["run", "a.test.json"]),
+            ("vitest", &["run", "--", "a.test.ts"]),
+            ("vitest", &["run", "--unclear", "a.test.ts"]),
+            (
+                "pnpm",
+                &["--filter-prod", "app", "exec", "vitest", "run", "a.test.ts"],
+            ),
             ("vitest", &["run", "*.test.ts"]),
             ("vitest", &["run", "a?.test.ts"]),
             ("vitest", &["run", "a[1].test.ts"]),

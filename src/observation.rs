@@ -31,6 +31,8 @@ struct BuildMatch {
 }
 
 struct Process {
+    small: bool,
+    script: bool,
     session: Option<String>,
     declared: Option<&'static str>,
     orca: bool,
@@ -1257,6 +1259,31 @@ fn observed_session(data: &[u8], salt: &[u8; 32], agent: &str) -> Option<String>
     Some(format!("S-{}", session.value?.get(..12)?))
 }
 
+// A Node process running the package manager has already lost argv[0]
+// of the original shell command. Restore only known launcher spellings.
+fn small_invocation(argv: &[OsString]) -> bool {
+    let Some((tool, args)) = argv.split_first() else {
+        return false;
+    };
+    if adapters::small(base(tool), args) {
+        return true;
+    }
+    if !matches!(base(tool), "node" | "nodejs") {
+        return false;
+    }
+    let Some((entry, rest)) = parse_node_args(args).and_then(|p| p.entry) else {
+        return false;
+    };
+    let launcher = match node_cli(entry) {
+        Some(NodeCli::Pnpm) => "pnpm",
+        Some(NodeCli::Npm) => "npm",
+        Some(NodeCli::Npx) => "npx",
+        Some(NodeCli::Yarn) => "yarn",
+        _ => return false,
+    };
+    adapters::small(launcher, rest)
+}
+
 fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[u8]>) -> Process {
     let agent = agent_name(argv);
     let build = build_profile(argv);
@@ -1307,7 +1334,18 @@ fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[
             }
         }
     }
+    let small = build.is_some_and(|b| b.profile == Profile::Vitest) && small_invocation(argv);
+    let script = argv.first().is_some_and(|arg| {
+        matches!(
+            base(arg),
+            "bash" | "sh" | "zsh" | "fish" | "dash" | "python" | "python3"
+        )
+    }) && argv
+        .get(1)
+        .is_some_and(|arg| !arg.as_bytes().starts_with(b"-") && !arg.is_empty());
     Process {
+        small,
+        script,
         session: None,
         declared: if conflict { None } else { declared },
         orca,
@@ -1383,6 +1421,7 @@ pub(crate) fn scan() -> Option<Scan> {
 }
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct Outside {
+    pub small: bool,
     pub id: Identity,
     pub agent: &'static str,
     pub profile: String,
@@ -1566,6 +1605,9 @@ fn analyze(
     let rows: BTreeMap<_, _> = rows.into_iter().map(|p| (p.id.pid, p)).collect();
     let mut agents = Vec::new();
     let mut builds = BTreeMap::new();
+    let mut small = BTreeMap::new();
+    let mut scripted = BTreeSet::new();
+    let mut changed_path = BTreeSet::new();
     let mut uncertain = 0usize;
     let mut lost = BTreeSet::new();
     let mut tree_gaps: BTreeMap<(u32, &'static str), (bool, bool)> = BTreeMap::new();
@@ -1582,6 +1624,7 @@ fn analyze(
         }
         let mut current = p;
         let mut top = p;
+        let mut via_script = false;
         let mut owner = "unknown";
         let mut agent_pid = None;
         for depth in 0..64 {
@@ -1595,6 +1638,7 @@ fn analyze(
             }) {
                 continue 'row;
             }
+            via_script |= current.script && agent_pid.is_none();
             if current.build.is_some() {
                 top = current;
             }
@@ -1635,6 +1679,27 @@ fn analyze(
             }
         }
         if let Some(profile) = p.build {
+            // Only the outermost recognized command can qualify a tree. A
+            // small child of a suite or a filtered workspace cannot hide it.
+            if top.small && p.small {
+                small.entry(top.id.pid).or_insert(if owner == "unknown" {
+                    top.declared.unwrap_or(owner)
+                } else {
+                    owner
+                });
+                continue;
+            }
+            if via_script {
+                scripted.insert(top.id.pid);
+            }
+            if let Some(agent) = agent_pid.and_then(|pid| rows.get(&pid))
+                && p.tools.iter().any(|(tool, state)| {
+                    matches!(*state, "missing" | "broken")
+                        && agent.tools.contains(&(*tool, "covered"))
+                })
+            {
+                changed_path.insert(top.id.pid);
+            }
             if let Some(pid) = agent_pid
                 && matches!(p.path, "missing" | "broken")
             {
@@ -1673,6 +1738,7 @@ fn analyze(
         trees.retain(|pid, _| tree_gaps.get(&(*pid, *agent)) == Some(&(false, false)));
     }
     escaped.retain(|_, trees| !trees.is_empty());
+    small.retain(|pid, _| !builds.contains_key(pid));
     partial |= builds.len() > 64 || agents.len() > 64;
     let count = if partial && builds.is_empty() {
         "unknown".to_owned()
@@ -1773,17 +1839,33 @@ fn analyze(
             ));
         }
     }
+    out.push(format!("policy_small_vitest={}", small.len()));
+    if !scripted.is_empty() {
+        out.push(format!("external_script_trees={} action=Wrap the heavy command inside the script with puffkip run.",scripted.len()));
+    }
+    if !changed_path.is_empty() {
+        out.push(format!("external_path_changes={} action=Check shim order after runtime selection in child PATH.",changed_path.len()));
+    }
     let outside = builds
         .iter()
         .take(64)
         .filter_map(|(pid, (profile, agent, rss))| {
             Some(Outside {
+                small: false,
                 id: rows.get(pid)?.id.clone(),
                 agent,
                 profile: format!("{profile:?}").to_lowercase(),
                 rss: *rss,
             })
         })
+        .chain(small.iter().map(|(pid, agent)| Outside {
+            small: true,
+            id: rows[pid].id.clone(),
+            agent,
+            profile: "vitest".into(),
+            rss: None,
+        }))
+        .take(64)
         .collect();
     if !builds.is_empty() {
         out.push("external_action=Check child PATH and start new agents with puffkip agent or puffkip herdr run. Let existing work finish.".into());
@@ -2150,6 +2232,8 @@ mod tests {
     #[test]
     fn managed_roots_wrapper_and_reused_parent_do_not_inflate_external_count() {
         let row = |pid, parent, started| Process {
+            small: false,
+            script: false,
             session: None,
             declared: None,
             orca: false,
@@ -2412,6 +2496,8 @@ mod tests {
         build: Option<BuildMatch>,
     ) -> Process {
         Process {
+            small: false,
+            script: false,
             session: None,
             declared: None,
             orca: false,
@@ -2844,5 +2930,86 @@ mod tests {
         assert!(lines.contains(
             &"coverage_summary=agents=0 covered=0 missing=0 broken=0 unknown=0 direct_node=0 runtime_wrapper=0 unattributed=0 gap_lines=1".to_owned()
         ));
+    }
+
+    fn observed(pid: u32, parent: u32, argv: &[&str]) -> Process {
+        let id = synthetic_row(pid, parent, pid as u64, None, "unknown", "no", None).id;
+        process(
+            id,
+            &argv.iter().map(OsString::from).collect::<Vec<_>>(),
+            Some(123),
+            None,
+        )
+    }
+
+    #[test]
+    fn small_vitest_is_separate_and_never_masks_a_heavy_build() {
+        let small = || observed(3, 1, &["pnpm", "exec", "vitest", "run", "one.test.ts"]);
+        let child = || {
+            observed(
+                4,
+                3,
+                &[
+                    "node",
+                    "node_modules/vitest/vitest.mjs",
+                    "run",
+                    "one.test.ts",
+                ],
+            )
+        };
+        let corepack = observed(
+            3,
+            1,
+            &[
+                "node",
+                "corepack/dist/pnpm.js",
+                "exec",
+                "vitest",
+                "run",
+                "one.test.ts",
+            ],
+        );
+        assert!(corepack.small);
+        let (lines, builds) = analyze(vec![small(), child()], &[], false);
+        assert_eq!(builds.len(), 1);
+        assert!(builds[0].small);
+        assert!(lines.contains(&"external_builds=0".into()));
+        assert!(lines.contains(&"policy_small_vitest=1".into()));
+        assert!(
+            analyze(vec![small(), child()], &[small().id], false)
+                .1
+                .is_empty()
+        );
+        for rows in [
+            vec![small(), observed(4, 3, &["tsc", "--noEmit"])],
+            vec![observed(3, 1, &["vitest", "run"]), child()],
+            vec![observed(
+                3,
+                1,
+                &["vitest", "run", "--coverage", "one.test.ts"],
+            )],
+            vec![observed(
+                3,
+                1,
+                &["vitest", "run", "a.test.ts", "b.test.ts", "c.test.ts"],
+            )],
+        ] {
+            let builds = analyze(rows, &[], false).1;
+            assert_eq!(builds.len(), 1);
+            assert!(!builds[0].small);
+        }
+    }
+
+    #[test]
+    fn reports_script_and_changed_tool_order_without_paths() {
+        let mut agent = synthetic_row(2, 1, 2, Some("codex"), "covered", "no", None);
+        agent.tools.push(("pnpm", "covered"));
+        let script = observed(3, 2, &["bash", "private-script.sh"]);
+        let mut child = observed(4, 3, &["pnpm", "typecheck"]);
+        child.tools.push(("pnpm", "missing"));
+        let lines = analyze(vec![agent, script, child], &[], false).0.join(" ");
+        assert!(lines.contains("external_script_trees=1"));
+        assert!(lines.contains("external_path_changes=1"));
+        assert!(!lines.contains("private-script"));
     }
 }

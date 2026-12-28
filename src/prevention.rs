@@ -69,8 +69,11 @@ pub(crate) struct Protection {
     pending: Option<Pending>,
     next: u64,
     tracked: Vec<Identity>,
-    outside: Vec<(Identity, u64, bool)>,
-    recent: Vec<(Identity, u64)>,
+    // Preserve the original live handoff fields and tuple shapes in both directions.
+    #[serde(flatten)]
+    external: Confirmations,
+    #[serde(default)]
+    small: Confirmations,
     #[serde(skip)]
     evidence: Option<&'static str>,
     last_key: Option<Key>,
@@ -218,6 +221,23 @@ impl Protection {
         }
         self.guard.external(now, sample);
     }
+
+    fn confirmed(
+        &mut self,
+        now: u64,
+        rows: &[observation::Outside],
+        mut record: impl FnMut(&observation::Outside),
+    ) {
+        self.external.sample(now, rows, false, &mut record);
+        self.small.sample(now, rows, true, record);
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Confirmations {
+    outside: Vec<(Identity, u64, bool)>,
+    recent: Vec<(Identity, u64)>,
+}
+impl Confirmations {
     // Recently recorded identities survive brief scan gaps so intermittent
     // scans do not record one process twice. Entries are keyed by full process
     // identity, bounded in memory, and never exposed or persisted.
@@ -249,15 +269,16 @@ impl Protection {
     }
     // Per-root confirmation prevents repeated samples from inflating history.
     // Identities remain in memory. An unavailable scan never proves departure.
-    fn confirmed(
+    fn sample(
         &mut self,
         now: u64,
         rows: &[observation::Outside],
+        small: bool,
         mut record: impl FnMut(&observation::Outside),
     ) {
         self.prune_recent(now);
         let mut next = Vec::new();
-        for row in rows {
+        for row in rows.iter().filter(|r| r.small == small) {
             if next
                 .iter()
                 .any(|(seen, _, _)| identity::same_process(seen, &row.id))
@@ -291,6 +312,8 @@ impl Protection {
         }
         self.outside = next;
     }
+}
+impl Protection {
     pub fn poll(
         &mut self,
         now: u64,
@@ -310,6 +333,7 @@ impl Protection {
             {
                 let (builds, covered) = rows.outside(&p.roots);
                 self.confirmed(now, &builds, record);
+                // Classification affects reporting, not physical pressure protection.
                 let seen = builds.first().map(|b| b.id.clone());
                 let missing = !covered && seen.is_none();
                 self.observe(now, seen, covered, identity::inspect);
@@ -361,6 +385,7 @@ mod tests {
     }
     fn outside_id(pid: u32, boot: &str, started: u64) -> observation::Outside {
         observation::Outside {
+            small: false,
             id: Identity {
                 pid,
                 started,
@@ -440,12 +465,12 @@ mod tests {
             recorded.push((row.id.pid, row.id.started));
         });
         assert!(recorded.is_empty());
-        assert_eq!(p.outside.len(), 3);
+        assert_eq!(p.external.outside.len(), 3);
         p.confirmed(2_000, &rows, |row| {
             recorded.push((row.id.pid, row.id.started));
         });
         assert_eq!(recorded, vec![(77, 10), (77, 11), (78, 10)]);
-        assert_eq!(p.outside.len(), 3);
+        assert_eq!(p.external.outside.len(), 3);
 
         // A recycled PID on another boot is not hidden by the recent cache.
         p.confirmed(4_000, &[], |_| {});
@@ -467,7 +492,7 @@ mod tests {
         assert_eq!(recorded, 0);
         p.confirmed(2_000, &rows, |_| recorded += 1);
         assert_eq!(recorded, rows.len());
-        assert_eq!(p.recent.len(), MAX_RECENT);
+        assert_eq!(p.external.recent.len(), MAX_RECENT);
 
         // Clear per-scan state while retaining the bounded memory.
         p.confirmed(4_000, &[], |_| recorded += 1);
@@ -481,7 +506,7 @@ mod tests {
         assert_eq!(recorded, rows.len() + 1);
         p.confirmed(12_000, std::slice::from_ref(&rows[1]), |_| recorded += 1);
         assert_eq!(recorded, rows.len() + 1);
-        assert_eq!(p.recent.len(), MAX_RECENT);
+        assert_eq!(p.external.recent.len(), MAX_RECENT);
     }
     #[test]
     fn confirmation_window_boundaries_are_preserved() {
@@ -517,8 +542,8 @@ mod tests {
         let mut recorded = 0;
         p.confirmed(2_000, &[row], |_| recorded += 1);
         assert_eq!(recorded, 1);
-        assert_eq!(p.outside.len(), 1);
-        assert_eq!(p.recent.len(), 1);
+        assert_eq!(p.external.outside.len(), 1);
+        assert_eq!(p.external.recent.len(), 1);
         let status = p.status(2_000).to_string();
         assert!(!status.contains(secret_boot));
         assert!(!status.contains("4242"));
@@ -530,6 +555,7 @@ mod tests {
         let mut count = 0;
         for (now, start) in [(0, 1), (2000, 1), (4000, 1), (6000, 2), (8000, 2)] {
             let build = observation::Outside {
+                small: false,
                 id: root(start),
                 profile: "cargo".into(),
                 agent: "codex",
@@ -612,5 +638,37 @@ mod tests {
             p.observe(ms, None, true, |_| Ok(None));
         }
         assert_eq!(p.reason(), None);
+    }
+
+    #[test]
+    fn a_small_sample_cannot_suppress_a_later_external_tree() {
+        let mut guard = Protection::default();
+        let mut row = outside_id(31, "boot", 1);
+        let mut recorded = Vec::new();
+        for (t, small) in [
+            (0, true),
+            (2000, true),
+            (4000, false),
+            (6000, false),
+            (8000, false),
+        ] {
+            row.small = small;
+            guard.confirmed(t, std::slice::from_ref(&row), |b| recorded.push(b.small));
+        }
+        assert_eq!(recorded, [true, false]);
+    }
+
+    #[test]
+    fn accepts_previous_handoff_with_live_records() {
+        let mut p = Protection::default();
+        let rows = [outside_id(33, "boot", 2)];
+        p.confirmed(0, &rows, |_| {});
+        p.confirmed(2000, &rows, |_| {});
+        let mut old = serde_json::to_value(&p).unwrap();
+        old.as_object_mut().unwrap().remove("small");
+        assert_eq!(old["outside"][0].as_array().unwrap().len(), 3);
+        assert_eq!(old["recent"][0].as_array().unwrap().len(), 2);
+        let mut recovered: Protection = serde_json::from_value(old).unwrap();
+        recovered.confirmed(4000, &rows, |_| panic!("duplicate after upgrade"));
     }
 }

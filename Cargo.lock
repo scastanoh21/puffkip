@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "puffkip"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "clap",
  "crossterm",

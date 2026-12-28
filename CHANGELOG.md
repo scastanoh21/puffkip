@@ -4,6 +4,11 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## Unreleased
 
+## 0.24.2 · 2026-12-27
+
+* Separate observed small Vitest runs from external incidents and show coverage by agent and tool with `puffkip external`.
+* Detect script ancestors and changes in child shim priority with `puffkip doctor`. Treat ambiguous file filters conservatively.
+
 ## 0.24.1 · 2026-12-24
 
 * With `learning set reduce`, `vitest run` limited to paths shares its measured runs between the worktrees of a repository, per package and worker limit. Before, each new worktree started again near the 5 GiB default on a host with two slots.

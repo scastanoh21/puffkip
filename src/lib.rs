@@ -96,6 +96,27 @@ pub fn show_external(hours: u64, json: bool) -> std::io::Result<i32> {
                 );
             }
         }
+        if let Some(rows) = value["coverage"].as_array().filter(|v| !v.is_empty()) {
+            println!("Observed coverage · small Vitest excluded from percentage");
+            for row in rows {
+                let number = |key: &str| {
+                    row[key]
+                        .as_u64()
+                        .map_or_else(|| "-".to_string(), |n| n.to_string())
+                };
+                let percent = row["observed_percent"]
+                    .as_u64()
+                    .map_or_else(|| "-".to_string(), |n| format!("{n}%"));
+                println!(
+                    "  {} · {} · {} started · {} external · {} small · {percent}",
+                    row["agent"].as_str().unwrap_or("unknown"),
+                    row["tool"].as_str().unwrap_or("unknown"),
+                    number("started"),
+                    number("external"),
+                    number("small")
+                );
+            }
+        }
         for tip in value["recommendations"]
             .as_array()
             .into_iter()
