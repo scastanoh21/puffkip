@@ -17,13 +17,13 @@
 | R68 | [0.23.2](https://github.com/scastanoh21/puffkip/releases/tag/v0.23.2) | Repository-wide learning, bounded Vitest and neutral red runs |
 | R69–R70 | [0.24.0](https://github.com/scastanoh21/puffkip/releases/tag/v0.24.0) | Pi and Oh My Pi hooks, live upgrades |
 | R71 | [0.24.1](https://github.com/scastanoh21/puffkip/releases/tag/v0.24.1) | Shared evidence for partial Vitest runs |
-| R72 | 0.24.2 | External build coverage |
+| R72 | [0.24.2](https://github.com/scastanoh21/puffkip/releases/tag/v0.24.2) | External build coverage |
 
 ## R72 · Observed build coverage (0.24.2)
 
-Compare started tickets and external trees by agent and tool. Small Vitest commands have a separate bounded ledger. The live scan records only aggregate script and PATH diagnostics. Older incidents cannot be reclassified. Synthetic tests cover broad parent and child commands, deduplication, unknown attribution and handoff from the earlier tuple format.
+Compare started tickets and external trees by agent and tool. Small Vitest commands have a separate bounded ledger. The live scan records only aggregate script and PATH diagnostics. Older incidents cannot be reclassified. Dedicated launchers can request a standard build estimate for an opaque script with `--heavy`. The estimate follows the existing idle-start policy. A fixed size remains strict. Synthetic tests cover broad parent and child commands, deduplication, unknown attribution and handoff from the earlier tuple format.
 
-Local verification on Apple Silicon, 2026-12-27. All 879 library tests, formatting and strict Clippy passed. Native packaging and integration checks run on CI.
+Local verification on Apple Silicon, 2026-12-27. All 880 library tests, formatting and strict Clippy passed. Native packaging and integration checks run on CI.
 
 ## R71 · Shared evidence for partial Vitest runs (0.24.1)
 

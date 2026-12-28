@@ -58,6 +58,9 @@ pub enum ClientCommand {
         /// Optional job id (alphanumeric, dash or underscore, 1..64 bytes).
         #[arg(long, value_parser = parse_job_id)]
         id: Option<String>,
+        /// Use the standard build estimate for an unrecognized command.
+        #[arg(long, conflicts_with = "mib")]
+        heavy: bool,
         /// Explicit reservation size in MiB instead of estimating from argv.
         #[arg(long)]
         mib: Option<u64>,
@@ -65,7 +68,7 @@ pub enum ClientCommand {
         #[arg(long)]
         scope: bool,
         /// Run directly, with a notice, when the local scheduler cannot be reached.
-        #[arg(long, conflicts_with = "scope")]
+        #[arg(long, conflicts_with_all = ["scope", "heavy"])]
         agent: bool,
         /// Command and arguments, supplied after `--`.
         #[arg(last = true, required = true)]
@@ -75,6 +78,9 @@ pub enum ClientCommand {
     Plan {
         #[arg(long, value_enum)]
         mode: Option<Mode>,
+        /// Use the standard build estimate for an unrecognized command.
+        #[arg(long, conflicts_with = "mib")]
+        heavy: bool,
         /// Explicit reservation size in MiB instead of estimating from argv.
         #[arg(long)]
         mib: Option<u64>,
@@ -187,6 +193,7 @@ where
             control(&socket_path()?, Request::Estimate { profile, mode }, json)
         }
         ClientCommand::Run {
+            heavy,
             mode: _,
             id,
             mib,
@@ -210,7 +217,7 @@ where
             if agent && mib.is_none() && is_small_run(&argv) {
                 return launch(&argv);
             }
-            let bytes = requested_bytes(mib, &argv)?;
+            let bytes = requested_bytes(mib, &argv, heavy)?;
             if bytes == 0 {
                 if scope {
                     return Err(io::Error::new(
@@ -243,14 +250,16 @@ where
                 launch,
             )
         }
-        ClientCommand::Plan { mib, argv, .. } => {
+        ClientCommand::Plan {
+            heavy, mib, argv, ..
+        } => {
             if mib.is_none() && argv.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "plan requires --mib N or a command after --",
                 ));
             }
-            let bytes = requested_bytes(mib, &argv)?;
+            let bytes = requested_bytes(mib, &argv, heavy)?;
             let socket = socket_path()?;
             let response = single(
                 &socket,
@@ -370,10 +379,12 @@ fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::
         .ok()
         .and_then(|p| crate::database::key(&p).ok());
     let Some(profile) = command_profile(argv) else {
-        return project.map(|id| crate::learning::Hint {
-            project: Some(id),
+        // Only an opt-in heavy run or an explicit size can submit unknown work.
+        // Keep its estimate out of learned profiles. Explicit sizes remain strict.
+        return Some(crate::learning::Hint {
+            project,
             root: None,
-            explicit: true,
+            explicit,
             unclassified: true,
             family: None,
             bounded: false,
@@ -601,7 +612,7 @@ fn estimate_bytes(argv: &[OsString]) -> u64 {
     }
 }
 
-fn requested_bytes(mib: Option<u64>, argv: &[OsString]) -> io::Result<u64> {
+fn requested_bytes(mib: Option<u64>, argv: &[OsString], heavy: bool) -> io::Result<u64> {
     match mib {
         Some(value) => value.checked_mul(MIB).ok_or_else(|| {
             io::Error::new(
@@ -609,7 +620,10 @@ fn requested_bytes(mib: Option<u64>, argv: &[OsString]) -> io::Result<u64> {
                 "requested MiB value overflows bytes",
             )
         }),
-        None => Ok(estimate_bytes(argv)),
+        None => match estimate_bytes(argv) {
+            0 if heavy => Ok(crate::calibration::fixed_bytes(Profile::Build)),
+            bytes => Ok(bytes),
+        },
     }
 }
 
@@ -2247,6 +2261,7 @@ mod tests {
         let mut launched = None;
         let code = execute_with(
             ClientCommand::Run {
+                heavy: false,
                 mode: None,
                 id: None,
                 mib: None,
@@ -2269,6 +2284,7 @@ mod tests {
         let mut explicit_zero_launched = None;
         let code = execute_with(
             ClientCommand::Run {
+                heavy: false,
                 mode: None,
                 id: Some("ignored-for-bypass".to_owned()),
                 mib: Some(0),
@@ -2294,6 +2310,7 @@ mod tests {
         let mut invalid_launched = false;
         let error = execute_with(
             ClientCommand::Run {
+                heavy: false,
                 mode: None,
                 id: Some("bad id".to_owned()),
                 mib: None,
@@ -2316,6 +2333,7 @@ mod tests {
         let mut scoped_launched = false;
         let error = execute_with(
             ClientCommand::Run {
+                heavy: false,
                 mode: None,
                 id: None,
                 mib: None,
@@ -2340,6 +2358,7 @@ mod tests {
         let mut scheduled_launched = false;
         let error = execute_with(
             ClientCommand::Run {
+                heavy: false,
                 mode: None,
                 id: Some("job-1".to_owned()),
                 mib: Some(1),
@@ -2437,9 +2456,42 @@ mod tests {
     }
 
     #[test]
+    fn opaque_scripts_require_opt_in_and_keep_explicit_sizes_strict() {
+        let argv = vec![OsString::from("bash"), OsString::from("check.sh")];
+        assert_eq!(requested_bytes(None, &argv, false).unwrap(), 0);
+        assert_eq!(
+            requested_bytes(None, &argv, true).unwrap(),
+            COMMAND_MIB * MIB
+        );
+        assert_eq!(requested_bytes(Some(88), &argv, false).unwrap(), 88 * MIB);
+        assert!(matches!(
+            parse(&["puffkip", "run", "--heavy", "--", "bash", "check.sh"]),
+            ClientCommand::Run { heavy: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["puffkip", "plan", "--heavy", "--", "bash", "check.sh"]),
+            ClientCommand::Plan { heavy: true, .. }
+        ));
+        assert!(
+            TestCli::try_parse_from(["puffkip", "run", "--heavy", "--mib", "0", "--", "bash"])
+                .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from(["puffkip", "run", "--agent", "--heavy", "--", "bash"])
+                .is_err()
+        );
+        for explicit in [false, true] {
+            let h = hint(&argv, None, explicit).unwrap();
+            assert_eq!(h.explicit, explicit);
+            assert!(h.unclassified);
+        }
+    }
+
+    #[test]
     fn parser_accepts_run_and_plan_argv_after_double_dash() {
         match parse(&["puffkip", "run", "--", "cargo", "build"]) {
             ClientCommand::Run {
+                heavy: false,
                 mode: None,
                 id,
                 mib,
@@ -2459,6 +2511,7 @@ mod tests {
             "puffkip", "run", "--id", "build_1", "--mib", "42", "--scope", "--", "cargo", "test",
         ]) {
             ClientCommand::Run {
+                heavy: false,
                 mode: None,
                 id,
                 mib,
@@ -2778,10 +2831,15 @@ mod tests {
     #[test]
     fn explicit_mib_overrides_estimate_and_overflow_is_rejected() {
         let argv = vec![OsString::from("cargo"), OsString::from("build")];
-        assert_eq!(requested_bytes(Some(3), &argv).unwrap(), 3 * MIB);
-        assert_eq!(requested_bytes(None, &argv).unwrap(), COMMAND_MIB * MIB);
+        assert_eq!(requested_bytes(Some(3), &argv, false).unwrap(), 3 * MIB);
         assert_eq!(
-            requested_bytes(Some(u64::MAX), &argv).unwrap_err().kind(),
+            requested_bytes(None, &argv, false).unwrap(),
+            COMMAND_MIB * MIB
+        );
+        assert_eq!(
+            requested_bytes(Some(u64::MAX), &argv, false)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidInput
         );
     }
@@ -3851,6 +3909,7 @@ mod tests {
 
     fn agent_run_command(id: &str, agent: bool, argv: Vec<OsString>) -> ClientCommand {
         ClientCommand::Run {
+            heavy: false,
             mode: None,
             id: Some(id.to_owned()),
             mib: Some(1),
@@ -4380,6 +4439,7 @@ mod tests {
             let mut launches = 0usize;
             let code = execute_with(
                 ClientCommand::Run {
+                    heavy: false,
                     mode: None,
                     id: None,
                     mib: None,
@@ -4411,6 +4471,7 @@ mod tests {
         let mut launches = 0usize;
         let error = execute_with(
             ClientCommand::Run {
+                heavy: false,
                 mode: None,
                 id: None,
                 mib: None,

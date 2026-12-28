@@ -50,6 +50,7 @@ puffkip plan -- cargo build              # preview reservation, blockers and wai
 puffkip learning explain typecheck       # inspect current dependency evidence
 puffkip run --id E43 -- cargo build      # wait for a grant, then run unchanged
 puffkip run --mib 512 -- pnpm exec tsc -b
+puffkip run --heavy -- bash checks.sh
 puffkip status --json
 puffkip why E43
 ```

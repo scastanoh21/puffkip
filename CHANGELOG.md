@@ -6,6 +6,7 @@ User-visible changes by version. Round numbers (R0, R1, …) refer to the [roadm
 
 ## 0.24.2 · 2026-12-27
 
+* Add `run --heavy` and `plan --heavy` for scripts that need a reservation even when their command is unrecognized.
 * Separate observed small Vitest runs from external incidents and show coverage by agent and tool with `puffkip external`.
 * Detect script ancestors and changes in child shim priority with `puffkip doctor`. Treat ambiguous file filters conservatively.
 

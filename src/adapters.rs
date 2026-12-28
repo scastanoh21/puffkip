@@ -129,6 +129,7 @@ pub fn execute(tool: &str, args: Vec<OsString>) -> io::Result<i32> {
         argv[0] = executable.as_os_str().to_os_string();
         return client::execute(
             ClientCommand::Run {
+                heavy: false,
                 id: None,
                 mode: None,
                 mib: session_mib(std::env::var_os("PUFFKIP_ADAPTER_MIB"))?,
